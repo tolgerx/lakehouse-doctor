@@ -1,6 +1,6 @@
 # Lakehouse Doctor (`lh-doctor`)
 
-[![CI](https://github.com/tlge04/lakehouse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/tlge04/lakehouse-doctor/actions/workflows/ci.yml)
+[![CI](https://github.com/tolgerx/lakehouse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/tolgerx/lakehouse-doctor/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -30,7 +30,7 @@ Unlike regex-only SQL linters, `lakehouse-doctor` first parses your project's `C
 ## Quick Start
 
 ```bash
-git clone https://github.com/tlge04/lakehouse-doctor.git
+git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
 python -m venv .venv
 # Linux/macOS: source .venv/bin/activate

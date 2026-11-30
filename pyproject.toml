@@ -10,7 +10,7 @@ readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
 authors = [
-    { name = "tlge04", email = "tlge@mail.ustc.edu.cn" },
+    { name = "tolgerx", email = "tlge@mail.ustc.edu.cn" },
 ]
 keywords = [
     "apache-doris",
@@ -51,9 +51,9 @@ lh-doctor = "lakehouse_doctor.cli:main"
 lakehouse-doctor = "lakehouse_doctor.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/tlge04/lakehouse-doctor"
-Repository = "https://github.com/tlge04/lakehouse-doctor"
-Issues = "https://github.com/tlge04/lakehouse-doctor/issues"
+Homepage = "https://github.com/tolgerx/lakehouse-doctor"
+Repository = "https://github.com/tolgerx/lakehouse-doctor"
+Issues = "https://github.com/tolgerx/lakehouse-doctor/issues"
 
 [tool.setuptools.packages.find]
 where = ["src"]

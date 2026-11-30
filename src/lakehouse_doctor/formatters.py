@@ -123,7 +123,7 @@ def format_audit_sarif(diagnostics: list[Diagnostic]) -> str:
                     "driver": {
                         "name": "lakehouse-doctor",
                         "version": __version__,
-                        "informationUri": "https://github.com/tlge04/lakehouse-doctor",
+                        "informationUri": "https://github.com/tolgerx/lakehouse-doctor",
                         "rules": rules_meta,
                     }
                 },

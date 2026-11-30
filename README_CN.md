@@ -26,7 +26,7 @@
 ## 快速上手
 
 ```bash
-git clone https://github.com/tlge04/lakehouse-doctor.git
+git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
 python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
