@@ -1,4 +1,4 @@
--- DWS ETL: Daily user order aggregation using CTE (clean SQL)
+-- Aggregate daily user orders into DWS
 INSERT INTO dws_user_order_1d (dt, user_id, vip_level, order_cnt, total_gmv)
 WITH valid_orders AS (
     SELECT

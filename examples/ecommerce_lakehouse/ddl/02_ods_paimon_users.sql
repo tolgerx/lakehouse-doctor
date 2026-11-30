@@ -1,4 +1,4 @@
--- ODS Layer: Apache Paimon user dimension table (clean configuration)
+-- ODS user profiles (Apache Paimon / Flink CDC)
 CREATE TABLE IF NOT EXISTS ods_users (
     id BIGINT COMMENT 'Primary user ID',
     user_name VARCHAR(128) COMMENT 'User display name',

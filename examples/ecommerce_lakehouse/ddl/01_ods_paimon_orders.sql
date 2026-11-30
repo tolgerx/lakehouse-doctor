@@ -1,5 +1,4 @@
--- ODS Layer: Apache Paimon order stream via Flink CDC
--- Intentional issues: missing changelog-producer & snapshot.time-retained (LH104), missing table/column comments (LH105)
+-- ODS orders table (Apache Paimon / Flink CDC)
 CREATE TABLE IF NOT EXISTS ods_orders (
     order_id BIGINT,
     user_id VARCHAR(64),

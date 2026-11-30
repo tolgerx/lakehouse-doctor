@@ -1,4 +1,4 @@
--- ADS Layer: Apache Doris Duplicate Key GMV dashboard table (clean configuration)
+-- ADS GMV dashboard summary (Apache Doris)
 CREATE TABLE IF NOT EXISTS ads_gmv_dashboard (
     dt DATE NOT NULL COMMENT 'Report date',
     vip_level INT NOT NULL COMMENT 'VIP tier',

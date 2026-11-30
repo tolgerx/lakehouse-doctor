@@ -28,13 +28,13 @@
   <text x="625" y="101" fill="#22d3ee" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">1 INFO</text>
 
   <text x="42" y="124" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">[CRITICAL] LH203</text>
-  <text x="165" y="124" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">dml/01_dwd_load_order_detail.sql:17  ON o.user_id = u.id (VARCHAR vs BIGINT)</text>
+  <text x="165" y="124" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">dml/01_dwd_load_order_detail.sql:13  ON o.user_id = u.id (VARCHAR vs BIGINT)</text>
   <text x="42" y="143" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">[CRITICAL] LH201</text>
-  <text x="165" y="143" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">dml/01_dwd_load_order_detail.sql:19  DATE_FORMAT(o.dt, '%Y-%m') disables pruning</text>
+  <text x="165" y="143" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">dml/01_dwd_load_order_detail.sql:15  DATE_FORMAT(o.dt, '%Y-%m') disables pruning</text>
   <text x="42" y="162" fill="#f87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">[CRITICAL] LH202</text>
-  <text x="165" y="162" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">dml/03_ads_gmv_report.sql:8          dws_user_order_1d scanned without `dt` filter</text>
+  <text x="165" y="162" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">dml/03_ads_gmv_report.sql:4          dws_user_order_1d scanned without `dt` filter</text>
   <text x="42" y="181" fill="#fbbf24" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">[WARNING]  LH101</text>
-  <text x="165" y="181" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">ddl/03_dwd_doris_order_detail.sql:12 UNIQUE KEY missing Merge-on-Write (MOW)</text>
+  <text x="165" y="181" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">ddl/03_dwd_doris_order_detail.sql:11 UNIQUE KEY missing Merge-on-Write (MOW)</text>
 
   <!-- Divider -->
   <line x1="42" y1="198" x2="838" y2="198" stroke="#1e293b" stroke-width="1.2" />

@@ -20,7 +20,7 @@ Use this skill whenever designing, reviewing, or refactoring `CREATE TABLE` DDLs
 3. **Document Every Table & Column**:
    - Add table and column `COMMENT`s so downstream analysts and AI agents do not misinterpret business keys or units.
 
-## Mandatory Deterministic Verification Loop
+## Verification
 
 Before delivering any DDL, verify it with `lh-doctor`:
 

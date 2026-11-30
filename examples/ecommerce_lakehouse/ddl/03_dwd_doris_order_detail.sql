@@ -1,5 +1,4 @@
--- DWD Layer: Apache Doris Unique Key order detail table
--- Intentional issues: missing Merge-on-Write (LH101), BUCKETS 128 too large (LH102), bucketed by partition key dt (LH106)
+-- DWD order detail table (Apache Doris)
 CREATE TABLE IF NOT EXISTS dwd_order_detail (
     order_id BIGINT NOT NULL COMMENT 'Order primary key',
     dt DATE NOT NULL COMMENT 'Order partition date',

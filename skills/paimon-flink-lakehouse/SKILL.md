@@ -22,7 +22,7 @@ Use this skill when designing Paimon DDLs, configuring Flink CDC ingestion pipel
 4. **Always Partition Layered ODS/DWD Paimon Tables**:
    - Declare `PARTITIONED BY (dt)` to enable partition-level compaction and time-travel pruning.
 
-## Mandatory Deterministic Verification Loop
+## Verification
 
 After authoring Paimon/Flink DDLs, verify with `lh-doctor`:
 

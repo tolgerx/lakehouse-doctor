@@ -1,4 +1,4 @@
--- DWS Layer: Apache Doris Aggregate Key daily user order summary (clean configuration)
+-- DWS daily user order summary (Apache Doris)
 CREATE TABLE IF NOT EXISTS dws_user_order_1d (
     dt DATE NOT NULL COMMENT 'Stat partition date',
     user_id BIGINT NOT NULL COMMENT 'Buyer user ID',

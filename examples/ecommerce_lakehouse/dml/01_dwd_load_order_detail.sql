@@ -1,8 +1,4 @@
--- DWD ETL: Enrich orders with user profile
--- Intentional issues:
---   1. INSERT OVERWRITE without explicit column list (LH205)
---   2. DATE_FORMAT(o.dt, ...) disables partition pruning (LH201)
---   3. o.user_id (VARCHAR) = u.id (BIGINT) causes implicit type cast (LH203)
+-- Build DWD order detail from ODS orders and users
 INSERT OVERWRITE TABLE dwd_order_detail
 SELECT
     o.order_id,
