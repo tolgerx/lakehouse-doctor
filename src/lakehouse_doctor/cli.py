@@ -21,6 +21,7 @@ from .formatters import (
 )
 from .html_report import render_lineage_html
 from .lineage import analyze_impact, build_lineage, to_mermaid
+from .mcp_server import serve_stdio
 from .models import Severity
 from .parser import discover_sql_files, parse_sql_files
 from .profile_analyzer import analyze_profile
@@ -137,6 +138,9 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
     )
 
+    # mcp
+    subparsers.add_parser("mcp", help="Run zero-dependency MCP server over stdio")
+
     return parser
 
 
@@ -154,6 +158,10 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning process exit code."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "mcp":
+        serve_stdio()
+        return 0
 
     if args.command == "profile":
         profile_path = Path(args.file)

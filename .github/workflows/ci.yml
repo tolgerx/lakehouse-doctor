@@ -41,3 +41,4 @@ jobs:
           lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
           lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
           lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | lh-doctor mcp

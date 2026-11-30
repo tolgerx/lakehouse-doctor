@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "lh-doctor",
+      "args": ["mcp"]
+    }
+  }
+}

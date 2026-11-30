@@ -10,6 +10,8 @@
 
 Unlike regex-only SQL linters, `lakehouse-doctor` first parses your project's `CREATE TABLE` DDLs into an **in-memory Offline Schema Catalog**, then performs genuine **schema-aware** AST diagnostics and **column-level lineage & impact tracing** without connecting to any running database cluster.
 
+![Lakehouse Doctor Demo](assets/demo-overview.svg)
+
 ---
 
 ## Key Capabilities
@@ -169,11 +171,48 @@ A ready-to-use GitHub Actions workflow template is provided at [`.github/workflo
 
 ---
 
+## AI Coding Agent Integration (Agent Skills + MCP Server)
+
+Turn coding agents (**Claude Code, Cursor, OpenAI Codex CLI, Antigravity**) into deterministic data engineering assistants that validate every generated DDL/DML against your project catalog instead of hallucinating invalid table models or unpartitioned scans.
+
+### 1. Install Open-Standard Agent Skills (`skills/`)
+
+```bash
+# Symlink or copy into your project's skills directory
+ln -s "$(pwd)/skills/"* ./.claude/skills/
+```
+
+Included skills & slash commands:
+- [`skills/doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md) — Table model selection, MOW, bucket sizing, and `lh-doctor audit` loop
+- [`skills/paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md) — Paimon `changelog-producer`, snapshot retention, and Flink CDC OOM prevention
+- [`skills/lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md) — Schema-aware ETL review and `--format ai-json` Query Profile triage
+- [`skills/lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) — Pre-change `impact` checks and `dqc` assertion generation
+- Claude Code slash commands in [`.claude/commands/`](.claude/commands/): `/lh-audit`, `/lh-profile`, `/lh-impact`
+
+### 2. Connect the Zero-Dependency MCP Server (`lh-doctor mcp`)
+
+Copy [`examples/mcp_config.json`](examples/mcp_config.json) into your MCP client config:
+
+```json
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "lh-doctor",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools: `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `generate_dqc`.
+
+---
+
 ## Roadmap
 
 - [x] **v0.1.0 (Phase 1)**: Offline DDL Catalog (Doris / StarRocks / Paimon), 15 schema-aware DDL/DML rules, cross-file column lineage & impact analysis, single-file HTML explorer, SARIF & CI templates
 - [x] **v0.2.0 (Phase 2)**: Doris / StarRocks `Query Profile` text bottleneck & data-skew analyzer (`lh-doctor profile`, HTML flame-tree & AI summary JSON) + DQC assertion SQL generator (`lh-doctor dqc`)
-- [ ] **Phase 3**: Open-standard `SKILL.md` suite & lightweight MCP Server (`audit_sql`, `trace_impact`, `analyze_profile`) for deterministic AI coding agent verification loops
+- [x] **v0.3.0 (Phase 3)**: Open-standard `SKILL.md` suite, Claude Code slash commands & zero-dependency MCP Server (`lh-doctor mcp`) for deterministic AI coding agent verification loops
 
 ---
 

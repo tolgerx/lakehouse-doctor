@@ -6,6 +6,8 @@
 
 区别于只看单条 SQL 的简单正则检查器，`lakehouse-doctor` 会先扫描整个数仓项目中的 `CREATE TABLE` 建表语句，在内存中构建 **离线 Schema Catalog（元数据目录）**，在此基础上无需连接真实集群即可完成 **Schema-Aware（感知表结构）** 的静态审计与 **跨文件字段级血缘 / 变更影响面分析**。
 
+![Lakehouse Doctor Demo](assets/demo-overview.svg)
+
 ---
 
 ## 核心能力
@@ -137,11 +139,46 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 ---
 
+## AI Coding Agent 接入（Agent Skills + 零依赖 MCP Server）
+
+适配 **Claude Code、Cursor、OpenAI Codex CLI、Antigravity**，让 AI 编程助手在生成或修改数仓 SQL 后强制调用确定性校验引擎闭环，避免凭空编造建表参数或写出全表扫描 SQL。
+
+### 1. 接入开放标准 Agent Skills (`skills/`)
+
+```bash
+ln -s "$(pwd)/skills/"* ./.claude/skills/
+```
+
+内置 4 套工程化 Skill 与 3 个 Claude Code 斜杠命令（`.claude/commands/`：`/lh-audit`、`/lh-profile`、`/lh-impact`）：
+- [`skills/doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)：Doris / StarRocks 模型选型、MOW、分桶估算与 `audit` 自动校验闭环
+- [`skills/paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)：Paimon `changelog-producer`、快照清理与 Flink CDC 防 OOM 调优
+- [`skills/lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)：Schema-Aware SQL 审查与 `--format ai-json` Profile 诊断
+- [`skills/lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md)：改表前字段级 `impact` 影响面分析与 DQC 自动生成
+
+### 2. 接入零依赖 MCP Server (`lh-doctor mcp`)
+
+直接复用 [`examples/mcp_config.json`](examples/mcp_config.json) 配置到 Claude / Cursor / Antigravity：
+
+```json
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "lh-doctor",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+暴露 5 个标准 MCP 工具：`audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`generate_dqc`。
+
+---
+
 ## 演进路线图
 
 - [x] **v0.1.0 (Phase 1)**：离线 DDL Catalog（Doris / StarRocks / Paimon）、15 条 Schema-Aware 审计规则、跨文件字段级血缘与影响分析、单文件 HTML 可视化、SARIF 与 CI 门禁模板
 - [x] **v0.2.0 (Phase 2)**：Doris / StarRocks `Query Profile` 文本瓶颈算子与数据倾斜诊断器（`lh-doctor profile`、HTML 火焰树与 AI 摘要 JSON）+ DQC 数据质量校验 SQL 自动生成（`lh-doctor dqc`）
-- [ ] **Phase 3**：标准化 Agent Skills (`SKILL.md`) 与轻量 MCP Server（`audit_sql`、`trace_impact`、`analyze_profile`），构建 AI 编程助手的确定性校验闭环
+- [x] **v0.3.0 (Phase 3)**：标准化 Agent Skills (`SKILL.md`)、Claude Code 斜杠命令与零依赖 MCP Server（`lh-doctor mcp`），构建 AI 编程助手的确定性校验闭环
 
 ---
 
