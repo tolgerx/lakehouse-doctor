@@ -1,0 +1,313 @@
+"""SQL file discovery, statement splitting with exact line tracking, and sqlglot parsing."""
+
+from __future__ import annotations
+
+import logging
+import re
+from pathlib import Path
+
+import sqlglot
+from sqlglot import errors as sqlglot_errors
+from sqlglot import exp
+
+from .models import ParsedStatement
+
+logging.getLogger("sqlglot").setLevel(logging.ERROR)
+
+_PAIMON_FLINK_HINT = re.compile(
+    r"('connector'\s*=|NOT\s+ENFORCED|WATERMARK\s+FOR|PARTITIONED\s+BY)",
+    re.IGNORECASE,
+)
+_DORIS_SR_HINT = re.compile(
+    r"\b(DUPLICATE\s+KEY|UNIQUE\s+KEY|AGGREGATE\s+KEY|DISTRIBUTED\s+BY|BUCKETS)\b",
+    re.IGNORECASE,
+)
+
+
+def discover_sql_files(target: str | Path) -> list[Path]:
+    """Discover `.sql` files from a file or directory path in deterministic order."""
+    path = Path(target)
+    if not path.exists():
+        raise FileNotFoundError(f"Path not found: {target}")
+    if path.is_file():
+        return [path]
+    return sorted(p for p in path.rglob("*.sql") if p.is_file())
+
+
+def _strip_leading_comments_and_ws(text: str, base_line: int) -> tuple[str, int]:
+    """Strip leading whitespace and SQL comments while advancing the 1-based line number."""
+    i = 0
+    n = len(text)
+    line = base_line
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+        if text.startswith("--", i):
+            nl = text.find("\n", i)
+            if nl == -1:
+                return "", line
+            line += 1
+            i = nl + 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return "", line
+            line += text[i : end + 2].count("\n")
+            i = end + 2
+            continue
+        break
+
+    return text[i:].rstrip(), line
+
+
+def split_statements(content: str) -> list[tuple[str, int, int]]:
+    """Split SQL text into `(statement_sql, start_line, end_line)` tuples.
+
+    Ignores semicolons inside string literals, quoted identifiers, and comments.
+    """
+    statements: list[tuple[str, int, int]] = []
+    n = len(content)
+    i = 0
+    stmt_start_idx = 0
+    stmt_start_line = 1
+    cur_line = 1
+
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < n:
+        ch = content[i]
+        nxt = content[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                cur_line += 1
+            i += 1
+            continue
+
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            if ch == "\n":
+                cur_line += 1
+            i += 1
+            continue
+
+        if in_single:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            elif ch == "\n":
+                cur_line += 1
+            i += 1
+            continue
+
+        if in_double:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            elif ch == "\n":
+                cur_line += 1
+            i += 1
+            continue
+
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            elif ch == "\n":
+                cur_line += 1
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            i += 1
+            continue
+
+        if ch == ";":
+            raw_chunk = content[stmt_start_idx:i]
+            cleaned, code_start_line = _strip_leading_comments_and_ws(raw_chunk, stmt_start_line)
+            if cleaned:
+                end_line = code_start_line + cleaned.count("\n")
+                statements.append((cleaned, code_start_line, end_line))
+            stmt_start_idx = i + 1
+            stmt_start_line = cur_line
+            i += 1
+            continue
+
+        if ch == "\n":
+            cur_line += 1
+        i += 1
+
+    if stmt_start_idx < n:
+        raw_chunk = content[stmt_start_idx:]
+        cleaned, code_start_line = _strip_leading_comments_and_ws(raw_chunk, stmt_start_line)
+        if cleaned:
+            end_line = code_start_line + cleaned.count("\n")
+            statements.append((cleaned, code_start_line, end_line))
+
+    return statements
+
+
+def _dialect_candidates(sql: str, requested_dialect: str) -> list[str | None]:
+    """Return ordered sqlglot dialect fallback list for a statement."""
+    if requested_dialect != "auto":
+        mapping = {
+            "paimon": ["spark", "hive", "doris", None],
+            "flink": ["spark", "hive", "doris", None],
+            "doris": ["doris", "starrocks", "mysql", None],
+            "starrocks": ["starrocks", "doris", "mysql", None],
+            "spark": ["spark", "hive", None],
+        }
+        return mapping.get(requested_dialect.lower(), [requested_dialect, None])
+
+    if _PAIMON_FLINK_HINT.search(sql):
+        return ["spark", "hive", "doris", None]
+    if _DORIS_SR_HINT.search(sql):
+        return ["doris", "starrocks", "mysql", None]
+    return ["doris", "starrocks", "spark", "hive", None]
+
+
+def parse_statement(
+    sql: str,
+    file_path: str = "<memory>",
+    start_line: int = 1,
+    end_line: int | None = None,
+    dialect: str = "auto",
+) -> ParsedStatement:
+    """Parse a single SQL statement with dialect fallback."""
+    if end_line is None:
+        end_line = start_line + sql.count("\n")
+
+    candidates = _dialect_candidates(sql, dialect)
+    fallback_expr: exp.Expression | None = None
+    fallback_dialect = candidates[0] or "generic"
+    last_error: str | None = None
+
+    for cand in candidates:
+        try:
+            expr = sqlglot.parse_one(sql, read=cand)
+            if not isinstance(expr, exp.Command):
+                return ParsedStatement(
+                    sql=sql,
+                    expression=expr,
+                    file_path=file_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    dialect=cand or "generic",
+                )
+            if fallback_expr is None:
+                fallback_expr = expr
+                fallback_dialect = cand or "generic"
+        except sqlglot_errors.ParseError as exc:
+            last_error = str(exc)
+            continue
+
+    return ParsedStatement(
+        sql=sql,
+        expression=fallback_expr,
+        file_path=file_path,
+        start_line=start_line,
+        end_line=end_line,
+        dialect=fallback_dialect,
+        parse_error=last_error if fallback_expr is None else None,
+    )
+
+
+def parse_sql_text(
+    content: str,
+    file_path: str = "<memory>",
+    dialect: str = "auto",
+) -> list[ParsedStatement]:
+    """Parse raw SQL text into a list of `ParsedStatement` objects."""
+    parsed: list[ParsedStatement] = []
+    for stmt_sql, start_line, end_line in split_statements(content):
+        parsed.append(
+            parse_statement(
+                stmt_sql,
+                file_path=file_path,
+                start_line=start_line,
+                end_line=end_line,
+                dialect=dialect,
+            )
+        )
+    return parsed
+
+
+def parse_sql_files(
+    target: str | Path,
+    dialect: str = "auto",
+    base_dir: Path | None = None,
+) -> list[ParsedStatement]:
+    """Discover and parse all `.sql` files under `target`."""
+    target_path = Path(target)
+    root = base_dir or (target_path.parent if target_path.is_file() else target_path)
+    results: list[ParsedStatement] = []
+
+    for file_path in discover_sql_files(target_path):
+        try:
+            rel_path = file_path.relative_to(root).as_posix()
+        except ValueError:
+            rel_path = file_path.as_posix()
+        content = file_path.read_text(encoding="utf-8")
+        results.extend(parse_sql_text(content, file_path=rel_path, dialect=dialect))
+
+    return results
+
+
+def find_line_in_statement(
+    stmt: ParsedStatement,
+    pattern: str | re.Pattern[str],
+    min_line: int | None = None,
+) -> int:
+    """Locate the 1-based line number of `pattern` inside a statement."""
+    lines = stmt.sql.splitlines()
+    start_idx = max(0, (min_line - stmt.start_line) if min_line is not None else 0)
+    if isinstance(pattern, str):
+        needle = pattern.lower()
+        for idx in range(start_idx, len(lines)):
+            if needle in lines[idx].lower():
+                return stmt.start_line + idx
+    else:
+        for idx in range(start_idx, len(lines)):
+            if pattern.search(lines[idx]):
+                return stmt.start_line + idx
+    return stmt.start_line

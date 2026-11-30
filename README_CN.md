@@ -1,0 +1,111 @@
+# Lakehouse Doctor (`lh-doctor`)
+
+[English](README.md) | **简体中文**
+
+**面向 Apache Doris、StarRocks、Apache Paimon 与 Flink SQL 的零集群依赖离线 SQL 静态诊断、字段级血缘追踪与数仓治理工具。**
+
+区别于只看单条 SQL 的简单正则检查器，`lakehouse-doctor` 会先扫描整个数仓项目中的 `CREATE TABLE` 建表语句，在内存中构建 **离线 Schema Catalog（元数据目录）**，在此基础上无需连接真实集群即可完成 **Schema-Aware（感知表结构）** 的静态审计与 **跨文件字段级血缘 / 变更影响面分析**。
+
+---
+
+## 核心能力
+
+1. **离线元数据目录推导 (`catalog`)**
+   - 自动解析 Doris（`DUPLICATE` / `UNIQUE` / `AGGREGATE KEY`）、StarRocks（`PRIMARY KEY`）与 Apache Paimon / Flink SQL（`WITH (...)`、`PARTITIONED BY`）建表语句，提取字段类型族、分区键、分桶策略与引擎配置。
+2. **Schema-Aware 静态 SQL 审计 (`audit`)**
+   - **DDL 建模规范 (`LH101`–`LH106`)**：Doris/SR 主键模型未开启 `Merge-on-Write`、分桶数过大（`>64`）或过小、分层表缺失分区、Paimon 表缺失 `changelog-producer` 或快照保留策略、使用分区/低基数列作为 Hash 分桶键、缺失表/字段注释。
+   - **DML 性能陷阱 (`LH201`–`LH209`)**：分区字段套用函数导致分区裁剪失效、查询分区表遗漏分区过滤条件、**跨表 JOIN 隐式类型转换**（真实对照 DDL 比对出 `VARCHAR` vs `BIGINT`）、`SELECT *`、`INSERT` 省略目标列名、笛卡尔积风险、无 `LIMIT` 的全局 `ORDER BY`、多列 `COUNT(DISTINCT)`、前导通配符 `LIKE '%...'`。
+   - 支持终端彩色报告、**JSON** 与 **SARIF 2.1.0**（可直接接入 GitHub Code Scanning 与 PR 门禁）。
+3. **跨文件字段级血缘与影响面分析 (`lineage`, `impact`)**
+   - 穿透多层 CTE、表别名、`SELECT *` 展开、`UNION ALL`、`INSERT`、`CTAS` 与 `CREATE VIEW`，构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘图。
+   - 支持导出 **Mermaid** 流程图、**JSON**，以及 **零外部 CDN 的单文件交互式 HTML 血缘浏览器**。
+   - 支持表级 / 字段级上下游变更影响面追踪（例如 `ods_orders.pay_amount` 改动会影响下游哪几层表和指标）。
+
+---
+
+## 快速上手
+
+```bash
+git clone https://github.com/tlge04/lakehouse-doctor.git
+cd lakehouse-doctor
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+使用仓库内置的 4 层电商湖仓示例（`examples/ecommerce_lakehouse`，混合 Paimon 与 Doris）：
+
+```bash
+# 1. 查看自动解析出的离线 Schema Catalog
+lh-doctor catalog examples/ecommerce_lakehouse
+
+# 2. 执行 Schema-Aware DDL/DML 静态审计
+lh-doctor audit examples/ecommerce_lakehouse
+
+# 3. 追踪字段级下游影响面
+lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
+
+# 4. 导出单文件交互式 HTML 血缘图（浏览器直接双击打开）
+lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
+```
+
+---
+
+## 实测输出示例（`examples/ecommerce_lakehouse`）
+
+### `lh-doctor audit examples/ecommerce_lakehouse`
+
+```text
+Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
+Summary: 3 CRITICAL | 7 WARNING | 1 INFO
+
+[CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:17 - Implicit type cast in JOIN/WHERE comparison
+  SQL:  ON o.user_id = u.id
+  Why:  Implicit cast in `o.user_id = u.id`: `ods_orders.user_id` (VARCHAR(64)) vs `ods_users.id` (BIGINT).
+  Fix:  Align column types in DDL or explicitly `CAST(o.user_id AS BIGINT)` before joining.
+
+[CRITICAL] LH201 dml/01_dwd_load_order_detail.sql:19 - Partition pruning disabled by function wrap
+  SQL:  WHERE DATE_FORMAT(o.dt, '%Y-%m') = '2026-11'
+  Why:  Partition column `o.dt` is wrapped in `TIME_TO_STR(CAST(o.dt AS TIMESTAMP), '%Y-%m')`, disabling partition pruning.
+  Fix:  Rewrite using a half-open range predicate directly on `o.dt` (e.g. `o.dt >= '2026-11-01' AND o.dt < '2026-12-01'`).
+
+[CRITICAL] LH202 dml/03_ads_gmv_report.sql:8 - Missing partition filter on partitioned table
+  SQL:  SELECT * FROM dws_user_order_1d
+  Why:  Partitioned table `dws_user_order_1d` (partitioned by `dt`) is scanned without a partition predicate.
+  Fix:  Add a filter on `dt` in `WHERE` (or `JOIN ... ON` for outer-joined tables).
+...
+```
+
+### `lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount`
+
+```text
+Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
+
+  [Hop 1 | DWD] dwd_order_detail.pay_amount
+    Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount
+  [Hop 2 | DWS] dws_user_order_1d.total_gmv
+    Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv
+  [Hop 3 | ADS] ads_gmv_dashboard.total_gmv
+    Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv
+```
+
+---
+
+## CI / PR 自动门禁集成
+
+项目内置了即插即用的 GitHub Actions 门禁模板 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml)，可在数仓 PR 提交时自动生成 SARIF 安全扫描结果并在 PR 评论区贴出违规 SQL 摘要。
+
+---
+
+## 演进路线图
+
+- [x] **v0.1.0 (Phase 1)**：离线 DDL Catalog（Doris / StarRocks / Paimon）、15 条 Schema-Aware 审计规则、跨文件字段级血缘与影响分析、单文件 HTML 可视化、SARIF 与 CI 门禁模板
+- [ ] **Phase 2**：Doris / StarRocks `Query Profile` 文本瓶颈算子与数据倾斜诊断器（`lh-doctor profile`）+ DQC 数据质量校验 SQL 自动生成
+- [ ] **Phase 3**：标准化 Agent Skills (`SKILL.md`) 与轻量 MCP Server（`audit_sql`、`trace_impact`、`analyze_profile`），构建 AI 编程助手的确定性校验闭环
+
+---
+
+## 开源协议
+
+[MIT](LICENSE)

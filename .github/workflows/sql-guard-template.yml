@@ -1,0 +1,71 @@
+# Copy this workflow into `.github/workflows/sql-guard.yml` in your data warehouse repo
+# to run automatic SQL audits and downstream impact checks on every Pull Request.
+name: Lakehouse SQL Guard
+
+on:
+  pull_request:
+    paths:
+      - "**/*.sql"
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  sql-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lakehouse-doctor
+        run: pip install lakehouse-doctor
+
+      - name: Run SQL audit (SARIF)
+        id: audit
+        continue-on-error: true
+        run: |
+          lh-doctor audit ./sql --format sarif > lh-audit.sarif || echo "has_findings=true" >> "$GITHUB_OUTPUT"
+          lh-doctor audit ./sql --format json --fail-on none > lh-audit.json
+
+      - name: Upload SARIF report to GitHub Code Scanning
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: lh-audit.sarif
+
+      - name: Post PR summary comment
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = JSON.parse(fs.readFileSync('lh-audit.json', 'utf8'));
+            const s = report.summary;
+            const lines = [
+              `### 🩺 Lakehouse Doctor SQL Guard`,
+              `- **CRITICAL**: ${s.critical} | **WARNING**: ${s.warning} | **INFO**: ${s.info}`,
+              ``
+            ];
+            for (const d of report.diagnostics.slice(0, 15)) {
+              lines.push(`- **[${d.severity}] ${d.rule_id}** \`${d.file_path}:${d.line}\` — ${d.title}: ${d.message}`);
+            }
+            if (report.diagnostics.length > 15) {
+              lines.push(`\n_...and ${report.diagnostics.length - 15} more findings._`);
+            }
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: lines.join('\n')
+            });
+
+      - name: Fail job on critical SQL issues
+        if: steps.audit.outputs.has_findings == 'true'
+        run: exit 1

@@ -1,0 +1,194 @@
+"""Command-line interface for lakehouse-doctor (`lh-doctor`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from . import __version__
+from .catalog import build_catalog
+from .formatters import (
+    format_audit_json,
+    format_audit_sarif,
+    format_audit_text,
+    format_catalog_text,
+    format_impact_text,
+    format_lineage_text,
+)
+from .html_report import render_lineage_html
+from .lineage import analyze_impact, build_lineage, to_mermaid
+from .models import Severity
+from .parser import discover_sql_files, parse_sql_files
+from .rules import run_audit
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="lh-doctor",
+        description="Zero-cluster SQL static auditor, schema catalog, and lineage analyzer for Doris/StarRocks/Paimon.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # audit
+    p_audit = subparsers.add_parser("audit", help="Run schema-aware DDL & DML SQL audit checks")
+    p_audit.add_argument("path", help="SQL file or project directory")
+    p_audit.add_argument(
+        "--format",
+        choices=["text", "json", "sarif"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    p_audit.add_argument(
+        "--dialect",
+        choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
+        default="auto",
+        help="SQL dialect hint (default: auto)",
+    )
+    p_audit.add_argument(
+        "--fail-on",
+        choices=["critical", "warning", "none"],
+        default="critical",
+        help="Minimum severity that causes a non-zero exit code (default: critical)",
+    )
+
+    # catalog
+    p_cat = subparsers.add_parser("catalog", help="Inspect inferred offline schema catalog")
+    p_cat.add_argument("path", help="SQL file or project directory")
+    p_cat.add_argument("--format", choices=["text", "json"], default="text")
+    p_cat.add_argument(
+        "--dialect",
+        choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
+        default="auto",
+    )
+
+    # lineage
+    p_lin = subparsers.add_parser("lineage", help="Extract table & column lineage graph")
+    p_lin.add_argument("path", help="SQL file or project directory")
+    p_lin.add_argument(
+        "--format",
+        choices=["text", "mermaid", "json", "html"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    p_lin.add_argument("--output", "-o", help="Write output to a file path")
+    p_lin.add_argument(
+        "--dialect",
+        choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
+        default="auto",
+    )
+
+    # impact
+    p_imp = subparsers.add_parser("impact", help="Trace upstream or downstream table/column impact")
+    p_imp.add_argument("path", help="SQL file or project directory")
+    target_grp = p_imp.add_mutually_exclusive_group(required=True)
+    target_grp.add_argument("--table", help="Target table name (e.g. ods_orders)")
+    target_grp.add_argument("--column", help="Target column in TABLE.COL format (e.g. ods_orders.pay_amount)")
+    p_imp.add_argument(
+        "--direction",
+        choices=["downstream", "upstream"],
+        default="downstream",
+        help="Traversal direction (default: downstream)",
+    )
+    p_imp.add_argument("--format", choices=["text", "json"], default="text")
+    p_imp.add_argument(
+        "--dialect",
+        choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
+        default="auto",
+    )
+
+    return parser
+
+
+def _write_output(text: str, output_path: str | None) -> None:
+    if output_path:
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"Wrote output to {out}")
+    else:
+        print(text, end="" if text.endswith("\n") else "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint returning process exit code."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        files = discover_sql_files(args.path)
+        if not files:
+            print(f"Error: no .sql files found under '{args.path}'", file=sys.stderr)
+            return 2
+        statements = parse_sql_files(args.path, dialect=args.dialect)
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    catalog = build_catalog(statements)
+
+    if args.command == "audit":
+        diagnostics = run_audit(statements, catalog)
+        if args.format == "json":
+            output = format_audit_json(diagnostics, len(files), len(catalog.tables))
+        elif args.format == "sarif":
+            output = format_audit_sarif(diagnostics)
+        else:
+            output = format_audit_text(diagnostics, len(files), len(catalog.tables))
+        _write_output(output, None)
+
+        has_critical = any(d.severity == Severity.CRITICAL for d in diagnostics)
+        has_warning = any(d.severity == Severity.WARNING for d in diagnostics)
+        if args.fail_on == "critical" and has_critical:
+            return 1
+        if args.fail_on == "warning" and (has_critical or has_warning):
+            return 1
+        return 0
+
+    if args.command == "catalog":
+        if args.format == "json":
+            output = json.dumps(catalog.to_dict(), indent=2, ensure_ascii=False)
+        else:
+            output = format_catalog_text(catalog)
+        _write_output(output, None)
+        return 0
+
+    if args.command == "lineage":
+        graph = build_lineage(statements, catalog)
+        if args.format == "mermaid":
+            output = to_mermaid(graph)
+        elif args.format == "json":
+            output = json.dumps(graph.to_dict(), indent=2, ensure_ascii=False)
+        elif args.format == "html":
+            output = render_lineage_html(graph)
+        else:
+            output = format_lineage_text(graph)
+        _write_output(output, args.output)
+        return 0
+
+    if args.command == "impact":
+        graph = build_lineage(statements, catalog)
+        if args.column:
+            if "." not in args.column:
+                print("Error: --column must use TABLE.COLUMN format", file=sys.stderr)
+                return 2
+            tbl_part, col_part = args.column.rsplit(".", 1)
+            result = analyze_impact(graph, tbl_part, target_column=col_part, direction=args.direction)
+        else:
+            result = analyze_impact(graph, args.table, direction=args.direction)
+
+        if args.format == "json":
+            output = json.dumps(result.to_dict(), indent=2, ensure_ascii=False)
+        else:
+            output = format_impact_text(result)
+        _write_output(output, None)
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

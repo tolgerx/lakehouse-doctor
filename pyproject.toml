@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lakehouse-doctor"
+version = "0.1.0"
+description = "Zero-cluster offline SQL static auditor, column-level lineage analyzer, and AI Agent toolkit for Apache Doris, StarRocks, Apache Paimon, and Flink SQL."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "tlge04", email = "tlge@mail.ustc.edu.cn" },
+]
+keywords = [
+    "apache-doris",
+    "starrocks",
+    "apache-paimon",
+    "flink-sql",
+    "lakehouse",
+    "sql-linter",
+    "data-lineage",
+    "sqlglot",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Software Development :: Quality Assurance",
+]
+dependencies = [
+    "sqlglot>=25.0",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+lh-doctor = "lakehouse_doctor.cli:main"
+lakehouse-doctor = "lakehouse_doctor.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/tlge04/lakehouse-doctor"
+Repository = "https://github.com/tlge04/lakehouse-doctor"
+Issues = "https://github.com/tlge04/lakehouse-doctor/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

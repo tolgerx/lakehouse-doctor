@@ -1,0 +1,137 @@
+# Lakehouse Doctor (`lh-doctor`)
+
+[![CI](https://github.com/tlge04/lakehouse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/tlge04/lakehouse-doctor/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+**English** | [简体中文](README_CN.md)
+
+**Zero-cluster offline SQL static auditor, cross-file column lineage analyzer, and AI-ready governance CLI for Apache Doris, StarRocks, Apache Paimon, and Flink SQL.**
+
+Unlike regex-only SQL linters, `lakehouse-doctor` first parses your project's `CREATE TABLE` DDLs into an **in-memory Offline Schema Catalog**, then performs genuine **schema-aware** AST diagnostics and **column-level lineage & impact tracing** without connecting to any running database cluster.
+
+---
+
+## Key Capabilities
+
+1. **Offline Schema Catalog (`catalog`)**
+   - Parses Doris (`DUPLICATE` / `UNIQUE` / `AGGREGATE KEY`), StarRocks (`PRIMARY KEY`), and Apache Paimon / Flink SQL (`WITH (...)`, `PARTITIONED BY`) DDLs into a unified catalog of columns, canonical type families, partitions, buckets, and table properties.
+2. **Schema-Aware Static SQL Audit (`audit`)**
+   - **DDL Rules (`LH101`–`LH106`)**: Unique Key missing Merge-on-Write (`enable_unique_key_merge_on_write`), bucket explosion (`>64`) or single-bucket bottleneck, missing partitions on layered tables, missing Paimon `changelog-producer` / `snapshot.time-retained`, hash-bucket skew on partition/status columns, and missing table/column comments.
+   - **DML Rules (`LH201`–`LH209`)**: Partition pruning disabled by function wrap (`DATE_FORMAT(dt, ...)`), missing partition filter on partitioned tables, **cross-table implicit type casts** (`VARCHAR` vs `BIGINT` verified against DDL), `SELECT *`, positional `INSERT`, unconstrained `JOIN`, global `ORDER BY` without `LIMIT`, multiple `COUNT(DISTINCT ...)`, and leading wildcard `LIKE '%...'`.
+   - Outputs terminal text, structured **JSON**, or **SARIF 2.1.0** for GitHub Code Scanning & PR gates.
+3. **Cross-File Column Lineage & Impact Analysis (`lineage`, `impact`)**
+   - Traces `ODS -> DWD -> DWS -> ADS` across CTEs, aliases, `SELECT *` expansion, `UNION ALL`, `INSERT`, `CTAS`, and `CREATE VIEW`.
+   - Exports **Mermaid** diagrams, **JSON**, or a **zero-CDN self-contained single-file HTML interactive explorer**.
+   - Performs hop-by-hop upstream/downstream **table & column impact analysis** (`--column ods_orders.pay_amount`).
+
+---
+
+## Quick Start
+
+```bash
+git clone https://github.com/tlge04/lakehouse-doctor.git
+cd lakehouse-doctor
+python -m venv .venv
+# Linux/macOS: source .venv/bin/activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+Run against the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`):
+
+```bash
+# 1. Inspect the inferred offline schema catalog
+lh-doctor catalog examples/ecommerce_lakehouse
+
+# 2. Run schema-aware DDL & DML audit checks
+lh-doctor audit examples/ecommerce_lakehouse
+
+# 3. Trace downstream column-level impact
+lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
+
+# 4. Export an interactive single-file HTML lineage explorer
+lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
+```
+
+---
+
+## Verified Output (`examples/ecommerce_lakehouse`)
+
+### `lh-doctor audit examples/ecommerce_lakehouse`
+
+```text
+Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
+Summary: 3 CRITICAL | 7 WARNING | 1 INFO
+
+[CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:17 - Implicit type cast in JOIN/WHERE comparison
+  SQL:  ON o.user_id = u.id
+  Why:  Implicit cast in `o.user_id = u.id`: `ods_orders.user_id` (VARCHAR(64)) vs `ods_users.id` (BIGINT).
+  Fix:  Align column types in DDL or explicitly `CAST(o.user_id AS BIGINT)` before joining.
+
+[CRITICAL] LH201 dml/01_dwd_load_order_detail.sql:19 - Partition pruning disabled by function wrap
+  SQL:  WHERE DATE_FORMAT(o.dt, '%Y-%m') = '2026-11'
+  Why:  Partition column `o.dt` is wrapped in `TIME_TO_STR(CAST(o.dt AS TIMESTAMP), '%Y-%m')`, disabling partition pruning.
+  Fix:  Rewrite using a half-open range predicate directly on `o.dt` (e.g. `o.dt >= '2026-11-01' AND o.dt < '2026-12-01'`).
+
+[CRITICAL] LH202 dml/03_ads_gmv_report.sql:8 - Missing partition filter on partitioned table
+  SQL:  SELECT * FROM dws_user_order_1d
+  Why:  Partitioned table `dws_user_order_1d` (partitioned by `dt`) is scanned without a partition predicate.
+  Fix:  Add a filter on `dt` in `WHERE` (or `JOIN ... ON` for outer-joined tables).
+...
+```
+
+### `lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount`
+
+```text
+Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
+
+  [Hop 1 | DWD] dwd_order_detail.pay_amount
+    Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount
+  [Hop 2 | DWS] dws_user_order_1d.total_gmv
+    Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv
+  [Hop 3 | ADS] ads_gmv_dashboard.total_gmv
+    Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv
+```
+
+---
+
+## Audit Rules Reference
+
+| Rule ID | Severity | Scope | Description |
+| :--- | :--- | :--- | :--- |
+| `LH101` | `WARNING` | DDL (Doris/SR) | `UNIQUE KEY` table missing `enable_unique_key_merge_on_write = "true"` |
+| `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64` (tablet proliferation) or `BUCKETS 1` on non-`dim_` table |
+| `LH103` | `WARNING` | DDL | Layered table (`ods_`/`dwd_`/`dws_`/`ads_`) missing partition clause |
+| `LH104` | `WARNING` | DDL (Paimon) | Missing `changelog-producer` or `snapshot.time-retained` / `snapshot.num-retained.max` |
+| `LH105` | `INFO` | DDL | Missing table `COMMENT` or >50% columns missing `COMMENT` |
+| `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` uses solely partition/date/low-cardinality columns |
+| `LH201` | `CRITICAL` | DML | Partition column wrapped in function/arithmetic inside `WHERE` or `JOIN ON` |
+| `LH202` | `CRITICAL` | DML | Partitioned catalog table scanned without any partition filter |
+| `LH203` | `CRITICAL` | DML | Schema-aware implicit type cast across incompatible column families in `JOIN`/`WHERE` |
+| `LH204` | `WARNING` | DML | `SELECT *` used in ETL query (excludes `COUNT(*)`) |
+| `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` omits explicit target column list |
+| `LH206` | `CRITICAL` | DML | Unconstrained `CROSS JOIN`, missing `ON`/`USING`, or trivial `ON 1 = 1` |
+| `LH207` | `WARNING` | DML | Top-level `ORDER BY` without `LIMIT` |
+| `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
+| `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
+
+---
+
+## CI / GitHub PR Gate Integration
+
+A ready-to-use GitHub Actions workflow template is provided at [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml). It runs `lh-doctor audit --format sarif` for GitHub Code Scanning and posts a diagnostic summary comment on Pull Requests.
+
+---
+
+## Roadmap
+
+- [x] **v0.1.0 (Phase 1)**: Offline DDL Catalog (Doris / StarRocks / Paimon), 15 schema-aware DDL/DML rules, cross-file column lineage & impact analysis, single-file HTML explorer, SARIF & CI templates
+- [ ] **Phase 2**: Doris / StarRocks `Query Profile` text bottleneck & data-skew analyzer (`lh-doctor profile`) + DQC assertion SQL generator
+- [ ] **Phase 3**: Open-standard `SKILL.md` suite & lightweight MCP Server (`audit_sql`, `trace_impact`, `analyze_profile`) for deterministic AI coding agent verification loops
+
+---
+
+## License
+
+[MIT](LICENSE)
