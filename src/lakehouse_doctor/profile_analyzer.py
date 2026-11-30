@@ -1,0 +1,434 @@
+"""Doris and StarRocks Query Profile parser, bottleneck detector, and skew analyzer."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable
+
+from .models import (
+    SEVERITY_ORDER,
+    MetricStats,
+    OperatorNode,
+    ProfileFinding,
+    ProfileReport,
+    Severity,
+)
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ns|us|ms|s|m|h)(?![A-Za-z])")
+_BYTES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b", re.IGNORECASE)
+_PAREN_INT_RE = re.compile(r"\((\d+)\)")
+_COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMBT])?\b", re.IGNORECASE)
+
+_FRAGMENT_RE = re.compile(r"^\s*(Fragment\s+\d+)\s*:?\s*$", re.IGNORECASE)
+_PIPELINE_RE = re.compile(
+    r"^\s*(Pipeline(?:\s+\d+)?)\s*(?:\(([^)]*)\))?\s*:?\s*$",
+    re.IGNORECASE,
+)
+_OPERATOR_RE = re.compile(
+    r"^\s*([A-Z][A-Z0-9_]*(?:_OPERATOR)?)\s*\(([^)]*(?:id|plan_node_id)\s*=\s*[^)]*)\)"
+    r"(?:\s*\(([^)]+)\))?(?:\s*\(([^)]+)\))?\s*:\s*$",
+    re.IGNORECASE,
+)
+_KV_METRIC_RE = re.compile(r"^\s*-\s*([A-Za-z0-9_ /]+?)\s*:\s*(.+?)\s*$")
+_STARROCKS_HINT_RE = re.compile(
+    r"\b(OperatorTotalTime|OperatorPeakMemoryUsage|PullRowNum|RawRowsRead|plan_node_id|dop=)\b"
+)
+
+
+def parse_duration_ms(text: str) -> float | None:
+    """Parse compound durations like `14s820ms`, `1s120ms`, `950.000ms`, `1m30s` into ms."""
+    matches = _DURATION_TOKEN_RE.findall(text)
+    if not matches:
+        return None
+    multipliers = {
+        "ns": 1e-6,
+        "us": 1e-3,
+        "ms": 1.0,
+        "s": 1000.0,
+        "m": 60_000.0,
+        "h": 3_600_000.0,
+    }
+    total = 0.0
+    for num_str, unit in matches:
+        total += float(num_str) * multipliers[unit.lower()]
+    return total
+
+
+def parse_bytes(text: str) -> float | None:
+    """Parse byte quantities like `2.85 GB`, `409.60 MB`, `512.00 KB` into bytes."""
+    match = _BYTES_RE.search(text)
+    if not match:
+        return None
+    val = float(match.group(1))
+    unit = match.group(2).upper()
+    scale = {
+        "B": 1.0,
+        "KB": 1024.0,
+        "MB": 1024.0**2,
+        "GB": 1024.0**3,
+        "TB": 1024.0**4,
+    }[unit]
+    return val * scale
+
+
+def parse_count(text: str) -> float | None:
+    """Parse row/item counts like `84.50M (84500000)`, `750.00K`, `1200`."""
+    paren = _PAREN_INT_RE.search(text)
+    if paren:
+        return float(paren.group(1))
+    match = _COUNT_RE.search(text.strip())
+    if not match:
+        return None
+    val = float(match.group(1))
+    suffix = (match.group(2) or "").upper()
+    scale = {"": 1.0, "K": 1e3, "M": 1e6, "B": 1e9, "T": 1e12}[suffix]
+    return val * scale
+
+
+def parse_metric_stats(raw: str, value_parser: Callable[[str], float | None]) -> MetricStats:
+    """Parse Doris (`avg ..., max ..., min ...`) or StarRocks (`val [min=..., max=...]`) stats."""
+    stats = MetricStats()
+    # StarRocks bracketed style: `6s200ms [min=5s100ms, max=7s100ms]`
+    bracket_match = re.match(r"^\s*([^\[]+?)\s*\[([^\]]+)\]\s*$", raw)
+    if bracket_match:
+        lead_val = value_parser(bracket_match.group(1))
+        stats.avg_val = lead_val
+        inner = bracket_match.group(2)
+        for key_name in ("min", "max", "avg", "sum"):
+            m = re.search(rf"\b{key_name}\s*=\s*([^,\]]+)", inner, re.IGNORECASE)
+            if m:
+                parsed = value_parser(m.group(1))
+                setattr(stats, f"{key_name}_val" if key_name != "sum" else "sum_val", parsed)
+        if stats.max_val is None:
+            stats.max_val = lead_val
+        if stats.min_val is None:
+            stats.min_val = lead_val
+        return stats
+
+    # Doris comma-separated style: `sum X, avg Y, max Z, min W`
+    found_labeled = False
+    for label, attr in (("sum", "sum_val"), ("avg", "avg_val"), ("max", "max_val"), ("min", "min_val")):
+        m = re.search(rf"\b{label}\s+([^,]+)", raw, re.IGNORECASE)
+        if m:
+            parsed = value_parser(m.group(1))
+            if parsed is not None:
+                setattr(stats, attr, parsed)
+                found_labeled = True
+
+    if found_labeled:
+        return stats
+
+    single = value_parser(raw)
+    if single is not None:
+        stats.sum_val = single
+        stats.avg_val = single
+        stats.max_val = single
+        stats.min_val = single
+    return stats
+
+
+def _extract_paren_tags(tags: list[str]) -> tuple[str, str, str]:
+    """Extract `(operator_id, distribution, table_name)` from operator header parentheses."""
+    op_id = ""
+    distribution = ""
+    table_name = ""
+    for tag in tags:
+        if not tag:
+            continue
+        for part in tag.split(","):
+            item = part.strip()
+            low = item.lower()
+            if low.startswith(("id=", "plan_node_id=")):
+                op_id = item.split("=", 1)[1].strip()
+            elif low.startswith("table="):
+                table_name = item.split("=", 1)[1].strip()
+            elif low in {"broadcast", "shuffle", "bucket_shuffle", "colocate", "unpartitioned"}:
+                distribution = item.upper()
+    return op_id, distribution, table_name
+
+
+def parse_profile(text: str) -> ProfileReport:
+    """Parse a Doris or StarRocks text Query Profile into structured operators."""
+    engine = "starrocks" if _STARROCKS_HINT_RE.search(text) else "doris"
+    report = ProfileReport(engine=engine, raw_char_count=len(text))
+
+    cur_fragment = ""
+    cur_pipeline = ""
+    cur_instances = 1
+    cur_op: OperatorNode | None = None
+
+    for line in text.splitlines():
+        frag_m = _FRAGMENT_RE.match(line)
+        if frag_m:
+            cur_fragment = frag_m.group(1)
+            cur_pipeline = ""
+            cur_instances = 1
+            cur_op = None
+            continue
+
+        pipe_m = _PIPELINE_RE.match(line)
+        if pipe_m:
+            cur_pipeline = pipe_m.group(1)
+            meta = pipe_m.group(2) or ""
+            inst_m = re.search(r"(?:instance_num|dop)\s*=\s*(\d+)", meta, re.IGNORECASE)
+            cur_instances = int(inst_m.group(1)) if inst_m else 1
+            cur_op = None
+            continue
+
+        op_m = _OPERATOR_RE.match(line)
+        if op_m:
+            op_name = op_m.group(1).upper()
+            tags = [op_m.group(2), op_m.group(3) or "", op_m.group(4) or ""]
+            op_id, dist, tbl_name = _extract_paren_tags(tags)
+            cur_op = OperatorNode(
+                name=op_name,
+                operator_id=op_id,
+                fragment=cur_fragment or "Fragment 0",
+                pipeline=cur_pipeline or "Pipeline 0",
+                instance_num=cur_instances,
+                distribution=dist,
+                table_name=tbl_name,
+            )
+            report.operators.append(cur_op)
+            continue
+
+        kv_m = _KV_METRIC_RE.match(line)
+        if not kv_m:
+            continue
+
+        key = kv_m.group(1).strip()
+        val = kv_m.group(2).strip()
+        low_key = key.lower()
+
+        if cur_op is None:
+            if low_key == "query id":
+                report.query_id = val
+            elif low_key == "total":
+                report.total_time_ms = parse_duration_ms(val) or 0.0
+            elif low_key == "execution time":
+                report.execution_time_ms = parse_duration_ms(val) or 0.0
+            elif low_key == "sql statement":
+                report.sql_statement = val
+            continue
+
+        cur_op.raw_metrics[key] = val
+
+        if low_key in {"exectime", "operatortotaltime", "totaltime"}:
+            cur_op.exec_time_ms = parse_metric_stats(val, parse_duration_ms)
+        elif low_key in {"rowsread", "rawrowsread", "proberows"}:
+            stats = parse_metric_stats(val, parse_count)
+            # Keep whichever has larger rows if both ProbeRows & BuildRows appear
+            cur_val = cur_op.rows_read.sum_val or cur_op.rows_read.max_val or 0.0
+            new_val = stats.sum_val or stats.max_val or 0.0
+            if new_val >= cur_val:
+                cur_op.rows_read = stats
+        elif low_key in {"rowsreturned", "rowsproduced", "pullrownum"}:
+            cur_op.rows_returned = parse_metric_stats(val, parse_count)
+        elif low_key in {"peakmemoryusage", "operatorpeakmemoryusage", "memoryusage"}:
+            cur_op.peak_mem_bytes = parse_metric_stats(val, parse_bytes)
+        elif "spill" in low_key and "bytes" in low_key:
+            sp = parse_bytes(val)
+            if sp:
+                cur_op.spill_bytes += sp
+
+    # Derive time shares, skew ratios, and scan selectivity
+    total_op_ms = sum(
+        (op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0) for op in report.operators
+    )
+    if report.execution_time_ms == 0.0 and report.total_time_ms > 0.0:
+        report.execution_time_ms = report.total_time_ms
+
+    for op in report.operators:
+        op_time = op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0
+        op.time_share_pct = (op_time / total_op_ms * 100.0) if total_op_ms > 0 else 0.0
+
+        if op.exec_time_ms.max_val and op.exec_time_ms.avg_val and op.exec_time_ms.avg_val > 0:
+            op.time_skew_ratio = op.exec_time_ms.max_val / op.exec_time_ms.avg_val
+
+        if op.rows_read.max_val and op.rows_read.avg_val and op.rows_read.avg_val > 0:
+            op.row_skew_ratio = op.rows_read.max_val / op.rows_read.avg_val
+        elif op.rows_returned.max_val and op.rows_returned.avg_val and op.rows_returned.avg_val > 0:
+            op.row_skew_ratio = op.rows_returned.max_val / op.rows_returned.avg_val
+
+        read_total = op.rows_read.sum_val or op.rows_read.avg_val
+        ret_total = op.rows_returned.sum_val or op.rows_returned.avg_val
+        if "SCAN" in op.name and read_total and read_total > 0 and ret_total is not None:
+            op.scan_selectivity = ret_total / read_total
+
+    return report
+
+
+def _bottleneck_advice(op: OperatorNode) -> str:
+    if "JOIN" in op.name:
+        return (
+            "Consider SHUFFLE or COLOCATE join if the build side is large, or filter/pre-aggregate before joining."
+        )
+    if "SCAN" in op.name:
+        return (
+            "Tighten partition/range predicates, add bloom/inverted indexes, or leverage a pre-aggregated Materialized View."
+        )
+    if "AGG" in op.name:
+        return (
+            "Check high-cardinality GROUP BY / COUNT(DISTINCT) keys; consider two-phase aggregation or BITMAP/HLL."
+        )
+    if "EXCHANGE" in op.name:
+        return (
+            "Reduce shuffled columns/rows early or align table bucket keys with join/group keys (Colocate)."
+        )
+    return "Inspect operator predicates, memory limits, and upstream row fan-out."
+
+
+def analyze_profile(text: str) -> ProfileReport:
+    """Parse and diagnose bottlenecks, data skew, and memory issues in a Query Profile."""
+    report = parse_profile(text)
+    findings: list[ProfileFinding] = []
+    gb = 1024.0**3
+    mb = 1024.0**2
+
+    for op in report.operators:
+        op_label = f"{op.name} (id={op.operator_id})" if op.operator_id else op.name
+        max_ms = op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0
+        avg_ms = op.exec_time_ms.avg_val or 0.0
+
+        # LP001: Data skew across instances
+        max_rows = op.rows_read.max_val or op.rows_returned.max_val or 0.0
+        has_time_skew = op.time_skew_ratio >= 3.0 and max_ms >= 50.0
+        has_row_skew = op.row_skew_ratio >= 3.0 and max_rows >= 10_000.0
+        skew = max(op.time_skew_ratio if has_time_skew else 1.0, op.row_skew_ratio if has_row_skew else 1.0)
+        if has_time_skew or has_row_skew:
+            sev = (
+                Severity.CRITICAL
+                if (skew >= 5.0 or (skew >= 3.0 and max_ms >= 2000.0))
+                else Severity.WARNING
+            )
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP001",
+                    severity=sev,
+                    title="Severe instance data skew",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Operator `{op_label}` exhibits {op.time_skew_ratio:.1f}x time skew "
+                        f"(max={max_ms:.0f}ms vs avg={avg_ms:.0f}ms) and {op.row_skew_ratio:.1f}x row skew."
+                    ),
+                    suggestion=(
+                        "Check NULL or hot join/group keys; filter skewed keys before joining or salt hot keys."
+                    ),
+                )
+            )
+
+        # LP002: Dominant time bottleneck
+        if op.time_share_pct >= 40.0 or max_ms >= 5000.0:
+            sev = (
+                Severity.CRITICAL
+                if (op.time_share_pct >= 50.0 and max_ms >= 3000.0)
+                else Severity.WARNING
+            )
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP002",
+                    severity=sev,
+                    title="Dominant execution bottleneck operator",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Operator `{op_label}` accounts for {op.time_share_pct:.1f}% of operator max time "
+                        f"(max={max_ms:.0f}ms)."
+                    ),
+                    suggestion=_bottleneck_advice(op),
+                )
+            )
+
+        # LP003: Low scan filter efficiency
+        read_total = op.rows_read.sum_val or op.rows_read.avg_val or 0.0
+        if "SCAN" in op.name and (
+            (read_total >= 10_000_000 and op.scan_selectivity is not None and op.scan_selectivity < 0.20)
+            or read_total >= 50_000_000
+        ):
+            sel_pct = (op.scan_selectivity * 100.0) if op.scan_selectivity is not None else 100.0
+            tbl_hint = f" on `{op.table_name}`" if op.table_name else ""
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP003",
+                    severity=Severity.WARNING,
+                    title="Heavy scan with low filter selectivity",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Scan{tbl_hint} read {read_total / 1e6:.1f}M rows with {sel_pct:.2f}% selectivity."
+                    ),
+                    suggestion=(
+                        "Ensure partition pruning is active, add inverted/bloom-filter indexes on filter columns, "
+                        "or align prefix/sort keys."
+                    ),
+                )
+            )
+
+        # LP004: Broadcast join memory / row explosion
+        peak_max = op.peak_mem_bytes.max_val or op.peak_mem_bytes.avg_val or 0.0
+        if "JOIN" in op.name and op.distribution == "BROADCAST" and (
+            peak_max >= 512.0 * mb or read_total >= 5_000_000
+        ):
+            sev = Severity.CRITICAL if peak_max >= 1.0 * gb else Severity.WARNING
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP004",
+                    severity=sev,
+                    title="Heavy BROADCAST join memory/fan-out risk",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"BROADCAST join `{op_label}` reached {peak_max / gb:.2f} GB peak memory "
+                        f"and processed {read_total / 1e6:.1f}M probe/read rows."
+                    ),
+                    suggestion=(
+                        "Use a SHUFFLE hint (`/*+ [shuffle] */`) or align Colocate Join bucket keys to avoid "
+                        "replicating the build table across every BE instance."
+                    ),
+                )
+            )
+
+        # LP005: High peak memory or spill
+        if peak_max >= 1.5 * gb or op.spill_bytes > 0.0:
+            sev = Severity.CRITICAL if (op.spill_bytes > 0.0 or peak_max >= 4.0 * gb) else Severity.WARNING
+            spill_msg = f", spilled {op.spill_bytes / mb:.1f} MB to disk" if op.spill_bytes > 0 else ""
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP005",
+                    severity=sev,
+                    title="High operator memory consumption",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Operator `{op_label}` peaked at {peak_max / gb:.2f} GB memory{spill_msg}."
+                    ),
+                    suggestion=(
+                        "Prune unused columns early, switch broadcast joins to shuffle/colocate, or increase query mem_limit."
+                    ),
+                )
+            )
+
+        # LP006: Heavy network exchange
+        bytes_sent = parse_bytes(op.raw_metrics.get("BytesSent", "")) or 0.0
+        if "EXCHANGE" in op.name and (op.time_share_pct >= 25.0 or bytes_sent >= 1.0 * gb):
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP006",
+                    severity=Severity.WARNING,
+                    title="Heavy network shuffle / exchange traffic",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Exchange `{op_label}` transferred {bytes_sent / gb:.2f} GB "
+                        f"({op.time_share_pct:.1f}% time share)."
+                    ),
+                    suggestion=(
+                        "Project only needed columns before shuffle and consider Colocate Join on aligned bucket keys."
+                    ),
+                )
+            )
+
+    findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.rule_id, f.operator))
+    report.findings = findings
+    return report

@@ -24,6 +24,11 @@ Unlike regex-only SQL linters, `lakehouse-doctor` first parses your project's `C
    - Traces `ODS -> DWD -> DWS -> ADS` across CTEs, aliases, `SELECT *` expansion, `UNION ALL`, `INSERT`, `CTAS`, and `CREATE VIEW`.
    - Exports **Mermaid** diagrams, **JSON**, or a **zero-CDN self-contained single-file HTML interactive explorer**.
    - Performs hop-by-hop upstream/downstream **table & column impact analysis** (`--column ods_orders.pay_amount`).
+4. **Doris / StarRocks Query Profile Analyzer (`profile`)**
+   - Parses multi-fragment execution profiles, builds a terminal & HTML flame-tree comparing `avg` vs `max` operator time, and flags **data skew (`LP001`)**, **dominant bottlenecks (`LP002`)**, **low scan selectivity (`LP003`)**, **broadcast join memory explosion (`LP004`)**, **high memory/spill (`LP005`)**, and **heavy network exchange (`LP006`)**.
+   - Exports `--format ai-json` for token-efficient AI agent SQL tuning.
+5. **Schema + Lineage DQC SQL Generator (`dqc`)**
+   - Automatically generates runnable SQL assertions for **freshness (`COUNT(*) > 0`)**, **PK/Unique key uniqueness**, **NOT NULL checks**, **non-negative metric sanity**, and **upstream-downstream lineage reconciliation**.
 
 ---
 
@@ -52,6 +57,13 @@ lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
 
 # 4. Export an interactive single-file HTML lineage explorer
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
+
+# 5. Diagnose a Doris/StarRocks Query Profile & export HTML flame-tree
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --format html --output profile.html
+
+# 6. Generate DQC SQL assertions from DDL + lineage
+lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```
 
 ---
@@ -94,6 +106,33 @@ Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv
 ```
 
+### `lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt`
+
+```text
+Lakehouse Doctor Query Profile  (engine: DORIS, total: 14.82s, operators: 5, findings: 6)
+Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
+
+[CRITICAL] LP001 Fragment 1 / HASH_JOIN_OPERATOR (id=4) - Severe instance data skew
+  Why: Operator `HASH_JOIN_OPERATOR (id=4)` exhibits 7.9x time skew (max=9820ms vs avg=1240ms) and 8.7x row skew.
+[CRITICAL] LP002 Fragment 1 / HASH_JOIN_OPERATOR (id=4) - Dominant execution bottleneck operator
+  Why: Operator `HASH_JOIN_OPERATOR (id=4)` accounts for 64.8% of operator max time (max=9820ms).
+[CRITICAL] LP004 Fragment 1 / HASH_JOIN_OPERATOR (id=4) - Heavy BROADCAST join memory/fan-out risk
+  Why: BROADCAST join `HASH_JOIN_OPERATOR (id=4)` reached 2.85 GB peak memory and processed 84.5M probe/read rows.
+[WARNING] LP003 Fragment 2 / OLAP_SCAN_OPERATOR (id=2) - Heavy scan with low filter selectivity
+  Why: Scan on `dwd_order_detail` read 180.0M rows with 6.67% selectivity.
+```
+
+### `lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail`
+
+```sql
+SELECT
+    'DQC_PK_UNIQUE_DWD_ORDER_DETAIL' AS check_id,
+    'dwd_order_detail' AS table_name,
+    COUNT(*) - COUNT(DISTINCT CONCAT_WS('#', order_id, dt)) AS metric_value,
+    CASE WHEN COUNT(*) = COUNT(DISTINCT CONCAT_WS('#', order_id, dt)) THEN 'PASS' ELSE 'FAIL' END AS status
+FROM dwd_order_detail WHERE dt = '${biz_date}';
+```
+
 ---
 
 ## Audit Rules Reference
@@ -115,6 +154,12 @@ Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
 | `LH207` | `WARNING` | DML | Top-level `ORDER BY` without `LIMIT` |
 | `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
 | `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
+| `LP001` | `CRITICAL`/`WARNING` | Profile | Severe instance data skew (`>=3x` time or row skew across instances) |
+| `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>=40%` time share or `>=5s`) |
+| `LP003` | `WARNING` | Profile | Heavy scan with low filter selectivity (`<20%` on `>=10M` rows) |
+| `LP004` | `CRITICAL`/`WARNING` | Profile | Heavy `BROADCAST` join memory/fan-out risk |
+| `LP005` | `CRITICAL`/`WARNING` | Profile | High operator peak memory (`>=1.5 GB`) or disk spill |
+| `LP006` | `WARNING` | Profile | Heavy network shuffle / exchange traffic (`>=1 GB` or `>=25%` time share) |
 
 ---
 
@@ -127,7 +172,7 @@ A ready-to-use GitHub Actions workflow template is provided at [`.github/workflo
 ## Roadmap
 
 - [x] **v0.1.0 (Phase 1)**: Offline DDL Catalog (Doris / StarRocks / Paimon), 15 schema-aware DDL/DML rules, cross-file column lineage & impact analysis, single-file HTML explorer, SARIF & CI templates
-- [ ] **Phase 2**: Doris / StarRocks `Query Profile` text bottleneck & data-skew analyzer (`lh-doctor profile`) + DQC assertion SQL generator
+- [x] **v0.2.0 (Phase 2)**: Doris / StarRocks `Query Profile` text bottleneck & data-skew analyzer (`lh-doctor profile`, HTML flame-tree & AI summary JSON) + DQC assertion SQL generator (`lh-doctor dqc`)
 - [ ] **Phase 3**: Open-standard `SKILL.md` suite & lightweight MCP Server (`audit_sql`, `trace_impact`, `analyze_profile`) for deterministic AI coding agent verification loops
 
 ---

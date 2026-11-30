@@ -20,6 +20,11 @@
    - 穿透多层 CTE、表别名、`SELECT *` 展开、`UNION ALL`、`INSERT`、`CTAS` 与 `CREATE VIEW`，构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘图。
    - 支持导出 **Mermaid** 流程图、**JSON**，以及 **零外部 CDN 的单文件交互式 HTML 血缘浏览器**。
    - 支持表级 / 字段级上下游变更影响面追踪（例如 `ods_orders.pay_amount` 改动会影响下游哪几层表和指标）。
+4. **Doris / StarRocks 慢查询 `Query Profile` 剖析器 (`profile`)**
+   - 解析 Doris / StarRocks 文本 Profile，自动计算耗时占比与实例间时间/行数倾斜度，定位 **数据倾斜 (`LP001`)**、**瓶颈算子 (`LP002`)**、**低过滤率 Scan (`LP003`)**、**Broadcast Join 内存膨胀 (`LP004`)**、**高内存/落盘 (`LP005`)** 与 **重网络 Shuffle (`LP006`)**。
+   - 支持导出终端/单文件 **HTML 火焰树报告** 及面向 AI Agent 调优的 **精简结构化摘要 (`--format ai-json`)**。
+5. **Schema + 血缘驱动的 DQC 数据质量校验 SQL 生成器 (`dqc`)**
+   - 自动结合表模型主键、非空约束、业务指标字段及血缘上下游关系，一键生成 **分区新鲜度 (`COUNT(*) > 0`)**、**主键唯一性**、**非空校验**、**指标非负校验** 及 **上下游对账 SQL**。
 
 ---
 
@@ -48,6 +53,13 @@ lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
 
 # 4. 导出单文件交互式 HTML 血缘图（浏览器直接双击打开）
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
+
+# 5. 一键诊断 Doris / StarRocks Query Profile 文本并生成 HTML 火焰树
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --format html --output profile.html
+
+# 6. 自动生成表级/全仓 DQC 数据质量校验 SQL
+lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```
 
 ---
@@ -90,6 +102,33 @@ Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv
 ```
 
+### `lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt`
+
+```text
+Lakehouse Doctor Query Profile  (engine: DORIS, total: 14.82s, operators: 5, findings: 6)
+Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
+
+[CRITICAL] LP001 Fragment 1 / HASH_JOIN_OPERATOR (id=4) - Severe instance data skew
+  Why: Operator `HASH_JOIN_OPERATOR (id=4)` exhibits 7.9x time skew (max=9820ms vs avg=1240ms) and 8.7x row skew.
+[CRITICAL] LP002 Fragment 1 / HASH_JOIN_OPERATOR (id=4) - Dominant execution bottleneck operator
+  Why: Operator `HASH_JOIN_OPERATOR (id=4)` accounts for 64.8% of operator max time (max=9820ms).
+[CRITICAL] LP004 Fragment 1 / HASH_JOIN_OPERATOR (id=4) - Heavy BROADCAST join memory/fan-out risk
+  Why: BROADCAST join `HASH_JOIN_OPERATOR (id=4)` reached 2.85 GB peak memory and processed 84.5M probe/read rows.
+[WARNING] LP003 Fragment 2 / OLAP_SCAN_OPERATOR (id=2) - Heavy scan with low filter selectivity
+  Why: Scan on `dwd_order_detail` read 180.0M rows with 6.67% selectivity.
+```
+
+### `lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail`
+
+```sql
+SELECT
+    'DQC_PK_UNIQUE_DWD_ORDER_DETAIL' AS check_id,
+    'dwd_order_detail' AS table_name,
+    COUNT(*) - COUNT(DISTINCT CONCAT_WS('#', order_id, dt)) AS metric_value,
+    CASE WHEN COUNT(*) = COUNT(DISTINCT CONCAT_WS('#', order_id, dt)) THEN 'PASS' ELSE 'FAIL' END AS status
+FROM dwd_order_detail WHERE dt = '${biz_date}';
+```
+
 ---
 
 ## CI / PR 自动门禁集成
@@ -101,7 +140,7 @@ Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
 ## 演进路线图
 
 - [x] **v0.1.0 (Phase 1)**：离线 DDL Catalog（Doris / StarRocks / Paimon）、15 条 Schema-Aware 审计规则、跨文件字段级血缘与影响分析、单文件 HTML 可视化、SARIF 与 CI 门禁模板
-- [ ] **Phase 2**：Doris / StarRocks `Query Profile` 文本瓶颈算子与数据倾斜诊断器（`lh-doctor profile`）+ DQC 数据质量校验 SQL 自动生成
+- [x] **v0.2.0 (Phase 2)**：Doris / StarRocks `Query Profile` 文本瓶颈算子与数据倾斜诊断器（`lh-doctor profile`、HTML 火焰树与 AI 摘要 JSON）+ DQC 数据质量校验 SQL 自动生成（`lh-doctor dqc`）
 - [ ] **Phase 3**：标准化 Agent Skills (`SKILL.md`) 与轻量 MCP Server（`audit_sql`、`trace_impact`、`analyze_profile`），构建 AI 编程助手的确定性校验闭环
 
 ---

@@ -7,10 +7,11 @@ import json
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from . import __version__
-from .models import Catalog, Diagnostic, ImpactResult, LineageGraph, Severity
+from .models import Catalog, Diagnostic, ImpactResult, LineageGraph, ProfileReport, Severity
 from .rules import RULE_SPECS
 
 _SEVERITY_STYLES = {
@@ -58,9 +59,9 @@ def format_audit_text(diagnostics: list[Diagnostic], file_count: int, table_coun
             f"[bold]{diag.rule_id}[/bold] {diag.file_path}:{diag.line} - {diag.title}"
         )
         if diag.sql_snippet:
-            console.print(f"  SQL:  {diag.sql_snippet}")
-        console.print(f"  Why:  {diag.message}")
-        console.print(f"  Fix:  {diag.suggestion}\n")
+            console.print(f"  SQL:  {rich_escape(diag.sql_snippet)}")
+        console.print(f"  Why:  {rich_escape(diag.message)}")
+        console.print(f"  Fix:  {rich_escape(diag.suggestion)}\n")
 
     return buf.getvalue()
 
@@ -217,4 +218,92 @@ def format_impact_text(result: ImpactResult) -> str:
         chain = " -> ".join(node.path)
         console.print(f"  [Hop {node.hop} | {node.layer}] {label}")
         console.print(f"    Path: {chain}")
+    return buf.getvalue()
+
+
+def _fmt_ms(val: float | None) -> str:
+    if val is None:
+        return "-"
+    return f"{val / 1000.0:.2f}s" if val >= 1000.0 else f"{val:.1f}ms"
+
+
+def _fmt_bytes(val: float | None) -> str:
+    if not val:
+        return "-"
+    gb = 1024.0**3
+    mb = 1024.0**2
+    if val >= gb:
+        return f"{val / gb:.2f} GB"
+    if val >= mb:
+        return f"{val / mb:.1f} MB"
+    return f"{val / 1024.0:.1f} KB"
+
+
+def format_profile_text(report: ProfileReport) -> str:
+    """Format parsed Query Profile operators, skew bars, and findings as terminal text."""
+    console, buf = _make_buffer_console(width=116)
+    total_ms = report.total_time_ms or report.execution_time_ms
+    console.print(
+        f"[bold]Lakehouse Doctor Query Profile[/bold]  "
+        f"(engine: {report.engine.upper()}, total: {_fmt_ms(total_ms)}, "
+        f"operators: {len(report.operators)}, findings: {len(report.findings)})"
+    )
+    if report.query_id:
+        console.print(f"Query ID: {report.query_id}")
+    if report.sql_statement:
+        snippet = report.sql_statement[:140] + ("..." if len(report.sql_statement) > 140 else "")
+        console.print(f"SQL:      {snippet}")
+    console.print("")
+
+    if report.operators:
+        max_op_ms = max(
+            (op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0)
+            for op in report.operators
+        ) or 1.0
+        table = Table(title="Execution Flame Tree")
+        table.add_column("Fragment")
+        table.add_column("Operator", style="bold cyan")
+        table.add_column("Bar (Max Time)", no_wrap=True)
+        table.add_column("Avg / Max", justify="right")
+        table.add_column("Share", justify="right")
+        table.add_column("Skew", justify="right")
+        table.add_column("Peak Mem", justify="right")
+
+        for op in report.operators:
+            op_max = op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0
+            op_avg = op.exec_time_ms.avg_val
+            bar_len = max(1, min(18, int(round((op_max / max_op_ms) * 18))))
+            bar = "#" * bar_len + "-" * (18 - bar_len)
+            tag = f" [{op.distribution}]" if op.distribution else (f" [{op.table_name}]" if op.table_name else "")
+            skew_val = max(op.time_skew_ratio, op.row_skew_ratio)
+            skew_str = f"{skew_val:.1f}x"
+            if skew_val >= 3.0:
+                skew_str = f"[red]{skew_str}[/red]"
+            mem = _fmt_bytes(op.peak_mem_bytes.max_val or op.peak_mem_bytes.avg_val)
+            table.add_row(
+                op.fragment,
+                f"{op.name}{tag}",
+                bar,
+                f"{_fmt_ms(op_avg)} / {_fmt_ms(op_max)}",
+                f"{op.time_share_pct:.1f}%",
+                skew_str,
+                mem,
+            )
+        console.print(table)
+        console.print("")
+
+    console.print("[bold]Profile Findings:[/bold]")
+    if not report.findings:
+        console.print("  [green]No major bottlenecks or data skew detected.[/green]")
+        return buf.getvalue()
+
+    for finding in report.findings:
+        style = _SEVERITY_STYLES[finding.severity]
+        console.print(
+            f"[{style}][{finding.severity.value}][/{style}] "
+            f"[bold]{finding.rule_id}[/bold] {rich_escape(finding.fragment)} / {rich_escape(finding.operator)} - {rich_escape(finding.title)}"
+        )
+        console.print(f"  Why: {rich_escape(finding.message)}")
+        console.print(f"  Fix: {rich_escape(finding.suggestion)}\n")
+
     return buf.getvalue()

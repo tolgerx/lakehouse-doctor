@@ -1,0 +1,23 @@
+Query:
+  Summary:
+     - Query ID: 4a18d7e2-3c90-41b2-a119-5501f8c30012
+     - Start Time: 2026-11-30 22:40:12
+     - End Time: 2026-11-30 22:40:20
+     - Total: 8s400ms
+     - Query State: Finished
+     - StarRocks Version: 3.3.4
+     - Sql Statement: SELECT dt, COUNT(*) AS cnt, SUM(pay_amount) AS gmv FROM dwd_order_detail WHERE order_status = 'PAID' GROUP BY dt
+  Execution:
+     Fragment 0:
+       Pipeline (dop=8):
+         AGGREGATE (plan_node_id=1):
+           CommonMetrics:
+             - OperatorTotalTime: 950.000ms [min=800.000ms, max=1s100ms]
+             - PullRowNum: 250.00K
+             - OperatorPeakMemoryUsage: 180.00 MB
+         OLAP_SCAN (plan_node_id=0) (table=dwd_order_detail):
+           CommonMetrics:
+             - OperatorTotalTime: 6s200ms [min=5s100ms, max=7s100ms]
+             - RawRowsRead: 120.00M
+             - PullRowNum: 5.00M
+             - OperatorPeakMemoryUsage: 420.00 MB

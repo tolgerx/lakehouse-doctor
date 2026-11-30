@@ -1,0 +1,41 @@
+Query Profile:
+  Summary:
+    - Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
+    - Start Time: 2026-11-30 22:14:08
+    - End Time: 2026-11-30 22:14:22
+    - Total: 14s820ms
+    - Query State: FINISHED
+    - Doris Version: 2.1.6
+    - User: etl_prod
+    - Default Db: ecommerce_dw
+    - Sql Statement: SELECT u.vip_level, COUNT(DISTINCT o.order_id) AS order_cnt, SUM(o.pay_amount) AS gmv FROM dwd_order_detail o JOIN ods_users u ON o.user_id = u.id WHERE o.dt >= '2026-11-01' GROUP BY u.vip_level
+  Execution Profile:
+    Fragment 0:
+      Pipeline 0 (instance_num=16):
+        RESULT_SINK_OPERATOR (id=0):
+          - ExecTime: avg 42.000ms, max 78.500ms, min 18.200ms
+          - RowsProduced: sum 10 (10), avg 1 (1), max 10 (10), min 0 (0)
+          - PeakMemoryUsage: sum 16.00 MB, avg 1.00 MB, max 2.50 MB, min 512.00 KB
+    Fragment 1:
+      Pipeline 0 (instance_num=16):
+        AGGREGATION_OPERATOR (id=6):
+          - ExecTime: avg 680.000ms, max 1s120ms, min 420.000ms
+          - RowsProduced: sum 1.20M (1200000), avg 75.00K (75000), max 98.00K (98000), min 52.00K (52000)
+          - PeakMemoryUsage: sum 1.28 GB, avg 81.92 MB, max 120.00 MB, min 64.00 MB
+        HASH_JOIN_OPERATOR (id=4) (BROADCAST):
+          - ExecTime: avg 1s240ms, max 9s820ms, min 180.500ms
+          - ProbeRows: sum 84.50M (84500000), avg 5.28M (5281250), max 46.20M (46200000), min 1.10M (1100000)
+          - BuildRows: sum 3.20M (3200000), avg 200.00K (200000), max 200.00K (200000), min 200.00K (200000)
+          - RowsProduced: sum 12.40M (12400000), avg 775.00K (775000), max 9.80M (9800000), min 85.00K (85000)
+          - PeakMemoryUsage: sum 6.40 GB, avg 409.60 MB, max 2.85 GB, min 128.00 MB
+        EXCHANGE_OPERATOR (id=3):
+          - ExecTime: avg 920.000ms, max 1s450ms, min 610.000ms
+          - RowsProduced: sum 12.00M (12000000), avg 750.00K (750000), max 1.05M (1050000), min 580.00K (580000)
+          - BytesSent: sum 1.85 GB, avg 118.40 MB, max 162.00 MB, min 90.00 MB
+    Fragment 2:
+      Pipeline 0 (instance_num=16):
+        OLAP_SCAN_OPERATOR (id=2) (table=dwd_order_detail):
+          - ExecTime: avg 2s150ms, max 2s680ms, min 1s720ms
+          - RowsRead: sum 180.00M (180000000), avg 11.25M (11250000), max 13.40M (13400000), min 9.80M (9800000)
+          - RowsReturned: sum 12.00M (12000000), avg 750.00K (750000), max 910.00K (910000), min 620.00K (620000)
+          - PeakMemoryUsage: sum 1.60 GB, avg 102.40 MB, max 140.00 MB, min 85.00 MB

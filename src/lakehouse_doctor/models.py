@@ -110,6 +110,7 @@ class TableSchema:
     engine: str = "generic"  # doris | starrocks | paimon | flink | generic
     table_model: str = "UNKNOWN"  # DUPLICATE | UNIQUE | AGGREGATE | PRIMARY | UNKNOWN
     columns: dict[str, ColumnInfo] = field(default_factory=dict)
+    key_columns: list[str] = field(default_factory=list)
     partition_columns: list[str] = field(default_factory=list)
     bucket_columns: list[str] = field(default_factory=list)
     bucket_count: int | str | None = None
@@ -143,6 +144,7 @@ class TableSchema:
             "engine": self.engine,
             "table_model": self.table_model,
             "columns": [c.to_dict() for c in self.columns.values()],
+            "key_columns": self.key_columns,
             "partition_columns": self.partition_columns,
             "bucket_columns": self.bucket_columns,
             "bucket_count": self.bucket_count,
@@ -334,4 +336,230 @@ class ImpactResult:
             "total_affected": len(self.affected),
             "by_layer": by_layer,
             "affected": [a.to_dict() for a in self.affected],
+        }
+
+
+@dataclass(slots=True)
+class MetricStats:
+    """Aggregated operator metric statistics across fragment/pipeline instances."""
+
+    sum_val: float | None = None
+    avg_val: float | None = None
+    max_val: float | None = None
+    min_val: float | None = None
+
+    def to_dict(self) -> dict[str, float | None]:
+        return {
+            "sum": self.sum_val,
+            "avg": self.avg_val,
+            "max": self.max_val,
+            "min": self.min_val,
+        }
+
+
+@dataclass(slots=True)
+class OperatorNode:
+    """Parsed execution operator node from a Doris or StarRocks Query Profile."""
+
+    name: str
+    operator_id: str = ""
+    fragment: str = ""
+    pipeline: str = ""
+    instance_num: int = 1
+    distribution: str = ""
+    table_name: str = ""
+    exec_time_ms: MetricStats = field(default_factory=MetricStats)
+    rows_read: MetricStats = field(default_factory=MetricStats)
+    rows_returned: MetricStats = field(default_factory=MetricStats)
+    peak_mem_bytes: MetricStats = field(default_factory=MetricStats)
+    spill_bytes: float = 0.0
+    raw_metrics: dict[str, str] = field(default_factory=dict)
+    time_share_pct: float = 0.0
+    time_skew_ratio: float = 1.0
+    row_skew_ratio: float = 1.0
+    scan_selectivity: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "operator_id": self.operator_id,
+            "fragment": self.fragment,
+            "pipeline": self.pipeline,
+            "instance_num": self.instance_num,
+            "distribution": self.distribution,
+            "table_name": self.table_name,
+            "exec_time_ms": self.exec_time_ms.to_dict(),
+            "rows_read": self.rows_read.to_dict(),
+            "rows_returned": self.rows_returned.to_dict(),
+            "peak_mem_bytes": self.peak_mem_bytes.to_dict(),
+            "spill_bytes": self.spill_bytes,
+            "time_share_pct": round(self.time_share_pct, 2),
+            "time_skew_ratio": round(self.time_skew_ratio, 2),
+            "row_skew_ratio": round(self.row_skew_ratio, 2),
+            "scan_selectivity": (
+                round(self.scan_selectivity, 4) if self.scan_selectivity is not None else None
+            ),
+        }
+
+
+@dataclass(slots=True)
+class ProfileFinding:
+    """Diagnostic finding discovered inside a Query Profile."""
+
+    rule_id: str
+    severity: Severity
+    title: str
+    operator: str
+    fragment: str
+    message: str
+    suggestion: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "severity": self.severity.value,
+            "title": self.title,
+            "operator": self.operator,
+            "fragment": self.fragment,
+            "message": self.message,
+            "suggestion": self.suggestion,
+        }
+
+
+@dataclass(slots=True)
+class ProfileReport:
+    """Parsed and diagnosed Doris / StarRocks Query Profile report."""
+
+    query_id: str = ""
+    engine: str = "doris"
+    total_time_ms: float = 0.0
+    execution_time_ms: float = 0.0
+    sql_statement: str = ""
+    operators: list[OperatorNode] = field(default_factory=list)
+    findings: list[ProfileFinding] = field(default_factory=list)
+    raw_char_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "query_id": self.query_id,
+            "engine": self.engine,
+            "total_time_ms": round(self.total_time_ms, 2),
+            "execution_time_ms": round(self.execution_time_ms, 2),
+            "sql_statement": self.sql_statement,
+            "operator_count": len(self.operators),
+            "finding_count": len(self.findings),
+            "findings": [f.to_dict() for f in self.findings],
+            "operators": [op.to_dict() for op in self.operators],
+        }
+
+    def to_ai_summary_dict(self) -> dict[str, Any]:
+        """Return a token-compressed structured summary tailored for LLM / AI Agents."""
+        import json
+
+        top_ops = sorted(
+            self.operators,
+            key=lambda o: (o.exec_time_ms.max_val or o.exec_time_ms.avg_val or 0.0),
+            reverse=True,
+        )[:5]
+        payload: dict[str, Any] = {
+            "query_id": self.query_id,
+            "engine": self.engine,
+            "total_time_ms": round(self.total_time_ms, 2),
+            "execution_time_ms": round(self.execution_time_ms, 2),
+            "sql_statement": self.sql_statement,
+            "findings": [f.to_dict() for f in self.findings],
+            "top_bottleneck_operators": [
+                {
+                    "name": op.name,
+                    "operator_id": op.operator_id,
+                    "fragment": op.fragment,
+                    "distribution": op.distribution,
+                    "table_name": op.table_name,
+                    "max_time_ms": op.exec_time_ms.max_val,
+                    "avg_time_ms": op.exec_time_ms.avg_val,
+                    "time_share_pct": round(op.time_share_pct, 2),
+                    "time_skew_ratio": round(op.time_skew_ratio, 2),
+                    "row_skew_ratio": round(op.row_skew_ratio, 2),
+                    "peak_mem_max_bytes": op.peak_mem_bytes.max_val,
+                    "scan_selectivity": (
+                        round(op.scan_selectivity, 4)
+                        if op.scan_selectivity is not None
+                        else None
+                    ),
+                }
+                for op in top_ops
+            ],
+        }
+        compact_len = len(json.dumps(payload, ensure_ascii=False))
+        compression_ratio = (
+            round(1.0 - (compact_len / self.raw_char_count), 4)
+            if self.raw_char_count > 0
+            else 0.0
+        )
+        payload["compression_stats"] = {
+            "raw_chars": self.raw_char_count,
+            "summary_chars": compact_len,
+            "compression_ratio": compression_ratio,
+        }
+        return payload
+
+
+@dataclass(slots=True)
+class DqcCheck:
+    """Generated Data Quality Check (DQC) SQL assertion."""
+
+    check_id: str
+    table: str
+    layer: str
+    category: str  # freshness | uniqueness | null_rate | non_negative | reconciliation
+    title: str
+    severity: Severity
+    sql: str
+    description: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check_id": self.check_id,
+            "table": self.table,
+            "layer": self.layer,
+            "category": self.category,
+            "title": self.title,
+            "severity": self.severity.value,
+            "description": self.description,
+            "sql": self.sql,
+        }
+
+
+@dataclass(slots=True)
+class DqcSuite:
+    """Collection of generated DQC assertion queries."""
+
+    checks: list[DqcCheck] = field(default_factory=list)
+    date_var: str = "${biz_date}"
+
+    def to_sql(self) -> str:
+        lines = [
+            "-- Generated by lakehouse-doctor (lh-doctor dqc)",
+            f"-- Partition date variable: {self.date_var}",
+            f"-- Total checks: {len(self.checks)}",
+            "",
+        ]
+        for chk in self.checks:
+            lines.append(
+                f"-- [{chk.severity.value}] {chk.check_id} ({chk.layer}.{chk.table} | {chk.category}): {chk.title}"
+            )
+            lines.append(f"-- {chk.description}")
+            lines.append(chk.sql.rstrip(";") + ";")
+            lines.append("")
+        return "\n".join(lines)
+
+    def to_dict(self) -> dict[str, Any]:
+        by_category: dict[str, int] = {}
+        for chk in self.checks:
+            by_category[chk.category] = by_category.get(chk.category, 0) + 1
+        return {
+            "date_var": self.date_var,
+            "total_checks": len(self.checks),
+            "by_category": by_category,
+            "checks": [c.to_dict() for c in self.checks],
         }

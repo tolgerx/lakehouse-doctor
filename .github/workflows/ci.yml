@@ -39,3 +39,5 @@ jobs:
           lh-doctor audit examples/ecommerce_lakehouse --fail-on none
           lh-doctor lineage examples/ecommerce_lakehouse --format mermaid
           lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
+          lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+          lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail

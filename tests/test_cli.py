@@ -12,6 +12,10 @@ def _examples_dir() -> str:
     return str(Path(__file__).resolve().parents[1] / "examples" / "ecommerce_lakehouse")
 
 
+def _profiles_dir() -> Path:
+    return Path(__file__).resolve().parents[1] / "examples" / "profiles"
+
+
 def test_cli_audit_exit_codes_and_formats(capsys) -> None:
     # Default --fail-on critical returns 1 on ecommerce_lakehouse
     code = main(["audit", _examples_dir()])
@@ -50,3 +54,33 @@ def test_cli_catalog_lineage_and_impact(tmp_path: Path, capsys) -> None:
     assert main(["impact", _examples_dir(), "--column", "ods_orders.pay_amount", "--format", "json"]) == 0
     imp_payload = json.loads(capsys.readouterr().out)
     assert imp_payload["total_affected"] == 3
+
+
+def test_cli_profile_and_dqc(tmp_path: Path, capsys) -> None:
+    doris_profile = str(_profiles_dir() / "doris_skewed_broadcast_join.txt")
+
+    assert main(["profile", doris_profile]) == 0
+    prof_text = capsys.readouterr().out
+    assert "LP001" in prof_text
+    assert "HASH_JOIN_OPERATOR" in prof_text
+
+    assert main(["profile", doris_profile, "--format", "ai-json"]) == 0
+    ai_payload = json.loads(capsys.readouterr().out)
+    assert ai_payload["engine"] == "doris"
+    assert len(ai_payload["top_bottleneck_operators"]) == 5
+
+    prof_html = tmp_path / "profile.html"
+    assert main(["profile", doris_profile, "--format", "html", "--output", str(prof_html)]) == 0
+    capsys.readouterr()
+    assert prof_html.exists()
+    assert "HASH_JOIN_OPERATOR" in prof_html.read_text(encoding="utf-8")
+
+    assert main(["dqc", _examples_dir(), "--table", "dwd_order_detail", "--format", "json"]) == 0
+    dqc_payload = json.loads(capsys.readouterr().out)
+    assert dqc_payload["total_checks"] == 6
+
+    dqc_sql_out = tmp_path / "dqc.sql"
+    assert main(["dqc", _examples_dir(), "--table", "dwd_order_detail", "--output", str(dqc_sql_out)]) == 0
+    capsys.readouterr()
+    assert dqc_sql_out.exists()
+    assert "DQC_PK_UNIQUE_DWD_ORDER_DETAIL" in dqc_sql_out.read_text(encoding="utf-8")

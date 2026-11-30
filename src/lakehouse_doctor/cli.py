@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import __version__
 from .catalog import build_catalog
+from .dqc import generate_dqc
 from .formatters import (
     format_audit_json,
     format_audit_sarif,
@@ -16,11 +17,14 @@ from .formatters import (
     format_catalog_text,
     format_impact_text,
     format_lineage_text,
+    format_profile_text,
 )
 from .html_report import render_lineage_html
 from .lineage import analyze_impact, build_lineage, to_mermaid
 from .models import Severity
 from .parser import discover_sql_files, parse_sql_files
+from .profile_analyzer import analyze_profile
+from .profile_html import render_profile_html
 from .rules import run_audit
 
 
@@ -100,6 +104,39 @@ def _build_parser() -> argparse.ArgumentParser:
         default="auto",
     )
 
+    # profile
+    p_prof = subparsers.add_parser("profile", help="Analyze Doris/StarRocks Query Profile text")
+    p_prof.add_argument("file", help="Path to Query Profile text file")
+    p_prof.add_argument(
+        "--format",
+        choices=["text", "json", "ai-json", "html"],
+        default="text",
+        help="Output format (default: text)",
+    )
+    p_prof.add_argument("--output", "-o", help="Write output to a file path")
+
+    # dqc
+    p_dqc = subparsers.add_parser("dqc", help="Generate Data Quality Check (DQC) SQL assertions")
+    p_dqc.add_argument("path", help="SQL file or project directory")
+    p_dqc.add_argument("--table", help="Filter checks to a specific table")
+    p_dqc.add_argument(
+        "--date-var",
+        default="${biz_date}",
+        help="Partition date placeholder variable (default: ${biz_date})",
+    )
+    p_dqc.add_argument(
+        "--format",
+        choices=["sql", "json"],
+        default="sql",
+        help="Output format (default: sql)",
+    )
+    p_dqc.add_argument("--output", "-o", help="Write output to a file path")
+    p_dqc.add_argument(
+        "--dialect",
+        choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
+        default="auto",
+    )
+
     return parser
 
 
@@ -117,6 +154,24 @@ def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint returning process exit code."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "profile":
+        profile_path = Path(args.file)
+        if not profile_path.is_file():
+            print(f"Error: profile file not found: '{args.file}'", file=sys.stderr)
+            return 2
+        profile_text = profile_path.read_text(encoding="utf-8")
+        report = analyze_profile(profile_text)
+        if args.format == "json":
+            output = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+        elif args.format == "ai-json":
+            output = json.dumps(report.to_ai_summary_dict(), indent=2, ensure_ascii=False)
+        elif args.format == "html":
+            output = render_profile_html(report)
+        else:
+            output = format_profile_text(report)
+        _write_output(output, args.output)
+        return 0
 
     try:
         files = discover_sql_files(args.path)
@@ -185,6 +240,21 @@ def main(argv: list[str] | None = None) -> int:
         else:
             output = format_impact_text(result)
         _write_output(output, None)
+        return 0
+
+    if args.command == "dqc":
+        graph = build_lineage(statements, catalog)
+        suite = generate_dqc(
+            catalog,
+            graph,
+            target_table=args.table,
+            date_var=args.date_var,
+        )
+        if args.format == "json":
+            output = json.dumps(suite.to_dict(), indent=2, ensure_ascii=False)
+        else:
+            output = suite.to_sql()
+        _write_output(output, args.output)
         return 0
 
     return 2

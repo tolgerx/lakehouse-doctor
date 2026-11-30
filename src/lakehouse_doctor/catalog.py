@@ -20,8 +20,8 @@ _CREATE_TABLE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _MODEL_KEY_RE = re.compile(
-    r"\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(",
-    re.IGNORECASE,
+    r"\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(([^)]*)\)",
+    re.IGNORECASE | re.DOTALL,
 )
 _PARTITION_BY_RE = re.compile(
     r"\bPARTITION(?:ED)?\s+BY\s+(?:(?:RANGE|LIST)\s*)?\(([^)]*)\)",
@@ -301,16 +301,26 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
 
     engine = _detect_engine(stmt.sql, properties, stmt.dialect)
 
-    # Table model
+    # Table model and key columns
     table_model = "UNKNOWN"
+    key_columns: list[str] = []
     model_match = _MODEL_KEY_RE.search(stmt.sql)
     if model_match:
         table_model = model_match.group(1).upper()
-        if table_model == "PRIMARY" and engine == "doris":
-            # Doris also supports PRIMARY KEY? StarRocks uses PRIMARY KEY prominently.
-            pass
+        key_columns = [
+            _strip_ident(c)
+            for c in _split_top_level_commas(model_match.group(2))
+            if _strip_ident(c)
+        ]
     elif "primary-key" in properties:
         table_model = "PRIMARY"
+
+    if not key_columns and "primary-key" in properties:
+        key_columns = [
+            _strip_ident(c)
+            for c in properties["primary-key"].split(",")
+            if _strip_ident(c)
+        ]
 
     # Partition columns
     partition_columns: list[str] = []
@@ -361,6 +371,7 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
         engine=engine,
         table_model=table_model,
         columns=columns,
+        key_columns=key_columns,
         partition_columns=partition_columns,
         bucket_columns=bucket_columns,
         bucket_count=bucket_count,
