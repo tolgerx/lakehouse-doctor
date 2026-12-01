@@ -37,7 +37,7 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 dependencies = [
-    "sqlglot>=25.0,<31.0",
+    "sqlglot>=30.0,<31.0",
     "rich>=13.7",
     "tomli>=2.0; python_version < '3.11'",
 ]
