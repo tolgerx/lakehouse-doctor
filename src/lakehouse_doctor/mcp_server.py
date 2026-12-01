@@ -23,8 +23,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "audit_sql",
         "description": (
-            "Run schema-aware DDL & DML static SQL audit checks (LH101-LH209) against a SQL directory, "
-            "file, or inline SQL snippet with optional DDL context."
+            "Run schema-aware syntax (LH001), DDL (LH101-LH106), and DML (LH201-LH212) static SQL audit "
+            "checks against a SQL directory, file, or inline SQL snippet with optional DDL context, "
+            "respecting inline suppression comments and returning an Audit Health Scorecard (plus LE001 "
+            "when optional read-only `dsn` + `explain=True` is enabled)."
         ),
         "inputSchema": {
             "type": "object",

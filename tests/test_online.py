@@ -199,6 +199,14 @@ def test_explain_statements_online_and_cli_guard(tmp_path, capsys) -> None:
     assert diags[0].rule_id == "LE001"
     assert "broken_col" in diags[0].message
 
+    import json
+
+    from lakehouse_doctor.formatters import format_audit_sarif
+
+    sarif = json.loads(format_audit_sarif(diags))
+    sarif_rule_ids = {r["id"] for r in sarif["runs"][0]["tool"]["driver"]["rules"]}
+    assert "LE001" in sarif_rule_ids
+
     # Must only run EXPLAIN, never DDL/DROP/DELETE or stacked statements
     assert all(cmd.startswith("EXPLAIN ") for cmd in fake_conn.executed)
     assert not any("DROP" in cmd or "DELETE" in cmd or "CREATE" in cmd for cmd in fake_conn.executed)

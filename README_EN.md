@@ -1,6 +1,7 @@
 # Lakehouse Doctor (`lh-doctor`)
 
 [![CI](https://github.com/tolgerx/lakehouse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/tolgerx/lakehouse-doctor/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lakehouse-doctor.svg)](https://pypi.org/project/lakehouse-doctor/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -32,35 +33,36 @@
 Send this prompt directly to **Claude Code, Codex, WorkBuddy, Qoder, DeepSeek Harness**, or any MCP/Skills-capable coding agent:
 
 ```text
-Please install and configure https://github.com/tolgerx/lakehouse-doctor.git for me:
-1. Clone the repo and install the Python package (`pip install -e .`, or `pip install -e ".[online]"` if I need `--dsn` live FE backfill);
-2. Link `skills/*` into my Skills directory and register `lh-doctor mcp` in my MCP Server config (see `examples/mcp_config.json`);
-3. Run `lh-doctor audit` on my current SQL directory and summarize any findings.
+Please install and configure lakehouse-doctor for me (repo: https://github.com/tolgerx/lakehouse-doctor):
+1. Install directly from PyPI (`pip install lakehouse-doctor`, or `pip install "lakehouse-doctor[online]"` if I need `--dsn` / `--explain`, or run zero-install via `uvx lakehouse-doctor`);
+2. Register `lh-doctor mcp` (or `uvx lakehouse-doctor mcp`) in my MCP Server config, and optionally link `skills/*` from the repo into my Skills directory;
+3. Run `lh-doctor audit` (or call `audit_sql`) on my current SQL directory and summarize any findings.
 ```
 
-### Option 2: Manual CLI Setup
+### Option 2: CLI Installation
+
+```bash
+# Install from PyPI
+pip install lakehouse-doctor
+# Optional: enable read-only live FE backfill & EXPLAIN (--dsn / --explain)
+pip install "lakehouse-doctor[online]"
+
+# Or run with uvx without installing (MCP command: `uvx lakehouse-doctor mcp`)
+uvx lakehouse-doctor --help
+```
+
+To try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) and sample Query Profiles (`examples/profiles`):
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
-python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-# Optional: enable read-only live FE catalog backfill (--dsn)
-pip install -e ".[online]"
-```
-
-Try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) and sample Query Profiles (`examples/profiles`):
-
-```bash
 lh-doctor catalog examples/ecommerce_lakehouse
 lh-doctor audit examples/ecommerce_lakehouse
 lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
 lh-doctor impact examples/ecommerce_lakehouse --column ads_gmv_dashboard.total_gmv --upstream
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
-lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/starrocks_heavy_scan.txt
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/doris_skewed_broadcast_join_tuned.txt
 lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```
 
@@ -96,11 +98,11 @@ Health Score: 9/100 (Grade F)
 ```text
 Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
 
-  [Hop 1 | DWD] dwd_order_detail.pay_amount
+  [Hop 1 | DWD] dwd_order_detail.pay_amount [DIRECT]
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount
-  [Hop 2 | DWS] dws_user_order_1d.total_gmv
+  [Hop 2 | DWS] dws_user_order_1d.total_gmv [DERIVED]
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv
-  [Hop 3 | ADS] ads_gmv_dashboard.total_gmv
+  [Hop 3 | ADS] ads_gmv_dashboard.total_gmv [DERIVED]
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv
 ```
 

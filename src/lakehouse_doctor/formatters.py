@@ -141,7 +141,9 @@ def format_audit_json(diagnostics: list[Diagnostic], file_count: int, table_coun
 def format_audit_sarif(diagnostics: list[Diagnostic]) -> str:
     """Format audit diagnostics as SARIF 2.1.0 for GitHub Code Scanning."""
     rules_meta = []
+    known_ids: set[str] = set()
     for spec in sorted(RULE_SPECS.values(), key=lambda r: r.rule_id):
+        known_ids.add(spec.rule_id)
         rules_meta.append(
             {
                 "id": spec.rule_id,
@@ -151,6 +153,25 @@ def format_audit_sarif(diagnostics: list[Diagnostic]) -> str:
                 "defaultConfiguration": {"level": _SARIF_LEVEL[spec.severity]},
             }
         )
+
+    for diag in diagnostics:
+        if diag.rule_id not in known_ids:
+            known_ids.add(diag.rule_id)
+            if diag.rule_id == "LE001":
+                title = "Online FE EXPLAIN validation failed"
+                desc = "Read-only Doris/StarRocks FE EXPLAIN optimizer validation failed for a SQL statement."
+            else:
+                title = diag.title
+                desc = diag.title
+            rules_meta.append(
+                {
+                    "id": diag.rule_id,
+                    "name": title,
+                    "shortDescription": {"text": title},
+                    "fullDescription": {"text": desc},
+                    "defaultConfiguration": {"level": _SARIF_LEVEL[diag.severity]},
+                }
+            )
 
     results = []
     for diag in diagnostics:

@@ -5,16 +5,19 @@ description: Trace cross-file column-level lineage impact before schema changes,
 
 # Lakehouse Lineage Impact & DQC Generation
 
-Use this skill before altering/dropping any table column, when onboarding onto a multi-layer SQL repository, or when shipping new ETL tables to production.
+Use this skill before altering/dropping any table column, when onboarding onto a multi-layer SQL repository, when root-causing downstream metric discrepancies, or when shipping new ETL tables to production.
 
-## Safe Schema Change Workflow
+## Safe Schema Change & Root-Cause Workflow
 
-1. **Trace Downstream Impact First**:
+1. **Trace Downstream or Upstream Impact First**:
    ```bash
+   # Downstream impact before altering/dropping a column:
    lh-doctor impact <project_dir> --column <table_name>.<column_name> --direction downstream
+   # Upstream root-cause tracing for a downstream metric (tracks CREATE VIEW + DIRECT/DERIVED/FILTER edges):
+   lh-doctor impact <project_dir> --column <table_name>.<column_name> --upstream
    ```
-   Or via MCP: call `trace_impact(path="<project_dir>", column="<table>.<col>", direction="downstream")`.
-   Review every affected DWD / DWS / ADS table and column transformation before making changes.
+   Or via MCP: call `trace_impact(path="<project_dir>", column="<table>.<col>", direction="downstream" | "upstream")`.
+   Review every affected ODS / DWD / DIM / DWS / ADS table, view (`is_view`), and transformation classification (`DIRECT`, `DERIVED`, `FILTER`) before making changes.
 
 2. **Generate Visual Lineage Explorer / Mermaid**:
    ```bash

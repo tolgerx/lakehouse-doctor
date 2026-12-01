@@ -48,9 +48,10 @@ jobs:
             const fs = require('fs');
             const report = JSON.parse(fs.readFileSync('lh-audit.json', 'utf8'));
             const s = report.summary;
+            const sc = s.scorecard ? ` | **Health Score**: ${s.scorecard.score}/100 (Grade ${s.scorecard.grade})` : '';
             const lines = [
               `### 🩺 Lakehouse Doctor SQL Guard`,
-              `- **CRITICAL**: ${s.critical} | **WARNING**: ${s.warning} | **INFO**: ${s.info}`,
+              `- **CRITICAL**: ${s.critical} | **WARNING**: ${s.warning} | **INFO**: ${s.info}${sc}`,
               ``
             ];
             for (const d of report.diagnostics.slice(0, 15)) {

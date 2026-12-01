@@ -1,4 +1,4 @@
-"""Unit tests for all DDL (LH101-LH106) and DML (LH201-LH209) audit rules."""
+"""Unit tests for syntax (LH001), DDL (LH101-LH106), and DML (LH201-LH212) audit rules."""
 
 from __future__ import annotations
 

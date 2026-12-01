@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout repository
@@ -39,7 +39,9 @@ jobs:
           lh-doctor audit examples/ecommerce_lakehouse --fail-on none
           lh-doctor lineage examples/ecommerce_lakehouse --format mermaid
           lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
+          lh-doctor impact examples/ecommerce_lakehouse --column ads_gmv_dashboard.total_gmv --upstream
           lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+          lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/doris_skewed_broadcast_join_tuned.txt
           lh-doctor profile examples/profiles/doris_pipelinex_merged.txt
           lh-doctor profile examples/profiles/starrocks_3x_skewed.txt
           lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail

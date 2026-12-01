@@ -1,6 +1,7 @@
 # Lakehouse Doctor (`lh-doctor`)
 
 [![CI](https://github.com/tolgerx/lakehouse-doctor/actions/workflows/ci.yml/badge.svg)](https://github.com/tolgerx/lakehouse-doctor/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/lakehouse-doctor.svg)](https://pypi.org/project/lakehouse-doctor/)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -29,38 +30,39 @@
 
 ### 方式一：发给你的 AI Agent 自动装好（推荐）
 
-直接复制下面这段话发给 **Claude Code / Codex / WorkBuddy / Qoder / DeepSeek Harness** 等支持 MCP 和 Skills 的编程助手，让它自己克隆、安装、配置 MCP 并跑通首轮体检：
+直接复制下面这段话发给 **Claude Code / Codex / WorkBuddy / Qoder / DeepSeek Harness** 等支持 MCP 和 Skills 的编程助手，让它直接从 PyPI 安装、配好 MCP 并跑通首轮体检：
 
 ```text
-请帮我把 https://github.com/tolgerx/lakehouse-doctor.git 接入到当前环境：
-1. 克隆仓库并安装 Python 包（pip install -e .，如需连接线上 FE 补全 DDL 再装 pip install -e ".[online]"）；
-2. 将仓库中的 skills/* 关联到我的全局或当前项目 Skills 目录，并把 `lh-doctor mcp` 配进我的 MCP Server 配置（参考 examples/mcp_config.json）；
-3. 完成后调用 lh-doctor audit 对我当前项目的 SQL 目录做一次检查并汇报结果。
+请帮我把 lakehouse-doctor 接入到当前环境（仓库地址：https://github.com/tolgerx/lakehouse-doctor）：
+1. 直接从 PyPI 安装（`pip install lakehouse-doctor`，如需 `--dsn` 只读连 FE 则装 `pip install "lakehouse-doctor[online]"`；也可使用 `uvx lakehouse-doctor` 免安装运行）；
+2. 将 `lh-doctor mcp`（或 `uvx lakehouse-doctor mcp`）配进我的 MCP Server 配置，如需使用内置 `skills/*` 可从仓库拉取并关联到 Skills 目录；
+3. 完成后调用 `lh-doctor audit`（或 MCP 工具 `audit_sql`）对我当前项目的 SQL 目录做一次检查并汇报结果。
 ```
 
-### 方式二：命令行手动安装
+### 方式二：命令行安装
+
+```bash
+# 推荐直接从 PyPI 安装
+pip install lakehouse-doctor
+# 如需启用只读 FE 建表补全与在线 EXPLAIN（--dsn / --explain）
+pip install "lakehouse-doctor[online]"
+
+# 或使用 uvx 免安装运行（MCP 可直接配 command: "uvx", args: ["lakehouse-doctor", "mcp"]）
+uvx lakehouse-doctor --help
+```
+
+如需运行仓库内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
-python -m venv .venv
-# Linux/macOS: source .venv/bin/activate
-# Windows PowerShell: .\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-# 可选：启用只读 FE 建表补全（--dsn）
-pip install -e ".[online]"
-```
-
-运行内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
-
-```bash
 lh-doctor catalog examples/ecommerce_lakehouse
 lh-doctor audit examples/ecommerce_lakehouse
 lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
 lh-doctor impact examples/ecommerce_lakehouse --column ads_gmv_dashboard.total_gmv --upstream
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
-lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/starrocks_heavy_scan.txt
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/doris_skewed_broadcast_join_tuned.txt
 lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```
 
@@ -96,11 +98,11 @@ Health Score: 9/100 (Grade F)
 ```text
 Impact Analysis (downstream): ods_orders.pay_amount -> 3 affected target(s)
 
-  [Hop 1 | DWD] dwd_order_detail.pay_amount
+  [Hop 1 | DWD] dwd_order_detail.pay_amount [DIRECT]
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount
-  [Hop 2 | DWS] dws_user_order_1d.total_gmv
+  [Hop 2 | DWS] dws_user_order_1d.total_gmv [DERIVED]
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv
-  [Hop 3 | ADS] ads_gmv_dashboard.total_gmv
+  [Hop 3 | ADS] ads_gmv_dashboard.total_gmv [DERIVED]
     Path: ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv
 ```
 

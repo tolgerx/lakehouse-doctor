@@ -13,14 +13,18 @@ Always run `lh-doctor` across the full project directory (containing both DDLs a
 
 ```bash
 lh-doctor audit <project_dir>
+# Optional read-only FE optimizer EXPLAIN check (LE001):
+lh-doctor audit <project_dir> --dsn "mysql://ro:pwd@fe-host:9030/db" --explain
 ```
 
-Or via MCP: call `audit_sql(path="<project_dir>")`.
+Or via MCP: call `audit_sql(path="<project_dir>")` (with optional `dsn` and `explain=true`).
 
-Fix all `CRITICAL` findings (`LH201`–`LH203`, `LH206`) and `WARNING` findings (`LH204`, `LH205`, `LH207`, `LH208`):
+Fix all `CRITICAL` findings (`LH001`, `LH201`–`LH203`, `LH206`, `LH210`, `LH211`, `LE001`) and `WARNING` findings (`LH204`, `LH205`, `LH207`, `LH208`, `LH212`):
+- Fix syntax errors (`LH001`), unknown column references (`LH210`), mismatched `INSERT` column counts/types (`LH211`), and unpartitioned `INSERT OVERWRITE` (`LH212`).
 - Replace `DATE_FORMAT(dt, ...)` in `WHERE` with half-open range predicates (`dt >= ... AND dt < ...`).
 - Align mismatched JOIN key types (`CAST(o.user_id AS BIGINT) = u.id`) or fix the DDL.
 - Replace `SELECT *` and positional `INSERT` with explicit column lists.
+- For intentional exceptions, use inline suppressions (`-- lh-doctor: disable=LHxxx`, `disable-next-line`, `disable-file`, or `-- noqa`).
 
 ## Part B: Diagnosing Slow Query Profiles
 
@@ -29,13 +33,18 @@ Never read thousands of raw Profile lines directly into context. Compress and di
 ```bash
 lh-doctor profile <profile.txt> --format ai-json
 lh-doctor profile <profile.txt> --format html --output profile_report.html
+# Compare before vs after tuning:
+lh-doctor profile <before.txt> --diff <after.txt>
 ```
 
-Or via MCP: call `analyze_profile(file_path="<profile.txt>", compact=true)`.
+Or via MCP: call `analyze_profile(file_path="<profile.txt>", compact=true)` or `compare_profiles(...)`.
 
-Apply fixes by finding code:
+Apply fixes by finding code (`LP001`–`LP009`):
 - **`LP001` (Skew)**: Filter `NULL`/hot keys before `JOIN`/`GROUP BY`, or salt hot keys.
 - **`LP002` (Bottleneck)**: Pre-aggregate or leverage Materialized Views / Colocate Joins.
 - **`LP003` (Low Scan Selectivity)**: Tighten partition filters, add inverted/bloom indexes, or reorder prefix keys.
 - **`LP004` / `LP005` (Broadcast / Memory Spill)**: Replace `BROADCAST` with `/*+ [shuffle] */` or colocate bucket keys, and prune unused columns early.
 - **`LP006` (Heavy Exchange)**: Align table bucket keys with join/group keys to enable Colocate execution.
+- **`LP007` (Pipeline Wait Stall)**: Inspect upstream join build/shuffle bottlenecks or adjust slow `runtime_filter_wait_time_ms` / `runtime_filter_type` settings.
+- **`LP008` (Inverted Hash Join Build/Probe)**: Put the smaller table on the build/right side, run `ANALYZE TABLE` to refresh optimizer stats, or use a `LEADING`/`SHUFFLE` hint.
+- **`LP009` (Low Pre-Aggregation Reduction)**: High-cardinality `GROUP BY` keys bypass local pre-aggregation; verify `GROUP BY` keys, `streaming_preaggregation_mode`, or `BITMAP`/`HLL` for `COUNT(DISTINCT)`.
