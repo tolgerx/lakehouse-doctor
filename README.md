@@ -17,7 +17,7 @@
 ## 核心功能
 
 - **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族、主键/分桶/分区键与引擎属性；支持通过 `--dsn` 只读拉取线上 FE 缺失的 DDL 补全目录。
-- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`），运行 15 条 DDL（`LH101`–`LH106`）与 DML（`LH201`–`LH209`）审计规则，支持文本、JSON 与 SARIF 2.1.0 输出。
+- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`），运行 19 条语法/DDL/DML 审计规则（`LH001`、`LH101`–`LH106`、`LH201`–`LH212`），支持文本、JSON 与 SARIF 2.1.0 输出。
 - **`lineage` / `impact`**：穿透 CTE、`SELECT *` 与 `UNION ALL` 构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘，支持上下游变更影响分析，并导出 Mermaid、JSON 或单文件交互式 HTML。
 - **`profile`**：解析 Doris（含 PipelineX `MergedProfile`）与 StarRocks 3.x 慢查询 `Query Profile`（`LP001`–`LP007`），定位实例倾斜、算子等待阻塞、低效 Scan 与 Broadcast 内存膨胀，支持终端火焰图、`--format ai-json` 与单文件 HTML 报告。
 - **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
@@ -70,7 +70,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
-Summary: 3 CRITICAL | 7 WARNING | 1 INFO
+Summary: 3 CRITICAL | 9 WARNING | 1 INFO
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id
@@ -132,6 +132,7 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 | 规则编号 | 级别 | 适用范围 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `LH001` | `CRITICAL` | 语法 | SQL 解析失败或存在未识别的关键字/拼写错误 |
 | `LH101` | `WARNING` | DDL (Doris/SR) | `UNIQUE KEY` 表未开启 `enable_unique_key_merge_on_write = "true"` |
 | `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64`（Tablet 膨胀）或非维表使用 `BUCKETS 1` |
 | `LH103` | `WARNING` | DDL | 分层表（`ods_`/`dwd_`/`dws_`/`ads_`）缺失分区定义 |
@@ -147,6 +148,9 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 | `LH207` | `WARNING` | DML | 顶层 `ORDER BY` 未配合 `LIMIT` |
 | `LH208` | `WARNING` | DML | 单条 `SELECT` 中包含多个 `COUNT(DISTINCT ...)` |
 | `LH209` | `INFO` | DML | 前导通配符 `LIKE '%...'` |
+| `LH210` | `CRITICAL` | DML | 引用了表目录中不存在的列名（含带别名列引用） |
+| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` 目标列名不存在、列数不匹配或按位类型族不兼容 |
+| `LH212` | `WARNING` | DML | 对分区表执行 `INSERT OVERWRITE` 但未指定 `PARTITION (...)` 子句 |
 | `LP001` | `CRITICAL`/`WARNING` | Profile | 实例间时间或行数倾斜度 `>= 3x` |
 | `LP002` | `CRITICAL`/`WARNING` | Profile | 主导耗时瓶颈算子（耗时占比 `>= 40%` 或 `>= 5s`） |
 | `LP003` | `WARNING` | Profile | 大表 Scan 过滤率过低（读取 `>= 10M` 行且过滤保留率 `< 20%`） |

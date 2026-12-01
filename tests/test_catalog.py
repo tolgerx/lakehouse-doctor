@@ -111,3 +111,38 @@ def test_example_ecommerce_catalog() -> None:
     assert len(catalog.tables) == 5
     assert catalog.get("ods_orders").get_column("user_id").normalized_type == "STRING"
     assert catalog.get("ods_users").get_column("id").normalized_type == "INT"
+
+
+def test_table_comment_in_any_legal_doris_clause_order() -> None:
+    sql = """
+    CREATE TABLE IF NOT EXISTS ods_style_a (
+        id BIGINT NOT NULL COMMENT "ID",
+        dt DATE NOT NULL COMMENT "分区"
+    ) COMMENT "写法A"
+    ENGINE=OLAP
+    DUPLICATE KEY(id, dt)
+    PARTITION BY RANGE(dt) (PARTITION p202611 VALUES [("2026-11-01"), ("2026-12-01")])
+    DISTRIBUTED BY HASH(id) BUCKETS 10;
+
+    CREATE TABLE IF NOT EXISTS ods_style_b (
+        id BIGINT NOT NULL COMMENT "ID",
+        dt DATE NOT NULL COMMENT "分区"
+    ) ENGINE=OLAP
+    DUPLICATE KEY(id, dt)
+    COMMENT "写法B"
+    PARTITION BY RANGE(dt) (PARTITION p202611 VALUES [("2026-11-01"), ("2026-12-01")])
+    DISTRIBUTED BY HASH(id) BUCKETS 10;
+
+    CREATE TABLE IF NOT EXISTS ods_style_c (
+        id BIGINT NOT NULL COMMENT "ID",
+        dt DATE NOT NULL COMMENT "分区"
+    ) ENGINE=OLAP
+    COMMENT "写法C"
+    DUPLICATE KEY(id, dt)
+    PARTITION BY RANGE(dt) ()
+    DISTRIBUTED BY HASH(id) BUCKETS 10;
+    """
+    catalog = build_catalog(parse_sql_text(sql))
+    assert catalog.get("ods_style_a").comment == "写法A"
+    assert catalog.get("ods_style_b").comment == "写法B"
+    assert catalog.get("ods_style_c").comment == "写法C"

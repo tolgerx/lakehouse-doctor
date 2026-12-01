@@ -174,3 +174,125 @@ def test_lh204_to_lh209_dml_rules() -> None:
 
     assert "LH209" in _rule_ids("SELECT a FROM tgt WHERE b LIKE '%vip';", ddl)
     assert "LH209" not in _rule_ids("SELECT a FROM tgt WHERE b LIKE 'vip%';", ddl)
+
+
+def test_lh105_no_false_positive_when_comment_after_engine_or_key() -> None:
+    sql = """
+    CREATE TABLE IF NOT EXISTS ods_style_b (
+        id BIGINT NOT NULL COMMENT "ID",
+        dt DATE NOT NULL COMMENT "分区"
+    ) ENGINE=OLAP
+    DUPLICATE KEY(id, dt)
+    COMMENT "写法B"
+    PARTITION BY RANGE(dt) (PARTITION p202611 VALUES [("2026-11-01"), ("2026-12-01")])
+    DISTRIBUTED BY HASH(id) BUCKETS 10;
+    """
+    assert "LH105" not in _rule_ids(sql)
+
+
+def test_lh001_parse_errors_and_cli_exit_code(tmp_path, capsys) -> None:
+    import json
+
+    from lakehouse_doctor.cli import main
+
+    assert "LH001" in _rule_ids("SELEC * FROM ods_order;")
+    assert "LH001" in _rule_ids("SELECT * FRM ods_order;")
+    assert "LH001" in _rule_ids("INSERT INT dwd_a SELECT 1;")
+    assert "LH001" not in _rule_ids("SHOW TABLES;")
+    assert "LH001" not in _rule_ids(
+        "CREATE TABLE dws_x (dt DATE COMMENT 'd', gmv DECIMAL(18,2) SUM DEFAULT '0' COMMENT 'g') "
+        "AGGREGATE KEY(dt) COMMENT 'c' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(dt) BUCKETS 4;"
+    )
+
+    typo_file = tmp_path / "typo.sql"
+    typo_file.write_text("SELEC * FROM ods_order;\n", encoding="utf-8")
+    assert main(["audit", str(typo_file), "--fail-on", "critical"]) == 1
+    out = capsys.readouterr().out
+    assert "LH001" in out
+
+    assert main(["audit", str(typo_file), "--format", "sarif", "--fail-on", "none"]) == 0
+    sarif = json.loads(capsys.readouterr().out)
+    assert any(r["ruleId"] == "LH001" for r in sarif["runs"][0]["results"])
+
+
+def test_lh210_unknown_columns() -> None:
+    ddl = """
+    CREATE TABLE ods_order (
+        order_id BIGINT COMMENT 'id',
+        pay_amount DECIMAL(18, 2) COMMENT 'amt',
+        dt DATE COMMENT 'dt'
+    )
+    DUPLICATE KEY(order_id) COMMENT 'ods' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+    """
+    assert "LH210" in _rule_ids("SELECT order_id, dtt, pay_amount FROM ods_order WHERE dt = '2026-11-01';", ddl)
+    assert "LH210" in _rule_ids("SELECT o.order_id, o.bad_col FROM ods_order o WHERE o.dt = '2026-11-01';", ddl)
+    assert "LH210" not in _rule_ids(
+        "SELECT order_id, SUM(pay_amount) AS gmv FROM ods_order WHERE dt = '2026-11-01' GROUP BY order_id ORDER BY gmv DESC LIMIT 10;",
+        ddl,
+    )
+
+
+def test_lh211_insert_column_count_name_and_type_mismatch() -> None:
+    ddl = """
+    CREATE TABLE dwd_trade_order (
+        order_id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt',
+        user_id BIGINT COMMENT 'uid',
+        pay_amount DECIMAL(18, 2) COMMENT 'amt'
+    )
+    DUPLICATE KEY(order_id) COMMENT 'dwd' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+
+    CREATE TABLE ods_order (
+        order_id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt',
+        user_id BIGINT COMMENT 'uid',
+        pay_amount DECIMAL(18, 2) COMMENT 'amt',
+        shop_id BIGINT COMMENT 'sid'
+    )
+    DUPLICATE KEY(order_id) COMMENT 'ods' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+    """
+    # Unknown target column
+    assert "LH211" in _rule_ids(
+        "INSERT INTO dwd_trade_order (order_id, dt, bad_col) SELECT order_id, dt, user_id FROM ods_order WHERE dt = '2026-11-01';",
+        ddl,
+    )
+    # Count mismatch (3 target vs 4 select)
+    assert "LH211" in _rule_ids(
+        "INSERT INTO dwd_trade_order (order_id, dt, user_id) SELECT order_id, dt, user_id, pay_amount FROM ods_order WHERE dt = '2026-11-01';",
+        ddl,
+    )
+    # Positional type mismatch (swapped dt DATE and user_id BIGINT)
+    swapped = (
+        "INSERT INTO dwd_trade_order (order_id, dt, user_id, pay_amount) "
+        "SELECT order_id, user_id, dt, pay_amount FROM ods_order WHERE dt = '2026-11-01';"
+    )
+    assert "LH211" in _rule_ids(swapped, ddl)
+    # Clean insert passes
+    clean = (
+        "INSERT INTO dwd_trade_order (order_id, dt, user_id, pay_amount) "
+        "SELECT order_id, dt, user_id, pay_amount FROM ods_order WHERE dt = '2026-11-01';"
+    )
+    assert "LH211" not in _rule_ids(clean, ddl)
+
+
+def test_lh212_unpartitioned_insert_overwrite() -> None:
+    ddl = """
+    CREATE TABLE dwd_trade_order (
+        order_id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    )
+    DUPLICATE KEY(order_id) COMMENT 'dwd' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+
+    CREATE TABLE ods_order (
+        order_id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    )
+    DUPLICATE KEY(order_id) COMMENT 'ods' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+    """
+    bad = "INSERT OVERWRITE TABLE dwd_trade_order (order_id, dt) SELECT order_id, dt FROM ods_order WHERE dt = '2026-11-01';"
+    good_part = "INSERT OVERWRITE TABLE dwd_trade_order PARTITION (p202611) (order_id, dt) SELECT order_id, dt FROM ods_order WHERE dt = '2026-11-01';"
+    good_into = "INSERT INTO dwd_trade_order (order_id, dt) SELECT order_id, dt FROM ods_order WHERE dt = '2026-11-01';"
+
+    assert "LH212" in _rule_ids(bad, ddl)
+    assert "LH212" not in _rule_ids(good_part, ddl)
+    assert "LH212" not in _rule_ids(good_into, ddl)

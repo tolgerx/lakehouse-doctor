@@ -1,6 +1,6 @@
 """Lakehouse Doctor: Zero-cluster SQL auditor, schema catalog, lineage, profile, DQC & MCP toolkit."""
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 from .catalog import build_catalog
 from .config import DoctorConfig, load_config

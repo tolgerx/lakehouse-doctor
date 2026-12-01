@@ -39,9 +39,8 @@ _KV_PAIR_RE = re.compile(
     r"""['"]([^'"]+)['"]\s*=\s*['"]([^'"]*)['"]""",
     re.DOTALL,
 )
-_COMMENT_AFTER_PARENS_RE = re.compile(
-    r"^\s*(?:(?:DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\([^)]*\)\s*)?"
-    r"COMMENT\s+(['\"])((?:\\.|(?!\1).)*)\1",
+_TABLE_COMMENT_RE = re.compile(
+    r"\bCOMMENT\s*=?\s*(['\"])((?:\\.|(?!\1).)*)\1",
     re.IGNORECASE | re.DOTALL,
 )
 _COL_COMMENT_RE = re.compile(
@@ -262,6 +261,67 @@ def _extract_columns_from_ast(expr: exp.Expression | None) -> dict[str, ColumnIn
     return columns
 
 
+def _strip_parenthesized_blocks(text: str) -> str:
+    """Replace top-level `(...)` blocks with spaces so table-option COMMENT scans stay exact."""
+    parts: list[str] = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_single:
+            parts.append(ch)
+            if ch == "\\" and nxt:
+                parts.append(nxt)
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                parts.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            parts.append(ch)
+            if ch == "\\" and nxt:
+                parts.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            parts.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            parts.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            _, close_idx = _extract_balanced_parens(text, i)
+            parts.append(" ")
+            i = close_idx + 1
+            continue
+        parts.append(ch)
+        i += 1
+    return "".join(parts)
+
+
+def _extract_table_comment(after_cols_sql: str) -> str | None:
+    stripped = _strip_parenthesized_blocks(after_cols_sql)
+    match = _TABLE_COMMENT_RE.search(stripped)
+    return match.group(2) if match else None
+
+
 def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
     """Parse a `CREATE TABLE` statement into a `TableSchema`, or return `None`."""
     header_match = _CREATE_TABLE_RE.match(stmt.sql)
@@ -359,11 +419,8 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
                     _strip_ident(c) for c in properties["bucket-key"].split(",") if _strip_ident(c)
                 ]
 
-    # Table-level comment
-    table_comment: str | None = None
-    comment_match = _COMMENT_AFTER_PARENS_RE.search(after_cols_sql)
-    if comment_match:
-        table_comment = comment_match.group(2)
+    # Table-level comment (valid anywhere in table options after columns)
+    table_comment = _extract_table_comment(after_cols_sql)
 
     return TableSchema(
         name=table_name,

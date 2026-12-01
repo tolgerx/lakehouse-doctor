@@ -1,4 +1,4 @@
-"""Schema-aware DML and ETL SQL audit rules (LH201 - LH209)."""
+"""Schema-aware DML and SQL syntax/semantic audit rules (LH001, LH201 - LH212)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,15 @@ from typing import TYPE_CHECKING
 from sqlglot import exp
 
 from ..catalog import parse_table_ddl
-from ..models import Catalog, ColumnInfo, Diagnostic, ParsedStatement, Severity, TableSchema
+from ..models import (
+    Catalog,
+    ColumnInfo,
+    Diagnostic,
+    ParsedStatement,
+    Severity,
+    TableSchema,
+    normalize_type_family,
+)
 from ..parser import find_line_in_statement
 from .base import AuditRule, RuleSpec, make_diagnostic
 
@@ -20,6 +28,42 @@ _INSERT_HEADER_RE = re.compile(
     r"^\s*INSERT\s+(?:OVERWRITE\s+(?:TABLE\s+)?|INTO\s+(?:TABLE\s+)?)([`\w.]+)",
     re.IGNORECASE | re.DOTALL,
 )
+_INSERT_OVERWRITE_RE = re.compile(
+    r"^\s*INSERT\s+OVERWRITE\s+(?:TABLE\s+)?([`\w.]+)",
+    re.IGNORECASE | re.DOTALL,
+)
+_INSERT_OVERWRITE_PART_RE = re.compile(
+    r"^\s*INSERT\s+OVERWRITE\s+(?:TABLE\s+)?[`\w.]+\s+PARTITION\s*\(",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALLOWED_ADMIN_COMMANDS = {
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "SHOW",
+    "USE",
+    "SET",
+    "DESC",
+    "DESCRIBE",
+    "EXPLAIN",
+    "TRUNCATE",
+    "ANALYZE",
+    "OPTIMIZE",
+    "REFRESH",
+    "MSCK",
+    "LOAD",
+    "EXPORT",
+    "SYNC",
+    "ADMIN",
+    "GRANT",
+    "REVOKE",
+    "CALL",
+    "EXECUTE",
+    "COMPACT",
+    "KILL",
+    "CANCEL",
+}
+_PARSE_LINE_RE = re.compile(r"\bLine\s+(\d+)", re.IGNORECASE)
 
 
 def _collect_cte_names(root: exp.Expression) -> set[str]:
@@ -573,7 +617,395 @@ class LeadingWildcardLikeRule(AuditRule):
         return diagnostics
 
 
+class SqlParseErrorRule(AuditRule):
+    spec = RuleSpec(
+        rule_id="LH001",
+        severity=Severity.CRITICAL,
+        title="SQL syntax / parse error",
+        description="Statements that fail SQL parsing or start with unrecognized keywords should not silently pass CI.",
+    )
+
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
+        if parse_table_ddl(stmt) is not None:
+            return []
+
+        is_broken = False
+        if stmt.expression is None:
+            is_broken = True
+        elif isinstance(stmt.expression, exp.Command):
+            kw_m = re.match(r"^\s*([A-Za-z_]+)", stmt.sql)
+            lead_kw = kw_m.group(1).upper() if kw_m else ""
+            if lead_kw not in _ALLOWED_ADMIN_COMMANDS:
+                is_broken = True
+
+        if not is_broken:
+            return []
+
+        line = stmt.start_line
+        err_summary = "Unrecognized or malformed SQL statement."
+        if stmt.parse_error:
+            first_line = stmt.parse_error.splitlines()[0].strip()
+            err_summary = first_line
+            m = _PARSE_LINE_RE.search(stmt.parse_error)
+            if m:
+                rel_line = int(m.group(1))
+                line = max(stmt.start_line, min(stmt.end_line, stmt.start_line + rel_line - 1))
+
+        return [
+            make_diagnostic(
+                self.spec,
+                stmt,
+                line,
+                f"SQL parse failed ({stmt.dialect}): {err_summary}",
+                "Fix the SQL syntax error or typo before running or merging.",
+            )
+        ]
+
+
+def _has_unknown_source(
+    select: exp.Select,
+    catalog: Catalog,
+    cte_names: set[str],
+) -> bool:
+    sources: list[exp.Expression] = []
+    from_clause = select.args.get("from_")
+    if from_clause is not None:
+        if from_clause.this is not None:
+            sources.append(from_clause.this)
+        sources.extend(from_clause.expressions or [])
+    for join in select.args.get("joins") or []:
+        if join.this is not None:
+            sources.append(join.this)
+
+    for src in sources:
+        if not isinstance(src, exp.Table) or not src.name:
+            return True
+        if not src.db and src.name.lower() in cte_names:
+            return True
+        full_ref = f"{src.db}.{src.name}" if src.db else src.name
+        schema = catalog.get(full_ref) or catalog.get(src.name)
+        if schema is None or not schema.columns:
+            return True
+    return False
+
+
+def _is_alias_allowed_context(col: exp.Column, stop_at: exp.Select) -> bool:
+    cur = col.parent
+    while cur is not None and cur is not stop_at:
+        if isinstance(cur, (exp.Order, exp.Group, exp.Having)):
+            return True
+        cur = cur.parent
+    return False
+
+
+def _is_lambda_param(col: exp.Column, stop_at: exp.Select) -> bool:
+    if col.table:
+        return False
+    cur = col.parent
+    while cur is not None and cur is not stop_at:
+        if isinstance(cur, exp.Lambda):
+            param_names = {p.name.lower() for p in cur.expressions if hasattr(p, "name") and p.name}
+            if col.name.lower() in param_names:
+                return True
+        cur = cur.parent
+    return False
+
+
+class UnknownColumnRule(AuditRule):
+    spec = RuleSpec(
+        rule_id="LH210",
+        severity=Severity.CRITICAL,
+        title="Unknown column reference",
+        description="Column references must exist on resolved catalog tables.",
+    )
+
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
+        if stmt.expression is None or parse_table_ddl(stmt) is not None:
+            return []
+
+        cte_names = _collect_cte_names(stmt.expression)
+        diagnostics: list[Diagnostic] = []
+        seen: set[tuple[int, str]] = set()
+
+        for select in stmt.expression.find_all(exp.Select):
+            alias_map, _ = _resolve_select_tables(select, catalog, cte_names)
+            if not alias_map:
+                continue
+
+            unknown_src = _has_unknown_source(select, catalog, cte_names)
+            output_aliases = {proj.alias.lower() for proj in select.expressions if proj.alias}
+
+            for node in select.walk(
+                prune=lambda n, cur_sel=select: n is not cur_sel
+                and isinstance(n, (exp.Subquery, exp.Select, exp.Union, exp.CTE))
+            ):
+                if not isinstance(node, exp.Column):
+                    continue
+                if isinstance(node.this, exp.Star) or not node.name:
+                    continue
+                if _is_lambda_param(node, select):
+                    continue
+
+                qualifier = node.table.lower() if node.table else ""
+                if qualifier:
+                    schema = alias_map.get(qualifier)
+                    if schema is None or not schema.columns:
+                        continue
+                    if schema.get_column(node.name) is None:
+                        line = find_line_in_statement(stmt, node.sql())
+                        key = (line, node.sql().lower())
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        diagnostics.append(
+                            make_diagnostic(
+                                self.spec,
+                                stmt,
+                                line,
+                                f"Column `{node.name}` does not exist on table `{schema.name}`.",
+                                f"Verify `{schema.name}` columns in DDL (found: {', '.join(list(schema.columns)[:8])}).",
+                            )
+                        )
+                    continue
+
+                if unknown_src:
+                    continue
+                if node.name.lower() in output_aliases and _is_alias_allowed_context(node, select):
+                    continue
+
+                unique_tables = {s.full_name.lower(): s for s in alias_map.values()}.values()
+                if any(s.get_column(node.name) is not None for s in unique_tables):
+                    continue
+
+                table_names = ", ".join(sorted({s.name for s in unique_tables}))
+                line = find_line_in_statement(stmt, node.name)
+                key = (line, node.name.lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                diagnostics.append(
+                    make_diagnostic(
+                        self.spec,
+                        stmt,
+                        line,
+                        f"Column `{node.name}` does not exist on source table(s): {table_names}.",
+                        "Fix the column typo or update the upstream table DDL.",
+                    )
+                )
+
+        return diagnostics
+
+
+def _infer_expr_type_family(
+    node: exp.Expression,
+    alias_map: dict[str, TableSchema],
+) -> str:
+    if isinstance(node, exp.Alias):
+        node = node.this
+    if isinstance(node, (exp.Cast, exp.TryCast)) and node.to is not None:
+        return normalize_type_family(node.to.sql())
+    if isinstance(node, exp.Count):
+        return "INT"
+    if isinstance(node, exp.Avg):
+        return "DECIMAL"
+    if isinstance(node, (exp.Sum, exp.Min, exp.Max)) and node.this is not None:
+        return _infer_expr_type_family(node.this, alias_map)
+    if isinstance(node, exp.Boolean):
+        return "BOOLEAN"
+    if isinstance(node, exp.Literal):
+        if node.is_string:
+            return "STRING"
+        if node.is_int:
+            return "INT"
+        if node.is_number:
+            return "DECIMAL"
+    if isinstance(node, exp.Column):
+        _, col_info = _resolve_column_schema(node, alias_map)
+        return col_info.normalized_type if col_info is not None else "UNKNOWN"
+    return "UNKNOWN"
+
+
+class InsertColumnMismatchRule(AuditRule):
+    spec = RuleSpec(
+        rule_id="LH211",
+        severity=Severity.CRITICAL,
+        title="INSERT column / type mismatch",
+        description="INSERT target columns must exist on the target table and match SELECT projections in count and type family.",
+    )
+
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
+        if not isinstance(stmt.expression, exp.Insert):
+            return []
+
+        explicit_cols: list[str] | None = None
+        if isinstance(stmt.expression.this, exp.Schema):
+            tbl_node = stmt.expression.this.this
+            explicit_cols = [
+                c.name for c in stmt.expression.this.expressions if hasattr(c, "name") and c.name
+            ]
+        elif isinstance(stmt.expression.this, exp.Table):
+            tbl_node = stmt.expression.this
+        else:
+            return []
+
+        if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
+            return []
+
+        full_ref = f"{tbl_node.db}.{tbl_node.name}" if tbl_node.db else tbl_node.name
+        target_schema = catalog.get(full_ref) or catalog.get(tbl_node.name)
+        diagnostics: list[Diagnostic] = []
+
+        if target_schema is not None and target_schema.columns and explicit_cols:
+            for col_name in explicit_cols:
+                if target_schema.get_column(col_name) is None:
+                    line = find_line_in_statement(stmt, col_name)
+                    diagnostics.append(
+                        make_diagnostic(
+                            self.spec,
+                            stmt,
+                            line,
+                            f"INSERT target column `{col_name}` does not exist on table `{target_schema.name}`.",
+                            f"Remove `{col_name}` or add it to `{target_schema.name}` DDL.",
+                        )
+                    )
+
+        expected_cols = (
+            explicit_cols
+            if explicit_cols is not None
+            else (list(target_schema.columns.keys()) if target_schema else [])
+        )
+        query_expr = stmt.expression.expression
+        src_select: exp.Select | None = None
+        if isinstance(query_expr, exp.Select):
+            src_select = query_expr
+        elif isinstance(query_expr, exp.Union):
+            src_select = query_expr.find(exp.Select)
+
+        if not expected_cols or src_select is None:
+            return diagnostics
+
+        if any(
+            isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+            for p in src_select.expressions
+        ):
+            return diagnostics
+
+        if len(src_select.expressions) != len(expected_cols):
+            diagnostics.append(
+                make_diagnostic(
+                    self.spec,
+                    stmt,
+                    stmt.start_line,
+                    (
+                        f"INSERT column count mismatch for `{tbl_node.name}`: "
+                        f"target expects {len(expected_cols)} column(s), SELECT produces {len(src_select.expressions)}."
+                    ),
+                    "Align the SELECT projection list with the INSERT target columns.",
+                )
+            )
+            return diagnostics
+
+        if target_schema is None or not target_schema.columns:
+            return diagnostics
+
+        cte_names = _collect_cte_names(stmt.expression)
+        alias_map, _ = _resolve_select_tables(src_select, catalog, cte_names)
+        for idx, (tgt_name, proj) in enumerate(zip(expected_cols, src_select.expressions, strict=True), start=1):
+            tgt_col = target_schema.get_column(tgt_name)
+            if tgt_col is None or tgt_col.normalized_type == "UNKNOWN":
+                continue
+            src_family = _infer_expr_type_family(proj, alias_map)
+            if _are_incompatible_types(src_family, tgt_col.normalized_type):
+                line = find_line_in_statement(stmt, proj.sql())
+                diag = make_diagnostic(
+                    self.spec,
+                    stmt,
+                    line,
+                    (
+                        f"Positional type mismatch at column #{idx} (`{target_schema.name}.{tgt_col.name}` "
+                        f"expects {tgt_col.data_type}, got {src_family} from `{proj.sql()}`)."
+                    ),
+                    f"Check column order or explicitly `CAST({proj.sql()} AS {tgt_col.data_type})`.",
+                )
+                diag.severity = Severity.WARNING
+                diagnostics.append(diag)
+
+        return diagnostics
+
+
+class UnpartitionedInsertOverwriteRule(AuditRule):
+    spec = RuleSpec(
+        rule_id="LH212",
+        severity=Severity.WARNING,
+        title="Full-table INSERT OVERWRITE without PARTITION clause",
+        description="Running INSERT OVERWRITE on a partitioned table without specifying PARTITION(...) replaces all historical partitions.",
+    )
+
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
+        is_overwrite = bool(_INSERT_OVERWRITE_RE.match(stmt.sql))
+        if isinstance(stmt.expression, exp.Insert) and stmt.expression.args.get("overwrite"):
+            is_overwrite = True
+        if not is_overwrite:
+            return []
+
+        target_name = ""
+        has_partition_clause = bool(_INSERT_OVERWRITE_PART_RE.match(stmt.sql))
+        if isinstance(stmt.expression, exp.Insert):
+            tbl_node = (
+                stmt.expression.this.this
+                if isinstance(stmt.expression.this, exp.Schema)
+                else stmt.expression.this
+            )
+            if isinstance(tbl_node, exp.Table) and tbl_node.name:
+                target_name = f"{tbl_node.db}.{tbl_node.name}" if tbl_node.db else tbl_node.name
+            if stmt.expression.args.get("partition"):
+                has_partition_clause = True
+        else:
+            hdr = _INSERT_OVERWRITE_RE.match(stmt.sql)
+            if hdr:
+                target_name = hdr.group(1)
+
+        if not target_name or has_partition_clause:
+            return []
+
+        schema = catalog.get(target_name) or catalog.get(target_name.split(".")[-1])
+        if schema is None or not schema.partition_columns:
+            return []
+
+        part_col = schema.partition_columns[0]
+        return [
+            make_diagnostic(
+                self.spec,
+                stmt,
+                stmt.start_line,
+                f"`INSERT OVERWRITE` into partitioned table `{schema.name}` omits `PARTITION (...)`, risking full-table history wipe.",
+                f"Specify target partition (`INSERT OVERWRITE TABLE {schema.name} PARTITION (...)`) or use `INSERT INTO` for incremental loads on `{part_col}`.",
+            )
+        ]
+
+
 DML_RULES: list[AuditRule] = [
+    SqlParseErrorRule(),
     PartitionPruningDisabledRule(),
     MissingPartitionFilterRule(),
     ImplicitTypeCastRule(),
@@ -583,4 +1015,7 @@ DML_RULES: list[AuditRule] = [
     OrderByWithoutLimitRule(),
     MultipleCountDistinctRule(),
     LeadingWildcardLikeRule(),
+    UnknownColumnRule(),
+    InsertColumnMismatchRule(),
+    UnpartitionedInsertOverwriteRule(),
 ]

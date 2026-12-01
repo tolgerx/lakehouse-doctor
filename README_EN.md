@@ -17,7 +17,7 @@
 ## Features
 
 - **`catalog`**: Builds an offline metadata catalog (columns, type families, keys, partitions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs, with optional read-only `--dsn` FE backfill.
-- **`audit`**: Runs 15 schema-aware DDL (`LH101`–`LH106`) and DML (`LH201`–`LH209`) checks across raw SQL and scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`), with Text, JSON, and SARIF 2.1.0 output.
+- **`audit`**: Runs 19 syntax, DDL (`LH101`–`LH106`), and schema-aware DML (`LH201`–`LH212`) checks across raw SQL and scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`), with Text, JSON, and SARIF 2.1.0 output.
 - **`lineage` / `impact`**: Traces `ODS -> DWD -> DWS -> ADS` table and column lineage across CTEs, `SELECT *`, and `UNION ALL`; exports Mermaid, JSON, or a standalone HTML explorer.
 - **`profile`**: Diagnoses Doris (including PipelineX `MergedProfile`) and StarRocks 3.x Query Profile logs (`LP001`–`LP007`) for skew, dependency stalls, bottlenecks, scan selectivity, and memory blowups; exports terminal flame bars, `--format ai-json`, or standalone HTML.
 - **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
@@ -70,7 +70,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
-Summary: 3 CRITICAL | 7 WARNING | 1 INFO
+Summary: 3 CRITICAL | 9 WARNING | 1 INFO
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id
@@ -132,6 +132,7 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 | Rule ID | Severity | Scope | Description |
 | :--- | :--- | :--- | :--- |
+| `LH001` | `CRITICAL` | Syntax | SQL syntax error or unrecognized statement keyword |
 | `LH101` | `WARNING` | DDL (Doris/SR) | `UNIQUE KEY` table missing `enable_unique_key_merge_on_write = "true"` |
 | `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64` (tablet proliferation) or `BUCKETS 1` on non-`dim_` table |
 | `LH103` | `WARNING` | DDL | Layered table (`ods_`/`dwd_`/`dws_`/`ads_`) missing partition clause |
@@ -147,6 +148,9 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 | `LH207` | `WARNING` | DML | Top-level `ORDER BY` without `LIMIT` |
 | `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
 | `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
+| `LH210` | `CRITICAL` | DML | Reference to an unknown column not present in resolved catalog table |
+| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` target column missing, count mismatch, or positional type-family mismatch |
+| `LH212` | `WARNING` | DML | `INSERT OVERWRITE` on a partitioned table without `PARTITION (...)` |
 | `LP001` | `CRITICAL`/`WARNING` | Profile | Instance data skew (`>=3x` time or row skew across instances) |
 | `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>=40%` time share or `>=5s`) |
 | `LP003` | `WARNING` | Profile | Heavy scan with low filter selectivity (`<20%` on `>=10M` rows) |
