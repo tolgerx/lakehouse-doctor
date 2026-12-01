@@ -27,6 +27,19 @@
 
 ## Quick Start
 
+### Option 1: Let Your AI Agent Install It (Recommended)
+
+Send this prompt directly to **Claude Code, Cursor, Codex CLI**, or any MCP/Skills-capable coding agent:
+
+```text
+Please install and configure https://github.com/tolgerx/lakehouse-doctor.git for me:
+1. Clone the repo and install the Python package (`pip install -e .`, or `pip install -e ".[online]"` if I need `--dsn` live FE backfill);
+2. Link `skills/*` into my Skills directory and register `lh-doctor mcp` in my MCP Server config (see `examples/mcp_config.json`);
+3. Run `lh-doctor audit` on my current SQL directory and summarize any findings.
+```
+
+### Option 2: Manual CLI Setup
+
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
@@ -144,15 +157,11 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 ---
 
-## CI & AI Agent Integration
+## CI & Agent Extensions
 
 - **GitHub Actions PR Gate**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to upload SARIF findings to GitHub Code Scanning and comment SQL violations on pull requests.
-- **Agent Skills (`skills/`) & Slash Commands (`.claude/commands/`)**:
-  ```bash
-  ln -s "$(pwd)/skills/"* ./.claude/skills/
-  ```
-  Includes [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md), [`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md), [`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md), [`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md), plus `/lh-audit`, `/lh-profile`, and `/lh-impact`.
-- **MCP Server (`lh-doctor mcp`)**: Add [`examples/mcp_config.json`](examples/mcp_config.json) to Claude Code, Cursor, Codex CLI, or any MCP-compatible client to expose `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, and `generate_dqc`.
+- **Included Agent Skills (`skills/`) & Slash Commands (`.claude/commands/`)**: [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md), [`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md), [`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md), [`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md), plus `/lh-audit`, `/lh-profile`, and `/lh-impact`.
+- **MCP Tools (`lh-doctor mcp`)**: See [`examples/mcp_config.json`](examples/mcp_config.json); exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, and `generate_dqc`.
 
 ---
 

@@ -27,6 +27,19 @@
 
 ## 快速上手
 
+### 方式一：发给你的 AI Agent 自动装好（推荐）
+
+直接复制下面这段话发给 **Claude Code / Cursor / Codex CLI** 等支持 MCP 和 Skills 的编程助手，让它自己克隆、安装、配置 MCP 并跑通首轮体检：
+
+```text
+请帮我把 https://github.com/tolgerx/lakehouse-doctor.git 接入到当前环境：
+1. 克隆仓库并安装 Python 包（pip install -e .，如需连接线上 FE 补全 DDL 再装 pip install -e ".[online]"）；
+2. 将仓库中的 skills/* 关联到我的全局或当前项目 Skills 目录，并把 `lh-doctor mcp` 配进我的 MCP Server 配置（参考 examples/mcp_config.json）；
+3. 完成后调用 lh-doctor audit 对我当前项目的 SQL 目录做一次检查并汇报结果。
+```
+
+### 方式二：命令行手动安装
+
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
@@ -144,15 +157,11 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 ---
 
-## CI 与 AI 编程助手集成
+## CI 与扩展能力
 
 - **GitHub PR 自动门禁**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 扫描结果并自动评论违规 SQL。
-- **Agent Skills (`skills/`) 与斜杠命令 (`.claude/commands/`)**：
-  ```bash
-  ln -s "$(pwd)/skills/"* ./.claude/skills/
-  ```
-  包含 [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)、[`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)、[`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)、[`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) 以及 `/lh-audit`、`/lh-profile`、`/lh-impact`。
-- **MCP Server (`lh-doctor mcp`)**：将 [`examples/mcp_config.json`](examples/mcp_config.json) 添加到 Claude Code、Cursor、Codex CLI 等支持 MCP 的客户端，即可调用 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`generate_dqc`。
+- **内置 Agent Skills (`skills/`) 与斜杠命令 (`.claude/commands/`)**：包含 [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)、[`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)、[`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)、[`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) 及 `/lh-audit`、`/lh-profile`、`/lh-impact`。
+- **MCP 工具清单 (`lh-doctor mcp`)**：参考 [`examples/mcp_config.json`](examples/mcp_config.json)，暴露 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`generate_dqc`。
 
 ---
 
