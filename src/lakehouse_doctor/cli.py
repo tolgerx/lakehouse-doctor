@@ -19,17 +19,23 @@ from .formatters import (
     format_catalog_text,
     format_impact_text,
     format_lineage_text,
+    format_profile_diff_text,
     format_profile_text,
 )
 from .html_report import render_lineage_html
 from .lineage import analyze_impact, build_lineage, to_mermaid
 from .mcp_server import serve_stdio
 from .models import Severity
-from .online import fetch_online_catalog, merge_catalogs, sanitize_dsn
+from .online import (
+    explain_statements_online,
+    fetch_online_catalog,
+    merge_catalogs,
+    sanitize_dsn,
+)
 from .parser import discover_sql_files, parse_sql_files
-from .profile_analyzer import analyze_profile
+from .profile_analyzer import analyze_profile, diff_profiles
 from .profile_html import render_profile_html
-from .rules import run_audit
+from .rules import finalize_diagnostics, run_audit
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -66,6 +72,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument(
         "--dsn",
         help="Optional read-only MySQL DSN (`mysql://user:pass@host:9030/db`) to backfill missing DDLs",
+    )
+    p_audit.add_argument(
+        "--explain",
+        action="store_true",
+        help="Run read-only FE EXPLAIN validation on DML queries (requires --dsn or LH_DOCTOR_DSN)",
     )
 
     # catalog
@@ -111,6 +122,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default="downstream",
         help="Traversal direction (default: downstream)",
     )
+    p_imp.add_argument(
+        "--upstream",
+        action="store_true",
+        help="Shortcut for `--direction upstream`",
+    )
     p_imp.add_argument("--format", choices=["text", "json"], default="text")
     p_imp.add_argument(
         "--dialect",
@@ -130,6 +146,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Output format (default: text)",
     )
     p_prof.add_argument("--output", "-o", help="Write output to a file path")
+    p_prof.add_argument(
+        "--diff",
+        metavar="AFTER_FILE",
+        help="Compare baseline profile (`file`) against tuned profile (`AFTER_FILE`)",
+    )
 
     # dqc
     p_dqc = subparsers.add_parser("dqc", help="Generate Data Quality Check (DQC) SQL assertions")
@@ -210,6 +231,19 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error loading config: {exc}", file=sys.stderr)
             return 2
         profile_text = profile_path.read_text(encoding="utf-8")
+        if args.diff:
+            after_path = Path(args.diff)
+            if not after_path.is_file():
+                print(f"Error: diff profile file not found: '{args.diff}'", file=sys.stderr)
+                return 2
+            after_text = after_path.read_text(encoding="utf-8")
+            diff_report = diff_profiles(profile_text, after_text, config=config)
+            if args.format in {"json", "ai-json"}:
+                output = json.dumps(diff_report.to_dict(), indent=2, ensure_ascii=False)
+            else:
+                output = format_profile_diff_text(diff_report)
+            _write_output(output, args.output)
+            return 0
         report = analyze_profile(profile_text, config=config)
         if args.format == "json":
             output = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
@@ -257,7 +291,25 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     if args.command == "audit":
+        if args.explain and not dsn:
+            print(
+                "Error: `--explain` requires `--dsn` or the `LH_DOCTOR_DSN` environment variable.",
+                file=sys.stderr,
+            )
+            return 2
+
         diagnostics = run_audit(statements, catalog, config=config)
+        if args.explain and dsn:
+            try:
+                explain_diags = explain_statements_online(dsn, statements)
+            except Exception as exc:
+                print(
+                    f"Error running online EXPLAIN validation ({sanitize_dsn(dsn)}): {exc}",
+                    file=sys.stderr,
+                )
+                return 2
+            diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
+
         if args.format == "json":
             output = format_audit_json(diagnostics, len(files), len(catalog.tables))
         elif args.format == "sarif":
@@ -297,14 +349,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "impact":
         graph = build_lineage(statements, catalog)
+        direction = "upstream" if args.upstream else args.direction
         if args.column:
             if "." not in args.column:
                 print("Error: --column must use TABLE.COLUMN format", file=sys.stderr)
                 return 2
             tbl_part, col_part = args.column.rsplit(".", 1)
-            result = analyze_impact(graph, tbl_part, target_column=col_part, direction=args.direction)
+            result = analyze_impact(graph, tbl_part, target_column=col_part, direction=direction)
         else:
-            result = analyze_impact(graph, args.table, direction=args.direction)
+            result = analyze_impact(graph, args.table, direction=direction)
 
         if args.format == "json":
             output = json.dumps(result.to_dict(), indent=2, ensure_ascii=False)

@@ -16,10 +16,10 @@
 
 ## Features
 
-- **`catalog`**: Builds an offline metadata catalog (columns, type families, keys, partitions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs, with optional read-only `--dsn` FE backfill.
-- **`audit`**: Runs 19 syntax, DDL (`LH101`–`LH106`), and schema-aware DML (`LH201`–`LH212`) checks across raw SQL and scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`), with Text, JSON, and SARIF 2.1.0 output.
-- **`lineage` / `impact`**: Traces `ODS -> DWD -> DWS -> ADS` table and column lineage across CTEs, `SELECT *`, and `UNION ALL`; exports Mermaid, JSON, or a standalone HTML explorer.
-- **`profile`**: Diagnoses Doris (including PipelineX `MergedProfile`) and StarRocks 3.x Query Profile logs (`LP001`–`LP007`) for skew, dependency stalls, bottlenecks, scan selectivity, and memory blowups; exports terminal flame bars, `--format ai-json`, or standalone HTML.
+- **`catalog`**: Builds an offline metadata catalog (columns, type families including `DECIMALV3`/`DATEV2`, keys, partitions including `AUTO PARTITION` / `date_trunc` expressions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs, with optional read-only `--dsn` FE backfill.
+- **`audit`**: Handles scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`, bare `$var`) and UTF-8/GB18030/latin-1 files; runs syntax (`LH001`), DDL (`LH101`–`LH106`), and schema-aware DML (`LH201`–`LH212`) checks with inline suppressions (`-- lh-doctor: disable=...` / `-- noqa`), Audit Health Scorecard, optional read-only `--dsn --explain` (`LE001`) validation, and Text, JSON, or SARIF 2.1.0 output.
+- **`lineage` / `impact`**: Traces `ODS -> DWD -> DWS -> ADS` table and column lineage across CTEs, `CREATE VIEW`, `SELECT *`, and `UNION ALL` with `DIRECT`/`DERIVED`/`FILTER` edge semantics and `--upstream` traversal; exports Mermaid, JSON, or a standalone HTML explorer.
+- **`profile`**: Diagnoses Doris (including PipelineX `MergedProfile`) and StarRocks 3.x Query Profile logs (`LP001`–`LP009`) for skew, dependency stalls, inverted hash join build/probe sides, low pre-aggregation reduction, scan selectivity, and memory/spill blowups; supports `--diff` before/after comparison, terminal flame bars, `--format ai-json`, or standalone HTML.
 - **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
 - **`mcp` & `skills/`**: Exposes all capabilities via a stdlib stdio MCP server (`lh-doctor mcp`) and open-standard Agent Skills.
 
@@ -57,8 +57,10 @@ Try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) an
 lh-doctor catalog examples/ecommerce_lakehouse
 lh-doctor audit examples/ecommerce_lakehouse
 lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
+lh-doctor impact examples/ecommerce_lakehouse --column ads_gmv_dashboard.total_gmv --upstream
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/starrocks_heavy_scan.txt
 lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```
 
@@ -71,6 +73,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
+Health Score: 9/100 (Grade F)
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id
@@ -158,15 +161,18 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 | `LP005` | `CRITICAL`/`WARNING` | Profile | High operator peak memory (`>=1.5 GB`) or disk spill |
 | `LP006` | `WARNING` | Profile | Heavy network shuffle / exchange traffic (`>=1 GB` or `>=25%` time share) |
 | `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline dependency / runtime filter wait stall (`>=3s` and `>2x` exec time) |
+| `LP008` | `CRITICAL`/`WARNING` | Profile | Inverted Hash Join build/probe side (build rows `>= 500K` and `>2x` probe rows) |
+| `LP009` | `CRITICAL`/`WARNING` | Profile | Low pre-aggregation reduction ratio (`>= 1M` input rows and `>= 80%` pass-through) |
+| `LE001` | `CRITICAL` | Online EXPLAIN | SQL/metadata error reported by Doris/StarRocks FE under read-only `--dsn --explain` |
 
 ---
 
 ## CI & Agent Extensions
 
 - **GitHub Actions PR Gate**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to upload SARIF findings to GitHub Code Scanning and comment SQL violations on pull requests.
-- **Project Config (`.lh-doctor.toml`)**: Run `lh-doctor init` (see [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)) to customize ignored rules, severity overrides, `max_buckets`, partition column names, and `exclude` globs; auto-discovered by both CLI and MCP tools.
+- **Project Config (`.lh-doctor.toml`) & Inline Suppressions**: Run `lh-doctor init` (see [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)) to customize ignored rules, severity overrides, `max_buckets`, partition column names, and `exclude` globs; also supports inline SQL suppression comments (`-- lh-doctor: disable=LH203`, `disable-file`, `disable-next-line`, `-- noqa`).
 - **Included Agent Skills (`skills/`) & Slash Commands (`.claude/commands/`)**: [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md), [`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md), [`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md), [`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md), plus `/lh-audit`, `/lh-profile`, and `/lh-impact`.
-- **MCP Tools (`lh-doctor mcp`)**: See [`examples/mcp_config.json`](examples/mcp_config.json); exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, and `generate_dqc`.
+- **MCP Tools (`lh-doctor mcp`)**: See [`examples/mcp_config.json`](examples/mcp_config.json); exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and `generate_dqc`.
 
 ---
 

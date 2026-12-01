@@ -15,18 +15,18 @@ from .models import (
 )
 
 _CREATE_TABLE_RE = re.compile(
-    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.]+)",
+    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|REPLACE\s+)(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.$]+)",
     re.IGNORECASE | re.DOTALL,
 )
 _MODEL_KEY_RE = re.compile(
     r"\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(([^)]*)\)",
     re.IGNORECASE | re.DOTALL,
 )
-_PARTITION_BY_RE = re.compile(
-    r"\bPARTITION(?:ED)?\s+BY\s+(?:(?:RANGE|LIST)\s*)?\(([^)]*)\)",
-    re.IGNORECASE | re.DOTALL,
-)
+_PARTITION_BY_KW_RE = re.compile(r"\bPARTITION(?:ED)?\s+BY\b", re.IGNORECASE)
+_PARTITION_RANGE_LIST_RE = re.compile(r"^\s*(?:RANGE|LIST)\b\s*", re.IGNORECASE)
+_PARTITION_DATE_TRUNC_RE = re.compile(r"^\s*DATE_TRUNC\b\s*", re.IGNORECASE)
+_IDENT_RE = re.compile(r"^[`\w.]+$")
 _DISTRIBUTED_HASH_RE = re.compile(
     r"\bDISTRIBUTED\s+BY\s+HASH\s*\(([^)]+)\)\s*BUCKETS\s+(AUTO|\d+)",
     re.IGNORECASE | re.DOTALL,
@@ -51,6 +51,132 @@ _COL_COMMENT_RE = re.compile(
 
 def _strip_ident(name: str) -> str:
     return name.strip("`\"' ")
+
+
+def _split_dotted_name(raw: str) -> list[str]:
+    """Split a possibly backtick-quoted dotted name (`db`.`tbl`) into unquoted parts."""
+    return [_strip_ident(part) for part in raw.split(".")]
+
+
+def _blank_sql_comments(text: str) -> str:
+    """Replace `--` line comments and `/* */` block comments with spaces, preserving length.
+
+    String literals and quoted identifiers are untouched, so column lists containing comments such as
+    `change_type STRING, -- INSERT, UPDATE, DELETE` can be split on commas safely.
+    """
+    out = list(text)
+    n = len(text)
+    i = 0
+    in_single = in_double = in_backtick = False
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
+        elif ch == "-" and nxt == "-":
+            end = text.find("\n", i)
+            end = n if end == -1 else end
+            for k in range(i, end):
+                out[k] = " "
+            i = end
+            continue
+        elif ch == "/" and nxt == "*":
+            close = text.find("*/", i + 2)
+            end = n if close == -1 else close + 2
+            for k in range(i, end):
+                if text[k] != "\n":
+                    out[k] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _first_bare_identifier(args_text: str) -> str | None:
+    """Return the first unquoted identifier among comma-separated expression arguments."""
+    for arg in _split_top_level_commas(args_text):
+        token = arg.strip()
+        if token and re.fullmatch(r"`?\w+`?", token):
+            return _strip_ident(token)
+    return None
+
+
+def _partition_columns_from_expression(expr_text: str) -> list[str]:
+    """Resolve the partition column from `date_trunc(c2, 'day')` / `date_trunc('day', ts)` style specs."""
+    func = re.match(r"^\s*[A-Za-z_]\w*\s*\(", expr_text)
+    if func:
+        inner, _ = _extract_balanced_parens(expr_text, func.end() - 1)
+        col = _first_bare_identifier(inner)
+    else:
+        col = _first_bare_identifier(expr_text)
+    return [col] if col else []
+
+
+def _partition_spec(text: str) -> list[tuple[str, str | None]]:
+    """Extract `[(column, declared_type_or_None)]` from the first `PARTITION[ED] BY` clause.
+
+    Handles Doris/StarRocks `PARTITION BY RANGE(dt) ()`, `AUTO PARTITION BY RANGE(date_trunc(c2, 'day'))`,
+    StarRocks expression partitioning `PARTITION BY date_trunc('day', ts)`, Hive/MaxCompute typed
+    partitions `PARTITIONED BY (ds STRING)`, and `PARTITIONED BY dt` without parentheses.
+    """
+    match = _PARTITION_BY_KW_RE.search(text)
+    if not match:
+        return []
+    rest = _PARTITION_DATE_TRUNC_RE.sub(
+        "", _PARTITION_RANGE_LIST_RE.sub("", text[match.end() :], count=1), count=1
+    )
+    stripped = rest.lstrip()
+    if not stripped.startswith("("):
+        func = re.match(r"^\s*[A-Za-z_]\w*\s*\(", rest)
+        if func:
+            return [(col, None) for col in _partition_columns_from_expression(rest)]
+        ident = re.match(r"^\s*([`\w]+)", rest)
+        return [(_strip_ident(ident.group(1)), None)] if ident else []
+
+    inner, _ = _extract_balanced_parens(rest, rest.index("("))
+    spec: list[tuple[str, str | None]] = []
+    for item in _split_top_level_commas(inner):
+        item = item.strip()
+        if not item:
+            continue
+        if item[0] in "'\"" or re.match(r"^[A-Za-z_]\w*\s*\(", item):
+            spec.extend((col, None) for col in _partition_columns_from_expression(item))
+            continue
+        name = _strip_ident(item.split()[0])
+        type_match = re.match(r"^\s*[`\w]+\s+([A-Za-z_][\w()]*)", item)
+        spec.append((name, type_match.group(1) if type_match else None))
+    return spec
 
 
 def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
@@ -157,11 +283,15 @@ def _split_top_level_commas(text: str) -> list[str]:
 def _parse_columns_from_body(body: str) -> dict[str, ColumnInfo]:
     """Parse columns from inside `CREATE TABLE (...)` using balanced splitting."""
     columns: dict[str, ColumnInfo] = {}
-    constraint_prefixes = ("PRIMARY ", "UNIQUE ", "INDEX ", "KEY ", "CONSTRAINT ", "WATERMARK ", "PERIOD ")
+    # Table-level constraints only: a column literally named `key` / `index` must stay a column
+    # (`key VARCHAR(10)` is a column, `KEY idx_name (col)` is an index definition).
+    constraint_re = re.compile(
+        r"^\s*(?:PRIMARY|UNIQUE|CONSTRAINT|FOREIGN|CHECK|WATERMARK|PERIOD)\b|^\s*(?:KEY|INDEX)\s+(?:\w+\s+)?\(",
+        re.IGNORECASE,
+    )
 
     for item in _split_top_level_commas(body):
-        upper = item.lstrip().upper()
-        if any(upper.startswith(prefix) for prefix in constraint_prefixes):
+        if constraint_re.match(item):
             continue
 
         # Extract column name and remainder
@@ -323,48 +453,53 @@ def _extract_table_comment(after_cols_sql: str) -> str | None:
 
 
 def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
-    """Parse a `CREATE TABLE` statement into a `TableSchema`, or return `None`."""
-    header_match = _CREATE_TABLE_RE.match(stmt.sql)
+    """Parse a `CREATE TABLE` (or Spark `REPLACE TABLE`) statement into a `TableSchema`, or return `None`."""
+    # Comments are blanked (same length) so `IF NOT EXISTS /* c */ t` and column lists with
+    # `-- a, b, c` comments are parsed from their code tokens only.
+    clean = _blank_sql_comments(stmt.sql)
+    header_match = _CREATE_TABLE_RE.match(clean)
     if not header_match:
         return None
 
     # Skip CREATE TABLE ... AS SELECT for catalog DDL extraction unless it also defines schema
-    if re.search(r"\)\s*AS\s+SELECT\b|\bAS\s+SELECT\b", stmt.sql, re.IGNORECASE) and "(" not in stmt.sql.split("AS", 1)[0]:
+    if re.search(r"\)\s*AS\s+SELECT\b|\bAS\s+SELECT\b", clean, re.IGNORECASE) and "(" not in clean.split("AS", 1)[0]:
         return None
 
-    raw_table = header_match.group(1)
-    parts = [_strip_ident(p) for p in raw_table.split(".")]
+    parts = _split_dotted_name(header_match.group(1))
     database = parts[-2] if len(parts) >= 2 else None
     table_name = parts[-1]
+    if not _IDENT_RE.fullmatch(table_name):
+        # `${var}`-only names carry no schema information; never register a placeholder table
+        return None
 
     # Locate column definition block `( ... )` right after table name
     after_header_idx = header_match.end()
-    open_paren_idx = stmt.sql.find("(", after_header_idx)
+    open_paren_idx = clean.find("(", after_header_idx)
     columns: dict[str, ColumnInfo] = {}
-    after_cols_sql = stmt.sql[after_header_idx:]
+    after_cols_sql = clean[after_header_idx:]
 
     if open_paren_idx != -1:
         # Ensure nothing like AS SELECT precedes the first '('
-        between = stmt.sql[after_header_idx:open_paren_idx].strip()
+        between = clean[after_header_idx:open_paren_idx].strip()
         if not between or between.upper().startswith("LIKE"):
-            body, close_idx = _extract_balanced_parens(stmt.sql, open_paren_idx)
+            body, close_idx = _extract_balanced_parens(clean, open_paren_idx)
             columns = _parse_columns_from_body(body)
-            after_cols_sql = stmt.sql[close_idx + 1 :]
+            after_cols_sql = clean[close_idx + 1 :]
 
     if not columns:
         columns = _extract_columns_from_ast(stmt.expression)
 
     # Properties from both PROPERTIES (...) and WITH (...)
     properties: dict[str, str] = {}
-    properties.update(_extract_properties_block(stmt.sql, "WITH"))
-    properties.update(_extract_properties_block(stmt.sql, "PROPERTIES"))
+    properties.update(_extract_properties_block(clean, "WITH"))
+    properties.update(_extract_properties_block(clean, "PROPERTIES"))
 
-    engine = _detect_engine(stmt.sql, properties, stmt.dialect)
+    engine = _detect_engine(clean, properties, stmt.dialect)
 
     # Table model and key columns
     table_model = "UNKNOWN"
     key_columns: list[str] = []
-    model_match = _MODEL_KEY_RE.search(stmt.sql)
+    model_match = _MODEL_KEY_RE.search(clean)
     if model_match:
         table_model = model_match.group(1).upper()
         key_columns = [
@@ -382,29 +517,32 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
             if _strip_ident(c)
         ]
 
-    # Partition columns
-    partition_columns: list[str] = []
-    part_match = _PARTITION_BY_RE.search(after_cols_sql) or _PARTITION_BY_RE.search(stmt.sql)
-    if part_match:
-        part_inner = part_match.group(1).strip()
-        if part_inner:
-            for item in _split_top_level_commas(part_inner):
-                tok = item.strip().split()[0]
-                col = _strip_ident(tok)
-                if col:
-                    partition_columns.append(col)
+    # Partition columns (expression partitioning resolves to the underlying column)
+    partition_spec = _partition_spec(after_cols_sql) or _partition_spec(clean)
+    partition_columns = [col for col, _ in partition_spec if col]
+
+    # Hive/MaxCompute/Spark declare partition columns with a type outside the column list
+    existing = {c.lower() for c in columns}
+    for col, declared_type in partition_spec:
+        if declared_type and col and col.lower() not in existing:
+            columns[col] = ColumnInfo(
+                name=col,
+                data_type=declared_type,
+                normalized_type=normalize_type_family(declared_type),
+            )
+            existing.add(col.lower())
 
     # Bucket columns & count (Doris/StarRocks DISTRIBUTED BY, or Paimon WITH)
     bucket_columns: list[str] = []
     bucket_count: int | str | None = None
 
-    dist_hash = _DISTRIBUTED_HASH_RE.search(stmt.sql)
+    dist_hash = _DISTRIBUTED_HASH_RE.search(clean)
     if dist_hash:
         bucket_columns = [_strip_ident(c) for c in dist_hash.group(1).split(",") if _strip_ident(c)]
         raw_b = dist_hash.group(2).upper()
         bucket_count = "AUTO" if raw_b == "AUTO" else int(raw_b)
     else:
-        dist_rand = _DISTRIBUTED_RANDOM_RE.search(stmt.sql)
+        dist_rand = _DISTRIBUTED_RANDOM_RE.search(clean)
         if dist_rand:
             raw_b = dist_rand.group(1).upper()
             bucket_count = "AUTO" if raw_b == "AUTO" else int(raw_b)
@@ -438,6 +576,23 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
         start_line=stmt.start_line,
         raw_sql=stmt.sql,
     )
+
+
+def is_create_table_statement(stmt: ParsedStatement) -> bool:
+    """True for a structurally valid `CREATE TABLE` DDL even when its name is a template placeholder.
+
+    Such statements are audited through the regex-based DDL rules, so engine-specific clauses that
+    sqlglot cannot parse (e.g. Doris partition-level properties) must not be reported as parse errors.
+    """
+    clean = _blank_sql_comments(stmt.sql)
+    header_match = _CREATE_TABLE_RE.match(clean)
+    if not header_match:
+        return False
+    open_idx = clean.find("(", header_match.end())
+    if open_idx == -1:
+        return False
+    body, _ = _extract_balanced_parens(clean, open_idx)
+    return bool(_parse_columns_from_body(body))
 
 
 def build_catalog(statements: list[ParsedStatement]) -> Catalog:

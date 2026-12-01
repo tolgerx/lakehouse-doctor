@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from sqlglot import exp
 
-from ..catalog import parse_table_ddl
+from ..catalog import is_create_table_statement, parse_table_ddl
 from ..models import (
     Catalog,
     ColumnInfo,
@@ -62,7 +62,30 @@ _ALLOWED_ADMIN_COMMANDS = {
     "COMPACT",
     "KILL",
     "CANCEL",
+    "CACHE",
+    "UNCACHE",
+    "BACKUP",
+    "RESTORE",
+    "REPAIR",
+    "INSTALL",
+    "UNINSTALL",
+    "STOP",
+    "PAUSE",
+    "RESUME",
+    "ADD",
+    "LIST",
+    "COPY",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "END",
 }
+# DDL/DML statements carry schema and lineage semantics, so a hard parse failure (no AST at all) must
+# still surface even though their leading keyword is in the admin list above.
+_DDL_DML_KEYWORDS = {"CREATE", "ALTER", "DROP", "INSERT", "SELECT", "MERGE", "UPDATE", "DELETE", "REPLACE", "WITH"}
+# Paimon system / metadata columns exposed on every table
+_SYSTEM_COLUMN_PREFIXES = ("__paimon_",)
+_DATE_LITERAL_RE = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?)?")
 _PARSE_LINE_RE = re.compile(r"\bLine\s+(\d+)", re.IGNORECASE)
 
 
@@ -109,6 +132,25 @@ def _resolve_select_tables(
         referenced.append((alias, schema))
 
     return alias_map, referenced
+
+
+def _partition_selected_aliases(select: exp.Select) -> set[str]:
+    """Aliases/names of tables read with an explicit partition selection (`FROM t PARTITION (p1)`)."""
+    tables: list[exp.Table] = []
+    from_clause = select.args.get("from_")
+    if from_clause is not None and isinstance(from_clause.this, exp.Table):
+        tables.append(from_clause.this)
+    for join in select.args.get("joins") or []:
+        if isinstance(join.this, exp.Table):
+            tables.append(join.this)
+
+    selected: set[str] = set()
+    for tbl in tables:
+        if tbl.name and tbl.args.get("partition") is not None:
+            selected.add(tbl.name.lower())
+            if tbl.alias:
+                selected.add(tbl.alias.lower())
+    return selected
 
 
 def _resolve_column_schema(
@@ -276,6 +318,7 @@ class MissingPartitionFilterRule(AuditRule):
             alias_map, referenced = _resolve_select_tables(select, catalog, cte_names)
             if not referenced:
                 continue
+            partition_selected = _partition_selected_aliases(select)
 
             # Collect referenced columns across WHERE + JOIN ON of this SELECT (and nested predicate subqueries)
             pred_cols: list[exp.Column] = []
@@ -287,7 +330,7 @@ class MissingPartitionFilterRule(AuditRule):
                     continue
                 part_set = {p.lower() for p in schema.partition_columns}
 
-                has_filter = False
+                has_filter = alias in partition_selected or schema.name.lower() in partition_selected
                 for col in pred_cols:
                     if col.name.lower() not in part_set:
                         continue
@@ -462,6 +505,53 @@ class InsertWithoutColumnListRule(AuditRule):
         ]
 
 
+def _table_qualifiers(node: exp.Expression | None) -> set[str]:
+    """Lower-cased `{name, alias}` qualifiers of a FROM/JOIN table or subquery node."""
+    if isinstance(node, exp.Alias):
+        node = node.this
+    if isinstance(node, exp.Subquery):
+        return {node.alias.lower()} if node.alias else set()
+    if not isinstance(node, exp.Table) or not node.name:
+        return set()
+    quals = {node.name.lower()}
+    if node.alias:
+        quals.add(node.alias.lower())
+    return quals
+
+
+def _join_constrained_by_where(select: exp.Select, join: exp.Join) -> bool:
+    """True when WHERE compares a column of `join`'s table with a column of another FROM/JOIN table.
+
+    `FROM a JOIN b WHERE a.id = b.id` (and the equivalent comma join / `CROSS JOIN ... WHERE`) is a
+    regular inner join in Doris/StarRocks/Hive SQL, not a Cartesian product.
+    """
+    right = _table_qualifiers(join.this)
+    if not right:
+        return False
+    others: set[str] = set()
+    from_clause = select.args.get("from_")
+    if from_clause is not None:
+        others |= _table_qualifiers(from_clause.this)
+    for other in select.args.get("joins") or []:
+        if other is not join:
+            others |= _table_qualifiers(other.this)
+    others -= right
+    if not others:
+        return False
+
+    where = select.args.get("where")
+    if where is None:
+        return False
+    for cmp_node in where.find_all((exp.EQ, exp.NullSafeEQ)):
+        left, right_node = cmp_node.left, cmp_node.right
+        if not (isinstance(left, exp.Column) and isinstance(right_node, exp.Column)):
+            continue
+        left_q, right_q = left.table.lower(), right_node.table.lower()
+        if (left_q in right and right_q in others) or (right_q in right and left_q in others):
+            return True
+    return False
+
+
 class UnconstrainedJoinRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH206",
@@ -492,6 +582,8 @@ class UnconstrainedJoinRule(AuditRule):
                     trivial_on = True
 
                 if (on_expr is None and using_expr is None) or is_cross or trivial_on:
+                    if _join_constrained_by_where(select, join):
+                        continue
                     line = find_line_in_statement(stmt, join.this.sql() if join.this else "JOIN")
                     diagnostics.append(
                         make_diagnostic(
@@ -631,17 +723,20 @@ class SqlParseErrorRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        if parse_table_ddl(stmt) is not None:
+        if parse_table_ddl(stmt) is not None or is_create_table_statement(stmt):
             return []
+
+        kw_m = re.match(r"^\s*([A-Za-z_]+)", stmt.sql)
+        lead_kw = kw_m.group(1).upper() if kw_m else ""
+        # Utility statements (`REFRESH MATERIALIZED VIEW ... INCREMENTAL FALLBACK`, `COPY INTO ...`,
+        # `ALTER TABLE t COMPACT`, ...) have no audit rules; their engine-specific syntax must not fail CI.
+        is_utility = lead_kw in _ALLOWED_ADMIN_COMMANDS and lead_kw not in _DDL_DML_KEYWORDS
 
         is_broken = False
         if stmt.expression is None:
+            is_broken = not is_utility
+        elif isinstance(stmt.expression, exp.Command) and lead_kw not in _ALLOWED_ADMIN_COMMANDS:
             is_broken = True
-        elif isinstance(stmt.expression, exp.Command):
-            kw_m = re.match(r"^\s*([A-Za-z_]+)", stmt.sql)
-            lead_kw = kw_m.group(1).upper() if kw_m else ""
-            if lead_kw not in _ALLOWED_ADMIN_COMMANDS:
-                is_broken = True
 
         if not is_broken:
             return []
@@ -753,6 +848,10 @@ class UnknownColumnRule(AuditRule):
                     continue
                 if isinstance(node.this, exp.Star) or not node.name:
                     continue
+                if node.name.lower().startswith(_SYSTEM_COLUMN_PREFIXES):
+                    continue
+                if isinstance(node.parent, exp.Partition) and isinstance(node.parent.parent, exp.Table):
+                    continue  # partition selection (`FROM t PARTITION (p1)`), not a column reference
                 if _is_lambda_param(node, select):
                     continue
 
@@ -824,6 +923,9 @@ def _infer_expr_type_family(
         return "BOOLEAN"
     if isinstance(node, exp.Literal):
         if node.is_string:
+            text = str(node.this).strip()
+            if _DATE_LITERAL_RE.fullmatch(text):
+                return "DATE" if len(text) == 10 else "TIMESTAMP"
             return "STRING"
         if node.is_int:
             return "INT"
@@ -833,6 +935,21 @@ def _infer_expr_type_family(
         _, col_info = _resolve_column_schema(node, alias_map)
         return col_info.normalized_type if col_info is not None else "UNKNOWN"
     return "UNKNOWN"
+
+
+def _static_partition_columns(tbl_node: exp.Table) -> set[str]:
+    """Columns bound statically in `INSERT ... PARTITION (dt = '2024-01-01')`.
+
+    Hive/Spark/Flink/Paimon static-partition inserts never list these columns in the SELECT projection.
+    """
+    partition = tbl_node.args.get("partition")
+    if partition is None or not hasattr(partition, "expressions"):
+        return set()
+    names: set[str] = set()
+    for sub in partition.expressions:
+        if isinstance(sub, exp.EQ) and isinstance(sub.this, exp.Column) and sub.this.name:
+            names.add(sub.this.name.lower())
+    return names
 
 
 class InsertColumnMismatchRule(AuditRule):
@@ -889,6 +1006,10 @@ class InsertColumnMismatchRule(AuditRule):
             if explicit_cols is not None
             else (list(target_schema.columns.keys()) if target_schema else [])
         )
+        if explicit_cols is None and isinstance(tbl_node, exp.Table):
+            static_parts = _static_partition_columns(tbl_node)
+            if static_parts:
+                expected_cols = [c for c in expected_cols if c.lower() not in static_parts]
         query_expr = stmt.expression.expression
         src_select: exp.Select | None = None
         if isinstance(query_expr, exp.Select):

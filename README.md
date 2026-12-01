@@ -16,10 +16,10 @@
 
 ## 核心功能
 
-- **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族、主键/分桶/分区键与引擎属性；支持通过 `--dsn` 只读拉取线上 FE 缺失的 DDL 补全目录。
-- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`），运行 19 条语法/DDL/DML 审计规则（`LH001`、`LH101`–`LH106`、`LH201`–`LH212`），支持文本、JSON 与 SARIF 2.1.0 输出。
-- **`lineage` / `impact`**：穿透 CTE、`SELECT *` 与 `UNION ALL` 构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘，支持上下游变更影响分析，并导出 Mermaid、JSON 或单文件交互式 HTML。
-- **`profile`**：解析 Doris（含 PipelineX `MergedProfile`）与 StarRocks 3.x 慢查询 `Query Profile`（`LP001`–`LP007`），定位实例倾斜、算子等待阻塞、低效 Scan 与 Broadcast 内存膨胀，支持终端火焰图、`--format ai-json` 与单文件 HTML 报告。
+- **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族（含 `DECIMALV3`/`DATEV2`）、主键/分桶/分区键（含 `AUTO PARTITION` / `date_trunc` 表达式分区）与引擎属性；支持通过 `--dsn` 只读拉取线上 FE 缺失的 DDL 补全目录。
+- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}` 与裸 `$var`）及 UTF-8/GB18030/latin-1 编码，运行语法/DDL/DML 审计规则（`LH001`、`LH101`–`LH106`、`LH201`–`LH212`），支持行内豁免注释（`-- lh-doctor: disable=...` / `-- noqa`）、健康分卡（Scorecard）、可选只读 `--dsn ... --explain`（`LE001`）校验及文本/JSON/SARIF 2.1.0 输出。
+- **`lineage` / `impact`**：穿透 CTE、`CREATE VIEW`、`SELECT *` 与 `UNION ALL` 构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘，区分 `DIRECT`/`DERIVED`/`FILTER` 依赖边语义，支持上下游变更影响分析（`--upstream` 快捷溯源），并导出 Mermaid、JSON 或单文件交互式 HTML。
+- **`profile`**：解析 Doris（含 PipelineX `MergedProfile`）与 StarRocks 3.x 慢查询 `Query Profile`（`LP001`–`LP009`），定位实例倾斜、算子等待阻塞、低效 Scan、Hash Join Build/Probe 大小表颠倒、高基数预聚合失效、Broadcast 内存膨胀与磁盘 Spill，支持 `--diff` 调优前后对比、终端火焰图、`--format ai-json` 与单文件 HTML 报告。
 - **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
 - **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`）与开放标准 Agent Skills。
 
@@ -57,8 +57,10 @@ pip install -e ".[online]"
 lh-doctor catalog examples/ecommerce_lakehouse
 lh-doctor audit examples/ecommerce_lakehouse
 lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
+lh-doctor impact examples/ecommerce_lakehouse --column ads_gmv_dashboard.total_gmv --upstream
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/starrocks_heavy_scan.txt
 lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```
 
@@ -71,6 +73,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
+Health Score: 9/100 (Grade F)
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id
@@ -158,15 +161,18 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 | `LP005` | `CRITICAL`/`WARNING` | Profile | 算子峰值内存过高（`>= 1.5 GB`）或发生磁盘 Spill |
 | `LP006` | `WARNING` | Profile | 网络 Shuffle / Exchange 流量过大（`>= 1 GB` 或耗时占比 `>= 25%`） |
 | `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline 依赖或 Runtime Filter 等待阻塞（`>= 3s` 且超过自身执行耗时 2 倍） |
+| `LP008` | `CRITICAL`/`WARNING` | Profile | Hash Join Build/Probe 大小表颠倒（Build 行数 `>= 500K` 且超过 Probe 的 2 倍） |
+| `LP009` | `CRITICAL`/`WARNING` | Profile | 预聚合裁剪率过低（`AGG` 输入 `>= 1M` 行且输出保留率 `>= 80%`） |
+| `LE001` | `CRITICAL` | 在线 EXPLAIN | 启用 `--dsn --explain` 时未通过 FE 只读 `EXPLAIN` 优化器校验 |
 
 ---
 
 ## CI 与扩展能力
 
 - **GitHub PR 自动门禁**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 扫描结果并自动评论违规 SQL。
-- **项目级配置文件 (`.lh-doctor.toml`)**：运行 `lh-doctor init` 生成配置（示例见 [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)），可自定义规则开关 `ignore`、严重级别覆盖、`max_buckets`、自定义分区列名与目录排除 `exclude`。 CLI 与 MCP 工具均会自动向上发现生效。
+- **项目级配置与行内豁免**：运行 `lh-doctor init` 生成 `.lh-doctor.toml`（示例见 [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)），可自定义规则开关 `ignore`、严重级别覆盖、`max_buckets`、分区列名与目录排除 `exclude`；同时支持 SQL 行内豁免注释（`-- lh-doctor: disable=LH203`、`disable-file`、`disable-next-line`、`-- noqa`）。
 - **内置 Agent Skills (`skills/`) 与斜杠命令 (`.claude/commands/`)**：包含 [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)、[`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)、[`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)、[`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) 及 `/lh-audit`、`/lh-profile`、`/lh-impact`。
-- **MCP 工具清单 (`lh-doctor mcp`)**：参考 [`examples/mcp_config.json`](examples/mcp_config.json)，暴露 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`generate_dqc`。
+- **MCP 工具清单 (`lh-doctor mcp`)**：参考 [`examples/mcp_config.json`](examples/mcp_config.json)，暴露 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles`、`generate_dqc`。
 
 ---
 

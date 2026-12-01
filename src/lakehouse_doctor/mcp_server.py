@@ -11,12 +11,13 @@ from . import __version__
 from .catalog import build_catalog
 from .config import DoctorConfig, load_config
 from .dqc import generate_dqc
+from .formatters import compute_audit_scorecard
 from .lineage import analyze_impact, build_lineage
 from .models import Severity
-from .online import fetch_online_catalog, merge_catalogs
+from .online import explain_statements_online, fetch_online_catalog, merge_catalogs
 from .parser import discover_sql_files, parse_sql_files, parse_sql_text
-from .profile_analyzer import analyze_profile
-from .rules import run_audit
+from .profile_analyzer import analyze_profile, diff_profiles
+from .rules import finalize_diagnostics, run_audit
 
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -48,6 +49,11 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "dsn": {
                     "type": "string",
                     "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
+                },
+                "explain": {
+                    "type": "boolean",
+                    "description": "Run read-only FE EXPLAIN validation on DML queries (requires `dsn`).",
+                    "default": False,
                 },
                 "config_path": {
                     "type": "string",
@@ -81,6 +87,11 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "dsn": {
                     "type": "string",
                     "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
+                },
+                "explain": {
+                    "type": "boolean",
+                    "description": "Run read-only FE EXPLAIN validation on DML queries (requires `dsn`).",
+                    "default": False,
                 },
                 "config_path": {
                     "type": "string",
@@ -127,7 +138,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Parse and diagnose a Doris or StarRocks Query Profile text for data skew (LP001), "
             "bottleneck operators (LP002), scan selectivity (LP003), broadcast join explosion (LP004), "
-            "memory/spill (LP005), heavy shuffle (LP006), and pipeline wait stalls (LP007)."
+            "memory/spill (LP005), heavy shuffle (LP006), pipeline wait stalls (LP007), "
+            "inverted hash join build/probe sides (LP008), and low pre-aggregation reduction (LP009)."
         ),
         "inputSchema": {
             "type": "object",
@@ -144,6 +156,38 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Return token-compressed AI summary JSON (default: true).",
                     "default": True,
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to `.lh-doctor.toml`.",
+                },
+            },
+        },
+    },
+    {
+        "name": "compare_profiles",
+        "description": (
+            "Compare before vs after Doris/StarRocks Query Profiles to measure total speedup, "
+            "operator latency deltas, and resolved vs newly introduced bottlenecks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "before_file_path": {
+                    "type": "string",
+                    "description": "Path to baseline Query Profile text file.",
+                },
+                "before_profile_text": {
+                    "type": "string",
+                    "description": "Raw baseline Query Profile text.",
+                },
+                "after_file_path": {
+                    "type": "string",
+                    "description": "Path to tuned Query Profile text file.",
+                },
+                "after_profile_text": {
+                    "type": "string",
+                    "description": "Raw tuned Query Profile text.",
                 },
                 "config_path": {
                     "type": "string",
@@ -269,6 +313,8 @@ class LakehouseMcpServer:
             return self._tool_trace_impact(args)
         if name == "analyze_profile":
             return self._tool_analyze_profile(args)
+        if name == "compare_profiles":
+            return self._tool_compare_profiles(args)
         if name == "generate_dqc":
             return self._tool_generate_dqc(args)
         raise ValueError(f"Unknown tool: {name}")
@@ -300,9 +346,16 @@ class LakehouseMcpServer:
         config = load_config(target=args.get("path"), config_path=args.get("config_path"))
         statements, file_count = self._load_statements(args, config)
         catalog = build_catalog(statements)
-        if args.get("dsn"):
-            catalog = merge_catalogs(catalog, fetch_online_catalog(str(args["dsn"])))
+        dsn = args.get("dsn")
+        explain = bool(args.get("explain", False))
+        if explain and not dsn:
+            raise ValueError("`explain=True` requires `dsn`.")
+        if dsn:
+            catalog = merge_catalogs(catalog, fetch_online_catalog(str(dsn)))
         diagnostics = run_audit(statements, catalog, config=config)
+        if explain and dsn:
+            explain_diags = explain_statements_online(str(dsn), statements)
+            diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
         return {
             "summary": {
                 "files_scanned": file_count,
@@ -311,6 +364,7 @@ class LakehouseMcpServer:
                 "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
                 "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
                 "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
+                "scorecard": compute_audit_scorecard(diagnostics),
             },
             "diagnostics": [d.to_dict() for d in diagnostics],
         }
@@ -366,6 +420,36 @@ class LakehouseMcpServer:
         report = analyze_profile(text, config=config)
         compact = args.get("compact", True)
         return report.to_ai_summary_dict() if compact else report.to_dict()
+
+    def _tool_compare_profiles(self, args: dict[str, Any]) -> dict[str, Any]:
+        before_file = args.get("before_file_path")
+        after_file = args.get("after_file_path")
+        config = load_config(
+            target=after_file or before_file,
+            config_path=args.get("config_path"),
+        )
+
+        if before_file:
+            bp = Path(before_file)
+            if not bp.is_file():
+                raise FileNotFoundError(f"Before profile file not found: '{before_file}'")
+            before_text = bp.read_text(encoding="utf-8")
+        elif args.get("before_profile_text"):
+            before_text = str(args["before_profile_text"])
+        else:
+            raise ValueError("Either `before_file_path` or `before_profile_text` must be provided.")
+
+        if after_file:
+            ap = Path(after_file)
+            if not ap.is_file():
+                raise FileNotFoundError(f"After profile file not found: '{after_file}'")
+            after_text = ap.read_text(encoding="utf-8")
+        elif args.get("after_profile_text"):
+            after_text = str(args["after_profile_text"])
+        else:
+            raise ValueError("Either `after_file_path` or `after_profile_text` must be provided.")
+
+        return diff_profiles(before_text, after_text, config=config).to_dict()
 
     def _tool_generate_dqc(self, args: dict[str, Any]) -> dict[str, Any]:
         path = args.get("path")

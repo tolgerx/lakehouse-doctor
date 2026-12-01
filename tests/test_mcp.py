@@ -32,6 +32,7 @@ def test_mcp_lifecycle_and_all_tools() -> None:
         "inspect_catalog",
         "trace_impact",
         "analyze_profile",
+        "compare_profiles",
         "generate_dqc",
     }
 
@@ -47,6 +48,8 @@ def test_mcp_lifecycle_and_all_tools() -> None:
     assert not r_audit["result"]["isError"]
     audit_data = json.loads(r_audit["result"]["content"][0]["text"])
     assert audit_data["summary"]["critical"] == 3
+    assert "scorecard" in audit_data["summary"]
+    assert "grade" in audit_data["summary"]["scorecard"]
 
     r_inline = server.handle_message(
         {
@@ -103,6 +106,25 @@ def test_mcp_lifecycle_and_all_tools() -> None:
     assert prof_data["engine"] == "doris"
     assert len(prof_data["findings"]) == 6
 
+    # 4b. compare_profiles
+    sr_profile = str(_repo_root() / "examples" / "profiles" / "starrocks_heavy_scan.txt")
+    r_cmp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "compare_profiles",
+                "arguments": {"before_file_path": profile_file, "after_file_path": sr_profile},
+            },
+        }
+    )
+    assert not r_cmp["result"]["isError"]
+    cmp_data = json.loads(r_cmp["result"]["content"][0]["text"])
+    assert cmp_data["before_total_ms"] == 14820.0
+    assert cmp_data["after_total_ms"] == 8400.0
+    assert "operator_diffs" in cmp_data
+
     # 5. generate_dqc
     r_dqc = server.handle_message(
         {
@@ -141,7 +163,7 @@ def test_mcp_stdio_ndjson_and_content_length_framing() -> None:
     lines = [json.loads(line) for line in ndjson_out.getvalue().decode("utf-8").splitlines() if line.strip()]
     assert len(lines) == 2
     assert lines[0]["id"] == 1
-    assert len(lines[1]["result"]["tools"]) == 5
+    assert len(lines[1]["result"]["tools"]) == 6
 
     # Content-Length framed JSON-RPC
     req1 = b'{"jsonrpc":"2.0","id":10,"method":"ping","params":{}}'

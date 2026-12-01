@@ -8,11 +8,11 @@ import re
 from pathlib import Path, PurePosixPath
 
 import sqlglot
-from sqlglot import errors as sqlglot_errors
 from sqlglot import exp
 
 from .models import ParsedStatement
-from .template_preprocessor import preprocess_sql_templates
+from .suppressions import parse_suppressions, strip_non_hint_comments
+from .template_preprocessor import normalize_engine_syntax, preprocess_sql_templates
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
@@ -231,6 +231,34 @@ def _dialect_candidates(sql: str, requested_dialect: str) -> list[str | None]:
     return ["doris", "starrocks", "spark", "hive", None]
 
 
+def _parse_with_dialects(
+    text: str,
+    candidates: list[str | None],
+) -> tuple[exp.Expression | None, str, str | None]:
+    """Try each dialect on `text`; return `(expression, dialect, last_error)`.
+
+    sqlglot may raise non-`ParseError` exceptions on pathological input (e.g. `RecursionError` on
+    deeply nested expressions); every failure is treated as a parse error instead of aborting the audit.
+    """
+    fallback_expr: exp.Expression | None = None
+    fallback_dialect = candidates[0] or "generic"
+    last_error: str | None = None
+
+    for cand in candidates:
+        try:
+            expr = sqlglot.parse_one(text, read=cand)
+        except Exception as exc:  # noqa: BLE001 - third-party parser failures must never crash the audit
+            last_error = f"{type(exc).__name__}: {exc}"
+            continue
+        if not isinstance(expr, exp.Command):
+            return expr, cand or "generic", None
+        if fallback_expr is None:
+            fallback_expr = expr
+            fallback_dialect = cand or "generic"
+
+    return fallback_expr, fallback_dialect, last_error
+
+
 def parse_statement(
     sql: str,
     file_path: str = "<memory>",
@@ -238,43 +266,39 @@ def parse_statement(
     end_line: int | None = None,
     dialect: str = "auto",
 ) -> ParsedStatement:
-    """Parse a single SQL statement with dialect fallback."""
+    """Parse a single SQL statement with dialect fallback.
+
+    Strips non-hint SQL comments before parsing and falls back to a second pass over
+    `normalize_engine_syntax` output when plain text cannot be parsed into an AST.
+    """
     if end_line is None:
         end_line = start_line + sql.count("\n")
 
     sanitized_sql, _ = preprocess_sql_templates(sql)
+    sanitized_sql = strip_non_hint_comments(sanitized_sql)
     candidates = _dialect_candidates(sanitized_sql, dialect)
-    fallback_expr: exp.Expression | None = None
-    fallback_dialect = candidates[0] or "generic"
-    last_error: str | None = None
+    expr, used_dialect, last_error = _parse_with_dialects(sanitized_sql, candidates)
 
-    for cand in candidates:
-        try:
-            expr = sqlglot.parse_one(sanitized_sql, read=cand)
-            if not isinstance(expr, exp.Command):
-                return ParsedStatement(
-                    sql=sql,
-                    expression=expr,
-                    file_path=file_path,
-                    start_line=start_line,
-                    end_line=end_line,
-                    dialect=cand or "generic",
-                )
-            if fallback_expr is None:
-                fallback_expr = expr
-                fallback_dialect = cand or "generic"
-        except sqlglot_errors.ParseError as exc:
-            last_error = str(exc)
-            continue
+    needs_rescue = expr is None or isinstance(expr, exp.Command)
+    if needs_rescue:
+        normalized_sql = normalize_engine_syntax(sanitized_sql)
+        if normalized_sql != sanitized_sql:
+            n_expr, n_dialect, n_error = _parse_with_dialects(
+                normalized_sql, _dialect_candidates(normalized_sql, dialect)
+            )
+            if n_expr is not None and not isinstance(n_expr, exp.Command):
+                expr, used_dialect = n_expr, n_dialect
+            elif expr is None and n_error:
+                last_error = n_error
 
     return ParsedStatement(
         sql=sql,
-        expression=fallback_expr,
+        expression=expr,
         file_path=file_path,
         start_line=start_line,
         end_line=end_line,
-        dialect=fallback_dialect,
-        parse_error=last_error if fallback_expr is None else None,
+        dialect=used_dialect,
+        parse_error=last_error if expr is None else None,
     )
 
 
@@ -284,18 +308,34 @@ def parse_sql_text(
     dialect: str = "auto",
 ) -> list[ParsedStatement]:
     """Parse raw SQL text into a list of `ParsedStatement` objects."""
+    supp = parse_suppressions(content)
     parsed: list[ParsedStatement] = []
     for stmt_sql, start_line, end_line in split_statements(content):
-        parsed.append(
-            parse_statement(
-                stmt_sql,
-                file_path=file_path,
-                start_line=start_line,
-                end_line=end_line,
-                dialect=dialect,
-            )
+        stmt = parse_statement(
+            stmt_sql,
+            file_path=file_path,
+            start_line=start_line,
+            end_line=end_line,
+            dialect=dialect,
         )
+        stmt.suppressions = supp
+        parsed.append(stmt)
     return parsed
+
+
+def _read_sql_text(path: Path) -> str:
+    """Decode a SQL file as UTF-8 (with or without BOM), then GB18030 (GBK/GB2312 superset) and latin-1.
+
+    Legacy Chinese warehouse repositories commonly contain GBK-encoded SQL files; decoding must never
+    abort an audit run.
+    """
+    data = path.read_bytes()
+    for encoding in ("utf-8-sig", "gb18030"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("latin-1")
 
 
 def parse_sql_files(
@@ -314,7 +354,7 @@ def parse_sql_files(
             rel_path = file_path.relative_to(root).as_posix()
         except ValueError:
             rel_path = file_path.as_posix()
-        content = file_path.read_text(encoding="utf-8")
+        content = _read_sql_text(file_path)
         results.extend(parse_sql_text(content, file_path=rel_path, dialect=dialect))
 
     return results

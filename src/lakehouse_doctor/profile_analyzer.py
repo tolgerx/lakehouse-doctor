@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 from .models import (
     SEVERITY_ORDER,
     MetricStats,
+    OperatorDiff,
     OperatorNode,
+    ProfileDiffReport,
     ProfileFinding,
     ProfileReport,
     Severity,
@@ -294,12 +296,23 @@ def parse_profile(text: str) -> ProfileReport:
                 cur_op.wait_time_ms = wait_stats
 
         # Row counters
-        elif low_key in {"rowsread", "rawrowsread", "proberows", "pushrownum"}:
+        elif low_key in {"buildrows", "buildrownum", "hashtablebuildrows"}:
+            cur_op.build_rows = parse_metric_stats(val, parse_count)
+        elif low_key in {"proberows", "proberownum"}:
+            stats = parse_metric_stats(val, parse_count)
+            cur_op.probe_rows = stats
+            cur_val = cur_op.rows_read.sum_val or cur_op.rows_read.max_val or 0.0
+            new_val = stats.sum_val or stats.max_val or 0.0
+            if new_val >= cur_val:
+                cur_op.rows_read = stats
+        elif low_key in {"rowsread", "rawrowsread", "pushrownum"}:
             stats = parse_metric_stats(val, parse_count)
             cur_val = cur_op.rows_read.sum_val or cur_op.rows_read.max_val or 0.0
             new_val = stats.sum_val or stats.max_val or 0.0
             if new_val >= cur_val:
                 cur_op.rows_read = stats
+        elif low_key in {"rowsinput", "inputrownum", "aggrinputrows"}:
+            cur_op.input_rows = parse_metric_stats(val, parse_count)
         elif low_key in {"__max_of_rawrowsread", "__max_of_rowsread", "__max_of_pushrownum"}:
             parsed = parse_count(val)
             if parsed is not None:
@@ -330,6 +343,14 @@ def parse_profile(text: str) -> ProfileReport:
             sp = parse_bytes(val)
             if sp:
                 cur_op.spill_bytes += sp
+        elif low_key in {"spillwritetime", "spilltime"}:
+            st = parse_duration_ms(val)
+            if st:
+                cur_op.spill_time_ms += st
+        elif low_key in {"tabletnum", "tabletsnum"}:
+            cnt = parse_count(val)
+            if cnt is not None:
+                cur_op.tablets_num = int(cnt)
 
         # Metadata enrichment from UniqueMetrics / CustomCounters
         elif low_key in {"table", "tablename", "table_name"} and not cur_op.table_name:
@@ -510,13 +531,19 @@ def analyze_profile(
             )
 
         # LP005: High peak memory or spill
-        if peak_max >= max_mem_gb * gb or op.spill_bytes > 0.0:
+        has_spill = op.spill_bytes > 0.0 or op.spill_time_ms > 0.0
+        if peak_max >= max_mem_gb * gb or has_spill:
             sev = (
                 Severity.CRITICAL
-                if (op.spill_bytes > 0.0 or peak_max >= max(4.0, max_mem_gb * 2.0) * gb)
+                if (has_spill or peak_max >= max(4.0, max_mem_gb * 2.0) * gb)
                 else Severity.WARNING
             )
-            spill_msg = f", spilled {op.spill_bytes / mb:.1f} MB to disk" if op.spill_bytes > 0 else ""
+            spill_parts: list[str] = []
+            if op.spill_bytes > 0.0:
+                spill_parts.append(f"spilled {op.spill_bytes / mb:.1f} MB to disk")
+            if op.spill_time_ms > 0.0:
+                spill_parts.append(f"spill write time {op.spill_time_ms:.0f}ms")
+            spill_msg = f", {', '.join(spill_parts)}" if spill_parts else ""
             findings.append(
                 ProfileFinding(
                     rule_id="LP005",
@@ -579,6 +606,72 @@ def analyze_profile(
                 )
             )
 
+        # LP008: Inverted Hash Join build/probe side
+        build_total = op.build_rows.sum_val or op.build_rows.avg_val or 0.0
+        probe_total = op.probe_rows.sum_val or op.probe_rows.avg_val or 0.0
+        if (
+            "JOIN" in op.name
+            and build_total >= 500_000
+            and probe_total > 0.0
+            and build_total > probe_total * 2.0
+        ):
+            ratio = build_total / probe_total
+            sev = (
+                Severity.CRITICAL
+                if (build_total >= 5_000_000 or build_total > probe_total * 5.0)
+                else Severity.WARNING
+            )
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP008",
+                    severity=sev,
+                    title="Inverted Hash Join build/probe side",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Hash join `{op_label}` built hash table on {build_total / 1e6:.2f}M rows "
+                        f"for only {probe_total / 1e6:.2f}M probe rows ({ratio:.1f}x larger build side)."
+                    ),
+                    suggestion=(
+                        "Swap join order so the smaller table sits on the build/right side, "
+                        "run `ANALYZE TABLE` to refresh optimizer statistics, or apply a `LEADING`/`SHUFFLE` hint."
+                    ),
+                )
+            )
+
+        # LP009: Low pre-aggregation reduction / streaming agg bypass
+        in_total = op.input_rows.sum_val or op.input_rows.avg_val or 0.0
+        out_total = op.rows_returned.sum_val or op.rows_returned.avg_val
+        if (
+            "AGG" in op.name
+            and in_total >= 1_000_000
+            and out_total is not None
+            and (out_total / in_total) >= 0.80
+        ):
+            reduction = out_total / in_total
+            sev = (
+                Severity.CRITICAL
+                if (in_total >= 10_000_000 and reduction >= 0.90)
+                else Severity.WARNING
+            )
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP009",
+                    severity=sev,
+                    title="Low pre-aggregation reduction ratio",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Aggregation `{op_label}` reduced {in_total / 1e6:.2f}M input rows to "
+                        f"{out_total / 1e6:.2f}M output rows ({reduction * 100:.1f}% pass-through)."
+                    ),
+                    suggestion=(
+                        "High-cardinality `GROUP BY` prevents effective local pre-aggregation; "
+                        "review `GROUP BY` keys, check `streaming_preaggregation_mode`, or use `BITMAP`/`HLL` for `COUNT(DISTINCT)`."
+                    ),
+                )
+            )
+
     if ignored:
         findings = [f for f in findings if f.rule_id.upper() not in ignored]
     if sev_overrides:
@@ -590,3 +683,126 @@ def analyze_profile(
     findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.rule_id, f.operator))
     report.findings = findings
     return report
+
+
+def _operator_match_keys(operators: list[OperatorNode]) -> list[tuple[str, OperatorNode]]:
+    """Build stable matching keys for operators across two runs of a query."""
+    seen_counts: dict[str, int] = {}
+    keyed: list[tuple[str, OperatorNode]] = []
+    for op in operators:
+        base = f"{op.name}:{op.operator_id}" if op.operator_id else f"{op.name}@{op.fragment}"
+        idx = seen_counts.get(base, 0)
+        seen_counts[base] = idx + 1
+        key = base if (op.operator_id and idx == 0) else f"{base}#{idx}"
+        keyed.append((key, op))
+    return keyed
+
+
+def diff_profiles(
+    before_text: str,
+    after_text: str,
+    config: DoctorConfig | None = None,
+) -> ProfileDiffReport:
+    """Compare two Query Profiles (before vs after tuning) at total, finding, and operator level."""
+    before_rep = analyze_profile(before_text, config=config)
+    after_rep = analyze_profile(after_text, config=config)
+
+    before_total = before_rep.total_time_ms or before_rep.execution_time_ms
+    after_total = after_rep.total_time_ms or after_rep.execution_time_ms
+    delta_total = after_total - before_total
+    speedup = round(before_total / after_total, 2) if after_total > 0 else None
+
+    before_keyed = _operator_match_keys(before_rep.operators)
+    after_keyed = _operator_match_keys(after_rep.operators)
+    before_map = dict(before_keyed)
+    after_map = dict(after_keyed)
+
+    ordered_keys = [k for k, _ in before_keyed]
+    for k, _ in after_keyed:
+        if k not in before_map:
+            ordered_keys.append(k)
+
+    operator_diffs: list[OperatorDiff] = []
+    for key in ordered_keys:
+        b_op = before_map.get(key)
+        a_op = after_map.get(key)
+        ref = a_op or b_op
+        assert ref is not None
+
+        b_ms = (
+            (b_op.exec_time_ms.max_val or b_op.exec_time_ms.avg_val or 0.0)
+            if b_op is not None
+            else None
+        )
+        a_ms = (
+            (a_op.exec_time_ms.max_val or a_op.exec_time_ms.avg_val or 0.0)
+            if a_op is not None
+            else None
+        )
+        b_mem = (
+            (b_op.peak_mem_bytes.max_val or b_op.peak_mem_bytes.avg_val)
+            if b_op is not None
+            else None
+        )
+        a_mem = (
+            (a_op.peak_mem_bytes.max_val or a_op.peak_mem_bytes.avg_val)
+            if a_op is not None
+            else None
+        )
+        b_skew = max(b_op.time_skew_ratio, b_op.row_skew_ratio) if b_op is not None else None
+        a_skew = max(a_op.time_skew_ratio, a_op.row_skew_ratio) if a_op is not None else None
+
+        delta_ms: float | None = None
+        delta_pct: float | None = None
+        if b_ms is None:
+            status = "added"
+        elif a_ms is None:
+            status = "removed"
+        else:
+            delta_ms = a_ms - b_ms
+            delta_pct = (delta_ms / b_ms * 100.0) if b_ms > 0 else None
+            if delta_ms <= -10.0 and delta_pct is not None and delta_pct <= -5.0:
+                status = "improved"
+            elif delta_ms >= 10.0 and delta_pct is not None and delta_pct >= 5.0:
+                status = "regressed"
+            else:
+                status = "unchanged"
+
+        operator_diffs.append(
+            OperatorDiff(
+                key=key,
+                name=ref.name,
+                operator_id=ref.operator_id,
+                fragment=ref.fragment,
+                before_ms=b_ms,
+                after_ms=a_ms,
+                delta_ms=delta_ms,
+                delta_pct=delta_pct,
+                before_mem_bytes=b_mem,
+                after_mem_bytes=a_mem,
+                before_skew=b_skew,
+                after_skew=a_skew,
+                status=status,
+            )
+        )
+
+    before_finding_keys = {(f.rule_id, f.operator): f for f in before_rep.findings}
+    after_finding_keys = {(f.rule_id, f.operator): f for f in after_rep.findings}
+
+    resolved = [f for k, f in before_finding_keys.items() if k not in after_finding_keys]
+    new = [f for k, f in after_finding_keys.items() if k not in before_finding_keys]
+    persisting = [f for k, f in after_finding_keys.items() if k in before_finding_keys]
+
+    return ProfileDiffReport(
+        before_query_id=before_rep.query_id,
+        after_query_id=after_rep.query_id,
+        engine=after_rep.engine or before_rep.engine,
+        before_total_ms=before_total,
+        after_total_ms=after_total,
+        delta_total_ms=delta_total,
+        speedup_ratio=speedup,
+        resolved_findings=resolved,
+        new_findings=new,
+        persisting_findings=persisting,
+        operator_diffs=operator_diffs,
+    )

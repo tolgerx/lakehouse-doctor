@@ -13,7 +13,7 @@ _SOURCE_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_KW_BEFORE_RE = re.compile(
-    r"\b(?:FROM|JOIN|INTO|TABLE|UPDATE)\s+$",
+    r"\b(?:FROM|JOIN|INTO|TABLE|UPDATE|VIEW|CATALOG|DATABASE)\s+$",
     re.IGNORECASE,
 )
 _LIMIT_KW_BEFORE_RE = re.compile(
@@ -23,6 +23,7 @@ _LIMIT_KW_BEFORE_RE = re.compile(
 _QUOTED_VAR_SCAN_RE = re.compile(
     r"(?:\$\{([^}]+)\}|\#\{([^}]+)\}|\{\{\s*([^{}]+?)\s*\}\})"
 )
+_BARE_VAR_RE = re.compile(r"\$[A-Za-z_]\w*")
 
 
 def _preserve_newlines(raw: str, replacement: str) -> str:
@@ -185,16 +186,23 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
                 i = end + 2
                 continue
 
-        # Shell / DolphinScheduler / DataWorks ${...} or #{...}
-        if ch in ("$", "#") and nxt == "{":
-            end = content.find("}", i + 2)
+        # Shell / DolphinScheduler / DataWorks ${...} or #{...}, plus bare shell/groovy $var
+        if ch in ("$", "#") and (nxt == "{" or (ch == "$" and re.match(r"[A-Za-z_]", nxt or ""))):
+            if nxt == "{":
+                end = content.find("}", i + 2)
+                inner = content[i + 2 : end].strip() if end != -1 else ""
+                close = end + 1
+            else:
+                m_var = _BARE_VAR_RE.match(content, i)
+                end = m_var.end() - 1
+                inner = m_var.group(0)[1:]
+                close = end + 1
             if end != -1:
-                raw = content[i : end + 1]
-                inner = content[i + 2 : end].strip()
+                raw = content[i:close]
                 vars_found.add(inner)
 
                 ctx = _previous_code_context(out)
-                next_non_ws = content[end + 1 :].lstrip()[:1]
+                next_non_ws = content[close:].lstrip()[:1]
                 if _LIMIT_KW_BEFORE_RE.search(ctx):
                     rep = "100"
                 elif _TABLE_KW_BEFORE_RE.search(ctx) or ctx.endswith(".") or next_non_ws == ".":
@@ -203,7 +211,7 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
                     rep = "'__lh_var__'"
 
                 out.append(_preserve_newlines(raw, rep))
-                i = end + 1
+                i = close
                 continue
 
         out.append(ch)
@@ -216,3 +224,108 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
             vars_found.add(name)
 
     return "".join(out), sorted(vars_found)
+
+
+# --- Engine-specific clause normalization (second-chance parsing pass) ---
+
+_INSERT_HEAD_RE = re.compile(r"^\s*INSERT\s+(?:OVERWRITE\s+)?(?:TABLE\s+|INTO\s+)?[`\w.$]+", re.IGNORECASE)
+_WITH_LABEL_RE = re.compile(r"\bWITH\s+LABEL\s+(?:`[^`]+`|'[^']+'|\"[^\"]+\"|[\w$]+)", re.IGNORECASE)
+_INSERT_PROPERTIES_RE = re.compile(r"\bPROPERTIES\s*\(", re.IGNORECASE)
+_INSERT_BODY_RE = re.compile(r"\b(SELECT|WITH|VALUES)\b", re.IGNORECASE)
+_FROM_BARE_PARTITION_RE = re.compile(r"(\b(?:FROM|JOIN)\s+[`\w.]+)\s+PARTITION\s+([`\w]+)", re.IGNORECASE)
+_ALTER_DROP_PARTITION_RE = re.compile(r"\bDROP\s+PARTITION\s+(IF\s+EXISTS\s+)?([`\w]+)", re.IGNORECASE)
+_STATEMENT_SET_PREFIX_RE = re.compile(r"^\s*EXECUTE\s+STATEMENT\s+SET\s+BEGIN\b", re.IGNORECASE)
+_REPLACE_TABLE_RE = re.compile(r"^(\s*)REPLACE\s+TABLE\b", re.IGNORECASE)
+
+
+def _blank(text: str) -> str:
+    """Replace every character with a space while keeping newlines (line numbers preserved)."""
+    return "".join("\n" if ch == "\n" else " " for ch in text)
+
+
+def _balanced_paren(text: str, open_idx: int) -> tuple[int, int]:
+    """Return `(open_idx, close_idx)` of the balanced parenthesis block starting at `open_idx`."""
+    depth = 0
+    in_single = in_double = in_backtick = False
+    i = open_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return open_idx, i
+        i += 1
+    return open_idx, n - 1
+
+
+def normalize_engine_syntax(sql: str) -> str:
+    """Rewrite valid Doris/StarRocks/Flink/Spark clauses that sqlglot cannot parse.
+
+    Applied only as a second-chance pass; every rewrite keeps the line count intact.
+    """
+    head = sql.lstrip()[:200]
+    upper = head.upper()
+    out = sql
+
+    if upper.startswith("INSERT") and _INSERT_HEAD_RE.match(sql):
+        out = _WITH_LABEL_RE.sub(lambda m: _blank(m.group(0)), out)
+        body = _INSERT_BODY_RE.search(out)
+        props = _INSERT_PROPERTIES_RE.search(out)
+        if props and (body is None or props.start() < body.start()):
+            open_idx, close_idx = _balanced_paren(out, props.end() - 1)
+            out = out[: props.start()] + _blank(out[props.start() : close_idx + 1]) + out[close_idx + 1 :]
+
+    if upper.startswith("ALTER"):
+        def _paren_partition(m: re.Match[str]) -> str:
+            return f"DROP PARTITION {_blank(m.group(1) or '')}({m.group(2)})"
+
+        out = _ALTER_DROP_PARTITION_RE.sub(_paren_partition, out)
+
+    if _STATEMENT_SET_PREFIX_RE.match(out):
+        out = _STATEMENT_SET_PREFIX_RE.sub(lambda m: _blank(m.group(0)), out)
+    if _REPLACE_TABLE_RE.match(out):
+        out = _REPLACE_TABLE_RE.sub(lambda m: f"{m.group(1)}CREATE OR REPLACE TABLE", out)
+
+    # Doris partition selection: `FROM t PARTITION p1` (bare) -> `FROM t PARTITION (p1)`
+    out = _FROM_BARE_PARTITION_RE.sub(
+        lambda m: m.group(0) if m.group(2).upper() == "BY" else f"{m.group(1)} PARTITION ({m.group(2)})",
+        out,
+    )
+    return out

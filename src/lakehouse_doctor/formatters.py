@@ -11,7 +11,15 @@ from rich.markup import escape as rich_escape
 from rich.table import Table
 
 from . import __version__
-from .models import Catalog, Diagnostic, ImpactResult, LineageGraph, ProfileReport, Severity
+from .models import (
+    Catalog,
+    Diagnostic,
+    ImpactResult,
+    LineageGraph,
+    ProfileDiffReport,
+    ProfileReport,
+    Severity,
+)
 from .rules import RULE_SPECS
 
 _SEVERITY_STYLES = {
@@ -33,19 +41,65 @@ def _make_buffer_console(width: int = 100) -> tuple[Console, io.StringIO]:
     return console, buf
 
 
+def compute_audit_scorecard(diagnostics: list[Diagnostic]) -> dict[str, Any]:
+    """Compute a 0-100 health scorecard and category breakdown from diagnostics."""
+    crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
+    warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
+    info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
+
+    score = max(0, 100 - crit * 15 - warn * 5 - info * 1)
+    if score >= 90:
+        grade = "A"
+    elif score >= 75:
+        grade = "B"
+    elif score >= 60:
+        grade = "C"
+    elif score >= 40:
+        grade = "D"
+    else:
+        grade = "F"
+
+    by_category = {
+        "syntax": 0,
+        "ddl_modeling": 0,
+        "dml_query": 0,
+        "online_explain": 0,
+    }
+    for d in diagnostics:
+        rid = d.rule_id.upper()
+        if rid.startswith("LH0"):
+            by_category["syntax"] += 1
+        elif rid.startswith("LH1"):
+            by_category["ddl_modeling"] += 1
+        elif rid.startswith("LH2"):
+            by_category["dml_query"] += 1
+        elif rid.startswith("LE"):
+            by_category["online_explain"] += 1
+
+    return {
+        "score": score,
+        "grade": grade,
+        "by_category": by_category,
+    }
+
+
 def format_audit_text(diagnostics: list[Diagnostic], file_count: int, table_count: int) -> str:
     """Format audit diagnostics as readable terminal text."""
     console, buf = _make_buffer_console()
     crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
     warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
     info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
+    scorecard = compute_audit_scorecard(diagnostics)
 
     console.print(
         f"[bold]Lakehouse Doctor Audit[/bold]  "
         f"(files: {file_count}, catalog tables: {table_count})"
     )
     console.print(
-        f"Summary: [red]{crit} CRITICAL[/red] | [yellow]{warn} WARNING[/yellow] | [cyan]{info} INFO[/cyan]\n"
+        f"Summary: [red]{crit} CRITICAL[/red] | [yellow]{warn} WARNING[/yellow] | [cyan]{info} INFO[/cyan]"
+    )
+    console.print(
+        f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']})\n"
     )
 
     if not diagnostics:
@@ -77,6 +131,7 @@ def format_audit_json(diagnostics: list[Diagnostic], file_count: int, table_coun
             "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
             "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
             "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
+            "scorecard": compute_audit_scorecard(diagnostics),
         },
         "diagnostics": [d.to_dict() for d in diagnostics],
     }
@@ -194,9 +249,12 @@ def format_lineage_text(graph: LineageGraph) -> str:
     if not graph.column_edges:
         console.print("  (none)")
     for cedge in graph.column_edges:
+        edge_badge = rich_escape(f"[{cedge.edge_type}]")
+        tx_badge = rich_escape(f"[{cedge.transform}]")
         console.print(
             f"  {cedge.source_table}.{cedge.source_column} -> "
-            f"{cedge.target_table}.{cedge.target_column}  [dim][{cedge.transform}][/dim]"
+            f"{cedge.target_table}.{cedge.target_column} "
+            f"[magenta]{edge_badge}[/magenta] [dim]{tx_badge}[/dim]"
         )
     return buf.getvalue()
 
@@ -215,9 +273,12 @@ def format_impact_text(result: ImpactResult) -> str:
 
     for node in result.affected:
         label = f"{node.table}.{node.column}" if node.column else node.table
+        view_tag = " (VIEW)" if node.is_view else ""
+        type_tag = f" {rich_escape(f'[{node.edge_type}]')}" if node.edge_type else ""
+        hop_tag = rich_escape(f"[Hop {node.hop} | {node.layer}]")
         chain = " -> ".join(node.path)
-        console.print(f"  [Hop {node.hop} | {node.layer}] {label}")
-        console.print(f"    Path: {chain}")
+        console.print(f"  {hop_tag} {rich_escape(label)}{view_tag}{type_tag}")
+        console.print(f"    Path: {rich_escape(chain)}")
     return buf.getvalue()
 
 
@@ -305,5 +366,81 @@ def format_profile_text(report: ProfileReport) -> str:
         )
         console.print(f"  Why: {rich_escape(finding.message)}")
         console.print(f"  Fix: {rich_escape(finding.suggestion)}\n")
+
+    return buf.getvalue()
+
+
+def format_profile_diff_text(diff: ProfileDiffReport) -> str:
+    """Format a before/after Query Profile comparison report."""
+    console, buf = _make_buffer_console(width=118)
+    speedup_txt = f"{diff.speedup_ratio:.2f}x" if diff.speedup_ratio is not None else "-"
+    delta_sign = "+" if diff.delta_total_ms > 0 else ""
+    console.print(
+        f"[bold]Lakehouse Doctor Query Profile Diff[/bold]  "
+        f"(engine: {diff.engine.upper()}, before: {_fmt_ms(diff.before_total_ms)}, "
+        f"after: {_fmt_ms(diff.after_total_ms)}, delta: {delta_sign}{_fmt_ms(diff.delta_total_ms)}, "
+        f"speedup: {speedup_txt})\n"
+    )
+
+    if diff.operator_diffs:
+        table = Table(title="Operator Execution Delta")
+        table.add_column("Fragment")
+        table.add_column("Operator", style="bold cyan")
+        table.add_column("Before", justify="right")
+        table.add_column("After", justify="right")
+        table.add_column("Delta", justify="right")
+        table.add_column("Skew (B -> A)", justify="right")
+        table.add_column("Status")
+
+        status_styles = {
+            "improved": "green",
+            "regressed": "red",
+            "added": "cyan",
+            "removed": "yellow",
+            "unchanged": "dim",
+        }
+        for op in diff.operator_diffs:
+            delta_str = "-"
+            if op.delta_ms is not None:
+                sign = "+" if op.delta_ms > 0 else ""
+                pct = f" ({op.delta_pct:+.1f}%)" if op.delta_pct is not None else ""
+                delta_str = f"{sign}{_fmt_ms(op.delta_ms)}{pct}"
+            b_sk = f"{op.before_skew:.1f}x" if op.before_skew is not None else "-"
+            a_sk = f"{op.after_skew:.1f}x" if op.after_skew is not None else "-"
+            st_style = status_styles.get(op.status, "dim")
+            op_label = f"{op.name} ({op.operator_id})" if op.operator_id else op.name
+            table.add_row(
+                rich_escape(op.fragment),
+                rich_escape(op_label),
+                _fmt_ms(op.before_ms),
+                _fmt_ms(op.after_ms),
+                rich_escape(delta_str),
+                f"{b_sk} -> {a_sk}",
+                f"[{st_style}]{op.status.upper()}[/{st_style}]",
+            )
+        console.print(table)
+        console.print("")
+
+    console.print(
+        f"[bold]Findings Summary:[/bold] "
+        f"[green]{len(diff.resolved_findings)} resolved[/green] | "
+        f"[red]{len(diff.new_findings)} new[/red] | "
+        f"[yellow]{len(diff.persisting_findings)} persisting[/yellow]"
+    )
+    for finding in diff.resolved_findings:
+        console.print(
+            f"  [green][RESOLVED][/green] {finding.rule_id} "
+            f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
+        )
+    for finding in diff.new_findings:
+        console.print(
+            f"  [red][NEW][/red] {finding.rule_id} "
+            f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
+        )
+    for finding in diff.persisting_findings:
+        console.print(
+            f"  [yellow][PERSISTING][/yellow] {finding.rule_id} "
+            f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
+        )
 
     return buf.getvalue()

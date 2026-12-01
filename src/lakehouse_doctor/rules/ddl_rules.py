@@ -126,7 +126,8 @@ class MissingPartitionRule(AuditRule):
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
-        if not schema:
+        if not schema or not schema.columns:
+            # CTAS / CREATE TABLE LIKE inherit the source schema and partitioning; nothing to judge here
             return []
         prefixes = config.audit.layered_prefixes if config is not None else _LAYERED_PREFIXES
         if not schema.name.lower().startswith(prefixes):

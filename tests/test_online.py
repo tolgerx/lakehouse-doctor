@@ -7,6 +7,7 @@ import pytest
 from lakehouse_doctor.catalog import build_catalog
 from lakehouse_doctor.cli import main
 from lakehouse_doctor.online import (
+    explain_statements_online,
     fetch_online_catalog,
     merge_catalogs,
     parse_dsn,
@@ -136,3 +137,88 @@ def test_cli_dsn_redacts_password_on_error(tmp_path, capsys) -> None:
     assert code == 2
     err = capsys.readouterr().err
     assert "my_secret_pw" not in err
+
+
+class _ExplainFakeCursor:
+    def __init__(self, executed: list[str]) -> None:
+        self._executed = executed
+
+    def __enter__(self) -> _ExplainFakeCursor:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def execute(self, sql: str) -> None:
+        self._executed.append(sql)
+        if "broken_col" in sql:
+            raise RuntimeError("Unknown column 'broken_col' in 'field list'")
+
+    def fetchall(self) -> list[tuple[str, ...]]:
+        return [("PLAN FRAGMENT 0",)]
+
+
+class _ExplainFakeConnection:
+    def __init__(self) -> None:
+        self.executed: list[str] = []
+        self.closed = False
+
+    def cursor(self) -> _ExplainFakeCursor:
+        return _ExplainFakeCursor(self.executed)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_explain_statements_online_and_cli_guard(tmp_path, capsys) -> None:
+    sql = """
+    CREATE TABLE ods_a (id BIGINT) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+    SELECT id FROM ods_a WHERE id = ${id};
+
+    INSERT INTO ods_a
+    SELECT broken_col FROM ods_a;
+
+    -- lh-doctor: disable=LE001
+    INSERT INTO ods_a
+    SELECT broken_col FROM ods_a;
+
+    DROP TABLE ods_a;
+    DELETE FROM ods_a WHERE id = 1;
+    """
+    stmts = parse_sql_text(sql, file_path="q.sql")
+    fake_conn = _ExplainFakeConnection()
+
+    diags = explain_statements_online(
+        "mysql://ro:pwd@127.0.0.1:9030/db",
+        stmts,
+        connection_factory=lambda **kwargs: fake_conn,
+    )
+    assert fake_conn.closed
+    assert len(diags) == 1
+    assert diags[0].rule_id == "LE001"
+    assert "broken_col" in diags[0].message
+
+    # Must only run EXPLAIN, never DDL/DROP/DELETE or stacked statements
+    assert all(cmd.startswith("EXPLAIN ") for cmd in fake_conn.executed)
+    assert not any("DROP" in cmd or "DELETE" in cmd or "CREATE" in cmd for cmd in fake_conn.executed)
+
+    # Raw semicolon inside a single statement must be rejected
+    stacked = parse_sql_text("SELECT 1", file_path="bad.sql")[0]
+    stacked.sql = "SELECT 1; DROP TABLE ods_a"
+    conn2 = _ExplainFakeConnection()
+    assert (
+        explain_statements_online(
+            "mysql://ro:pwd@127.0.0.1:9030/db",
+            [stacked],
+            connection_factory=lambda **kwargs: conn2,
+        )
+        == []
+    )
+    assert conn2.executed == []
+
+    # CLI --explain without --dsn exits with code 2
+    f = tmp_path / "ok.sql"
+    f.write_text("SELECT 1;", encoding="utf-8")
+    assert main(["audit", str(f), "--explain"]) == 2
+    assert "--dsn" in capsys.readouterr().err

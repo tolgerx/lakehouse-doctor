@@ -16,6 +16,31 @@ ALL_RULES: list[AuditRule] = [*DDL_RULES, *DML_RULES]
 RULE_SPECS: dict[str, RuleSpec] = {rule.spec.rule_id: rule.spec for rule in ALL_RULES}
 
 
+def finalize_diagnostics(
+    diagnostics: list[Diagnostic],
+    config: DoctorConfig | None = None,
+) -> list[Diagnostic]:
+    """Apply config ignores/severity overrides and deterministic diagnostic ordering."""
+    filtered = list(diagnostics)
+    if config is not None and config.audit.ignore:
+        filtered = [d for d in filtered if d.rule_id.upper() not in config.audit.ignore]
+    if config is not None and config.audit.severity_overrides:
+        for diag in filtered:
+            override = config.audit.severity_overrides.get(diag.rule_id.upper())
+            if override is not None:
+                diag.severity = override
+
+    filtered.sort(
+        key=lambda d: (
+            SEVERITY_ORDER[d.severity],
+            d.file_path,
+            d.line,
+            d.rule_id,
+        )
+    )
+    return filtered
+
+
 def run_audit(
     statements: list[ParsedStatement],
     catalog: Catalog,
@@ -32,24 +57,20 @@ def run_audit(
     diagnostics: list[Diagnostic] = []
 
     for stmt in statements:
+        stmt_diags: list[Diagnostic] = []
         for rule in active_rules:
-            diagnostics.extend(rule.check(stmt, catalog, config))
+            stmt_diags.extend(rule.check(stmt, catalog, config))
+        if stmt.suppressions is not None:
+            stmt_diags = [
+                d
+                for d in stmt_diags
+                if not stmt.suppressions.is_suppressed(
+                    d.rule_id, d.line, stmt.start_line, stmt.end_line
+                )
+            ]
+        diagnostics.extend(stmt_diags)
 
-    if config is not None and config.audit.severity_overrides:
-        for diag in diagnostics:
-            override = config.audit.severity_overrides.get(diag.rule_id.upper())
-            if override is not None:
-                diag.severity = override
-
-    diagnostics.sort(
-        key=lambda d: (
-            SEVERITY_ORDER[d.severity],
-            d.file_path,
-            d.line,
-            d.rule_id,
-        )
-    )
-    return diagnostics
+    return finalize_diagnostics(diagnostics, config)
 
 
 __all__ = [
@@ -59,5 +80,6 @@ __all__ = [
     "DML_RULES",
     "RULE_SPECS",
     "RuleSpec",
+    "finalize_diagnostics",
     "run_audit",
 ]

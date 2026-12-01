@@ -8,9 +8,12 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from sqlglot import exp
+
 from .catalog import parse_table_ddl
-from .models import Catalog
+from .models import Catalog, Diagnostic, ParsedStatement, Severity
 from .parser import parse_sql_text
+from .template_preprocessor import preprocess_sql_templates
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_$.-]+$")
 
@@ -146,3 +149,172 @@ def merge_catalogs(local_catalog: Catalog, online_catalog: Catalog) -> Catalog:
             del merged.tables[key]
         merged.add(schema)
     return merged
+
+
+def _has_unquoted_semicolon(sql: str) -> bool:
+    """Return True if `sql` contains `;` outside string literals, quoted identifiers, and comments."""
+    in_single = False
+    in_double = False
+    in_backtick = False
+    in_line_comment = False
+    in_block_comment = False
+    i = 0
+    n = len(sql)
+
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_single:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == '"' and nxt == '"':
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "`":
+            in_backtick = True
+            i += 1
+            continue
+        if ch == ";":
+            return True
+        i += 1
+    return False
+
+
+def _prepare_explain_sql(raw_sql: str) -> str:
+    sanitized, _ = preprocess_sql_templates(raw_sql)
+    cleaned = sanitized.strip()
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].rstrip()
+    return cleaned
+
+
+def _is_explainable_readonly(stmt: ParsedStatement) -> bool:
+    """Return True if `stmt` is a safe single SELECT/UNION/Subquery/INSERT-SELECT for EXPLAIN."""
+    if stmt.expression is None or stmt.parse_error is not None or parse_table_ddl(stmt) is not None:
+        return False
+
+    expr = stmt.expression
+    is_query = isinstance(expr, (exp.Select, exp.Union, exp.Subquery))
+    is_insert_select = isinstance(expr, exp.Insert) and isinstance(
+        expr.expression, (exp.Select, exp.Union, exp.Subquery)
+    )
+    if not (is_query or is_insert_select):
+        return False
+
+    body = _prepare_explain_sql(stmt.sql)
+    return bool(body) and not _has_unquoted_semicolon(body)
+
+
+def explain_statements_online(
+    dsn: str,
+    statements: list[ParsedStatement],
+    connection_factory: Callable[..., Any] | None = None,
+) -> list[Diagnostic]:
+    """Run read-only FE `EXPLAIN` checks on eligible SELECT / INSERT-SELECT statements."""
+    explainable = [stmt for stmt in statements if _is_explainable_readonly(stmt)]
+    if not explainable:
+        return []
+
+    info = parse_dsn(dsn)
+    if connection_factory is None:
+        try:
+            import pymysql  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Online EXPLAIN mode requires `pymysql`. Install with: pip install 'lakehouse-doctor[online]'"
+            ) from exc
+        connection_factory = pymysql.connect
+
+    conn = connection_factory(
+        host=info.host,
+        port=info.port,
+        user=info.user,
+        password=info.password,
+        database=info.database,
+        connect_timeout=5,
+        read_timeout=15,
+    )
+    diagnostics: list[Diagnostic] = []
+    try:
+        with conn.cursor() as cursor:
+            for stmt in explainable:
+                if stmt.suppressions is not None and stmt.suppressions.is_suppressed(
+                    "LE001", stmt.start_line, stmt.start_line
+                ):
+                    continue
+                body = _prepare_explain_sql(stmt.sql)
+                try:
+                    cursor.execute(f"EXPLAIN {body}")
+                    cursor.fetchall()
+                except Exception as exc:
+                    snippet = stmt.sql.splitlines()[0][:120] if stmt.sql else ""
+                    diagnostics.append(
+                        Diagnostic(
+                            rule_id="LE001",
+                            severity=Severity.CRITICAL,
+                            title="Online FE EXPLAIN validation failed",
+                            message=str(exc),
+                            suggestion=(
+                                "Fix the SQL or metadata issue reported by the Doris/StarRocks FE optimizer "
+                                "before deploying."
+                            ),
+                            file_path=stmt.file_path,
+                            line=stmt.start_line,
+                            sql_snippet=snippet,
+                        )
+                    )
+    finally:
+        conn.close()
+
+    return diagnostics

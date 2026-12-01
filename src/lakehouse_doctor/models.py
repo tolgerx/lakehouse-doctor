@@ -51,11 +51,11 @@ def normalize_type_family(raw_type: str) -> str:
         "INT8",
     }:
         return "INT"
-    if base in {"DECIMAL", "NUMERIC", "DEC", "NUMBER"}:
+    if base in {"DECIMAL", "DECIMALV3", "NUMERIC", "DEC", "NUMBER"}:
         return "DECIMAL"
     if base in {"FLOAT", "DOUBLE", "REAL", "FLOAT4", "FLOAT8"}:
         return "FLOAT"
-    if base == "DATE":
+    if base in {"DATE", "DATEV2"}:
         return "DATE"
     if base in {"DATETIME", "DATETIMEV2", "TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMPTZ"}:
         return "TIMESTAMP"
@@ -197,6 +197,7 @@ class ParsedStatement:
     end_line: int
     dialect: str
     parse_error: str | None = None
+    suppressions: Any = None
 
 
 @dataclass(slots=True)
@@ -251,6 +252,7 @@ class ColumnEdge:
     target_column: str
     transform: str
     file_path: str
+    edge_type: str = "DIRECT"  # DIRECT | DERIVED | FILTER
 
     def to_dict(self) -> dict[str, str]:
         return {
@@ -260,6 +262,7 @@ class ColumnEdge:
             "target_column": self.target_column,
             "transform": self.transform,
             "file_path": self.file_path,
+            "edge_type": self.edge_type,
         }
 
 
@@ -271,8 +274,10 @@ class LineageGraph:
     table_edges: list[TableEdge] = field(default_factory=list)
     column_edges: list[ColumnEdge] = field(default_factory=list)
     catalog: Catalog = field(default_factory=Catalog)
+    views: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        view_set = set(self.views)
         nodes = []
         for tbl in self.tables:
             schema = self.catalog.get(tbl)
@@ -280,6 +285,7 @@ class LineageGraph:
                 {
                     "id": tbl,
                     "layer": infer_layer(tbl),
+                    "is_view": tbl in view_set,
                     "engine": schema.engine if schema else "unknown",
                     "table_model": schema.table_model if schema else "UNKNOWN",
                     "columns": [c.to_dict() for c in schema.columns.values()] if schema else [],
@@ -305,6 +311,8 @@ class ImpactNode:
     hop: int
     column: str | None = None
     path: list[str] = field(default_factory=list)
+    edge_type: str = ""
+    is_view: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -313,6 +321,8 @@ class ImpactNode:
             "hop": self.hop,
             "column": self.column,
             "path": self.path,
+            "edge_type": self.edge_type,
+            "is_view": self.is_view,
         }
 
 
@@ -374,6 +384,11 @@ class OperatorNode:
     rows_returned: MetricStats = field(default_factory=MetricStats)
     peak_mem_bytes: MetricStats = field(default_factory=MetricStats)
     spill_bytes: float = 0.0
+    build_rows: MetricStats = field(default_factory=MetricStats)
+    probe_rows: MetricStats = field(default_factory=MetricStats)
+    input_rows: MetricStats = field(default_factory=MetricStats)
+    tablets_num: int = 0
+    spill_time_ms: float = 0.0
     raw_metrics: dict[str, str] = field(default_factory=dict)
     time_share_pct: float = 0.0
     time_skew_ratio: float = 1.0
@@ -504,6 +519,74 @@ class ProfileReport:
             "compression_ratio": compression_ratio,
         }
         return payload
+
+
+@dataclass(slots=True)
+class OperatorDiff:
+    """Execution metric comparison for a matched operator between two profiles."""
+
+    key: str
+    name: str
+    operator_id: str
+    fragment: str
+    before_ms: float | None = None
+    after_ms: float | None = None
+    delta_ms: float | None = None
+    delta_pct: float | None = None
+    before_mem_bytes: float | None = None
+    after_mem_bytes: float | None = None
+    before_skew: float | None = None
+    after_skew: float | None = None
+    status: str = "unchanged"  # improved | regressed | unchanged | added | removed
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "name": self.name,
+            "operator_id": self.operator_id,
+            "fragment": self.fragment,
+            "before_ms": round(self.before_ms, 2) if self.before_ms is not None else None,
+            "after_ms": round(self.after_ms, 2) if self.after_ms is not None else None,
+            "delta_ms": round(self.delta_ms, 2) if self.delta_ms is not None else None,
+            "delta_pct": round(self.delta_pct, 2) if self.delta_pct is not None else None,
+            "before_mem_bytes": self.before_mem_bytes,
+            "after_mem_bytes": self.after_mem_bytes,
+            "before_skew": round(self.before_skew, 2) if self.before_skew is not None else None,
+            "after_skew": round(self.after_skew, 2) if self.after_skew is not None else None,
+            "status": self.status,
+        }
+
+
+@dataclass(slots=True)
+class ProfileDiffReport:
+    """Before/after comparison report across two Query Profiles."""
+
+    before_query_id: str = ""
+    after_query_id: str = ""
+    engine: str = "doris"
+    before_total_ms: float = 0.0
+    after_total_ms: float = 0.0
+    delta_total_ms: float = 0.0
+    speedup_ratio: float | None = None
+    resolved_findings: list[ProfileFinding] = field(default_factory=list)
+    new_findings: list[ProfileFinding] = field(default_factory=list)
+    persisting_findings: list[ProfileFinding] = field(default_factory=list)
+    operator_diffs: list[OperatorDiff] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "before_query_id": self.before_query_id,
+            "after_query_id": self.after_query_id,
+            "engine": self.engine,
+            "before_total_ms": round(self.before_total_ms, 2),
+            "after_total_ms": round(self.after_total_ms, 2),
+            "delta_total_ms": round(self.delta_total_ms, 2),
+            "speedup_ratio": round(self.speedup_ratio, 2) if self.speedup_ratio is not None else None,
+            "resolved_findings": [f.to_dict() for f in self.resolved_findings],
+            "new_findings": [f.to_dict() for f in self.new_findings],
+            "persisting_findings": [f.to_dict() for f in self.persisting_findings],
+            "operator_diffs": [d.to_dict() for d in self.operator_diffs],
+        }
 
 
 @dataclass(slots=True)
