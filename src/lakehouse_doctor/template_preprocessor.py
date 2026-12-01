@@ -270,6 +270,14 @@ _FLINK_WINDOW_TVF_RE = re.compile(
     r"\bTABLE\s*\(\s*(?:TUMBLE|HOP|CUMULATE)\s*\(\s*TABLE\s+([`\w.]+)\s*,",
     re.IGNORECASE,
 )
+_FOR_SYSTEM_TIME_RE = re.compile(
+    r"\bFOR\s+SYSTEM_TIME\s+AS\s+OF\s+[`\w.]+(?:\s*\([^)]*\))?",
+    re.IGNORECASE,
+)
+_EXTRA_DROP_PARTITION_RE = re.compile(
+    r",\s*DROP\s+PARTITION\s+(?:IF\s+EXISTS\s+)?(?:\([^)]*\)|[`\w]+)",
+    re.IGNORECASE,
+)
 
 
 def _blank(text: str) -> str:
@@ -351,6 +359,7 @@ def normalize_engine_syntax(sql: str) -> str:
             return f"DROP PARTITION {_blank(m.group(1) or '')}({m.group(2)})"
 
         out = _ALTER_DROP_PARTITION_RE.sub(_paren_partition, out)
+        out = _EXTRA_DROP_PARTITION_RE.sub(lambda m: _blank(m.group(0)), out)
 
     if _STATEMENT_SET_PREFIX_RE.match(out):
         out = _STATEMENT_SET_PREFIX_RE.sub(lambda m: _blank(m.group(0)), out)
@@ -362,6 +371,8 @@ def normalize_engine_syntax(sql: str) -> str:
         lambda m: m.group(0) if m.group(2).upper() == "BY" else f"{m.group(1)} PARTITION ({m.group(2)})",
         out,
     )
+
+    out = _FOR_SYSTEM_TIME_RE.sub(lambda m: _blank(m.group(0)), out)
 
     # Flink Window TVF: `TABLE(TUMBLE(TABLE orders, DESCRIPTOR(ts), ...))` -> `orders`
     while True:
