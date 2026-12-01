@@ -160,6 +160,7 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 ## CI & Agent Extensions
 
 - **GitHub Actions PR Gate**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to upload SARIF findings to GitHub Code Scanning and comment SQL violations on pull requests.
+- **Project Config (`.lh-doctor.toml`)**: Run `lh-doctor init` (see [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)) to customize ignored rules, severity overrides, `max_buckets`, partition column names, and `exclude` globs; auto-discovered by both CLI and MCP tools.
 - **Included Agent Skills (`skills/`) & Slash Commands (`.claude/commands/`)**: [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md), [`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md), [`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md), [`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md), plus `/lh-audit`, `/lh-profile`, and `/lh-impact`.
 - **MCP Tools (`lh-doctor mcp`)**: See [`examples/mcp_config.json`](examples/mcp_config.json); exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, and `generate_dqc`.
 

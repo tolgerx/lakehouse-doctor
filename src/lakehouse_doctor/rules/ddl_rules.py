@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from ..catalog import parse_table_ddl
 from ..models import Catalog, Diagnostic, ParsedStatement, Severity
 from ..parser import find_line_in_statement
 from .base import AuditRule, RuleSpec, make_diagnostic
+
+if TYPE_CHECKING:
+    from ..config import DoctorConfig
 
 _LAYERED_PREFIXES = ("ods_", "dwd_", "dws_", "ads_")
 _LOW_CARD_OR_DATE_COLS = {
@@ -34,7 +38,12 @@ class DorisUniqueMowRule(AuditRule):
         description="Doris/StarRocks Unique Key tables perform best on queries when Merge-on-Write is enabled.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
         if not schema or schema.engine not in {"doris", "starrocks"}:
             return []
@@ -65,21 +74,27 @@ class DorisBucketSizingRule(AuditRule):
         description="Excessive buckets (>64) cause tablet metadata explosion; single bucket on fact tables limits parallelism.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
         if not schema or schema.engine not in {"doris", "starrocks"}:
             return []
         if not isinstance(schema.bucket_count, int):
             return []
 
+        max_buckets = config.audit.max_buckets if config is not None else 64
         line = find_line_in_statement(stmt, "BUCKETS")
-        if schema.bucket_count > 64:
+        if schema.bucket_count > max_buckets:
             return [
                 make_diagnostic(
                     self.spec,
                     stmt,
                     line,
-                    f"Table `{schema.name}` specifies `BUCKETS {schema.bucket_count}`, risking tablet proliferation and BE overhead.",
+                    f"Table `{schema.name}` specifies `BUCKETS {schema.bucket_count}` (exceeds limit {max_buckets}), risking tablet proliferation and BE overhead.",
                     "Target 100MB-1GB per tablet, or use `BUCKETS AUTO` in Doris 2.x+.",
                 )
             ]
@@ -104,11 +119,17 @@ class MissingPartitionRule(AuditRule):
         description="Warehouse fact/summary tables (ods_/dwd_/dws_/ads_) should define partitioning to prevent full-table scans.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
         if not schema:
             return []
-        if not schema.name.lower().startswith(_LAYERED_PREFIXES):
+        prefixes = config.audit.layered_prefixes if config is not None else _LAYERED_PREFIXES
+        if not schema.name.lower().startswith(prefixes):
             return []
         if schema.partition_columns:
             return []
@@ -132,7 +153,12 @@ class PaimonLakehouseConfigRule(AuditRule):
         description="Paimon tables should configure snapshot retention and (for primary-key tables) changelog-producer.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
         if not schema or schema.engine != "paimon":
             return []
@@ -173,7 +199,12 @@ class MissingCommentsRule(AuditRule):
         description="Missing documentation hurts discoverability and causes AI agents to misinterpret columns.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
         if not schema or not schema.columns:
             return []
@@ -208,15 +239,22 @@ class SkewedBucketKeyRule(AuditRule):
         description="Hashing solely on partition date or status flags concentrates all writes into a single bucket per partition.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
         if not schema or not schema.bucket_columns:
             return []
 
         partition_set = {c.lower() for c in schema.partition_columns}
+        extra_part = set(config.audit.partition_columns) if config is not None else set()
+        low_card_set = _LOW_CARD_OR_DATE_COLS | extra_part
         bucket_lower = [c.lower() for c in schema.bucket_columns]
 
-        if all(c in partition_set or c in _LOW_CARD_OR_DATE_COLS for c in bucket_lower):
+        if all(c in partition_set or c in low_card_set for c in bucket_lower):
             line = find_line_in_statement(stmt, "DISTRIBUTED BY")
             return [
                 make_diagnostic(

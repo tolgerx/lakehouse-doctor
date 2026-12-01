@@ -1,0 +1,22 @@
+# Copy to `.lh-doctor.toml` at your repository root or SQL directory.
+
+[general]
+dialect = "auto"        # auto | doris | starrocks | paimon | flink | spark
+fail_on = "critical"    # critical | warning | none
+date_var = "${biz_date}"
+
+[audit]
+ignore = ["LH105"]
+max_buckets = 64
+partition_columns = ["dt", "ds", "pt", "p_date", "stat_date", "biz_date"]
+layered_prefixes = ["ods_", "dwd_", "dws_", "ads_"]
+exclude = ["scratch/*", "migrations/**"]
+
+[audit.severity]
+# Upgrade SELECT * to CRITICAL in strict production repos
+# LH204 = "CRITICAL"
+
+[profile]
+skew_ratio_threshold = 3.0
+max_peak_memory_gb = 1.5
+wait_stall_ms = 3000.0

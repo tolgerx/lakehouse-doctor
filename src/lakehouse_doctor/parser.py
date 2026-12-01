@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import fnmatch
 import logging
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import sqlglot
 from sqlglot import errors as sqlglot_errors
@@ -25,14 +26,37 @@ _DORIS_SR_HINT = re.compile(
 )
 
 
-def discover_sql_files(target: str | Path) -> list[Path]:
+def _is_excluded(rel_posix: str, exclude_patterns: list[str] | None) -> bool:
+    if not exclude_patterns:
+        return False
+    posix_path = PurePosixPath(rel_posix)
+    for pat in exclude_patterns:
+        cleaned = pat.strip().lstrip("./")
+        if not cleaned:
+            continue
+        if fnmatch.fnmatch(rel_posix, cleaned) or posix_path.match(cleaned):
+            return True
+    return False
+
+
+def discover_sql_files(
+    target: str | Path,
+    exclude_patterns: list[str] | None = None,
+) -> list[Path]:
     """Discover `.sql` files from a file or directory path in deterministic order."""
     path = Path(target)
     if not path.exists():
         raise FileNotFoundError(f"Path not found: {target}")
     if path.is_file():
         return [path]
-    return sorted(p for p in path.rglob("*.sql") if p.is_file())
+    files: list[Path] = []
+    for p in sorted(path.rglob("*.sql")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(path).as_posix()
+        if not _is_excluded(rel, exclude_patterns):
+            files.append(p)
+    return files
 
 
 def _strip_leading_comments_and_ws(text: str, base_line: int) -> tuple[str, int]:
@@ -278,13 +302,14 @@ def parse_sql_files(
     target: str | Path,
     dialect: str = "auto",
     base_dir: Path | None = None,
+    exclude_patterns: list[str] | None = None,
 ) -> list[ParsedStatement]:
     """Discover and parse all `.sql` files under `target`."""
     target_path = Path(target)
     root = base_dir or (target_path.parent if target_path.is_file() else target_path)
     results: list[ParsedStatement] = []
 
-    for file_path in discover_sql_files(target_path):
+    for file_path in discover_sql_files(target_path, exclude_patterns=exclude_patterns):
         try:
             rel_path = file_path.relative_to(root).as_posix()
         except ValueError:

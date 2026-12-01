@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
 
 from sqlglot import exp
 
@@ -10,6 +11,9 @@ from ..catalog import parse_table_ddl
 from ..models import Catalog, ColumnInfo, Diagnostic, ParsedStatement, Severity, TableSchema
 from ..parser import find_line_in_statement
 from .base import AuditRule, RuleSpec, make_diagnostic
+
+if TYPE_CHECKING:
+    from ..config import DoctorConfig
 
 _COMMON_PARTITION_COLS = {"dt", "ds", "pt", "p_date", "stat_date", "biz_date"}
 _INSERT_HEADER_RE = re.compile(
@@ -109,14 +113,16 @@ def _predicate_roots(select: exp.Select) -> list[exp.Expression]:
 def _is_partition_column(
     col: exp.Column,
     alias_map: dict[str, TableSchema],
+    fallback_cols: set[str] | None = None,
 ) -> bool:
     schema, _ = _resolve_column_schema(col, alias_map)
     if schema is not None:
         return col.name.lower() in {p.lower() for p in schema.partition_columns}
+    common = fallback_cols if fallback_cols is not None else _COMMON_PARTITION_COLS
     if not alias_map:
-        return col.name.lower() in _COMMON_PARTITION_COLS
-    # If table is unknown (external source not in DDL), still catch obvious partition names
-    return col.name.lower() in _COMMON_PARTITION_COLS
+        return col.name.lower() in common
+    # If table is unknown (external source not in DDL), still catch configured partition names
+    return col.name.lower() in common
 
 
 def _are_incompatible_types(left_family: str, right_family: str) -> bool:
@@ -139,10 +145,20 @@ class PartitionPruningDisabledRule(AuditRule):
         description="Wrapping a partition column in a function inside WHERE/ON forces a full-partition scan.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
+        fallback_cols = (
+            set(config.audit.partition_columns)
+            if config is not None
+            else _COMMON_PARTITION_COLS
+        )
         cte_names = _collect_cte_names(stmt.expression)
         diagnostics: list[Diagnostic] = []
         seen: set[tuple[int, str]] = set()
@@ -160,7 +176,7 @@ class PartitionPruningDisabledRule(AuditRule):
                     if not (is_scalar_func or isinstance(node, arith_types)):
                         continue
                     for col in node.find_all(exp.Column):
-                        if not _is_partition_column(col, alias_map):
+                        if not _is_partition_column(col, alias_map, fallback_cols):
                             continue
                         func_sql = node.sql()
                         line = find_line_in_statement(stmt, func_sql, min_line=pred_min_line)
@@ -199,7 +215,12 @@ class MissingPartitionFilterRule(AuditRule):
         description="Querying a partitioned table without filtering on its partition column scans all historical partitions.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
@@ -260,7 +281,12 @@ class ImplicitTypeCastRule(AuditRule):
         description="Comparing columns of incompatible types forces runtime casts, degrades performance, and breaks colocate joins.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
@@ -316,7 +342,12 @@ class SelectStarRule(AuditRule):
         description="SELECT * breaks columnar pruning and makes downstream schemas fragile to upstream column additions.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
@@ -351,7 +382,12 @@ class InsertWithoutColumnListRule(AuditRule):
         description="Positional INSERT silently corrupts data or fails whenever target table columns are added or reordered.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None:
             return []
 
@@ -390,7 +426,12 @@ class UnconstrainedJoinRule(AuditRule):
         description="CROSS JOIN or JOIN without an ON/USING predicate multiplies row counts and risks cluster OOM.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
@@ -428,7 +469,12 @@ class OrderByWithoutLimitRule(AuditRule):
         description="Sorting an entire result set without LIMIT forces single-node merge sort in Doris/StarRocks/Spark.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
@@ -463,7 +509,12 @@ class MultipleCountDistinctRule(AuditRule):
         description="Multiple COUNT(DISTINCT) expressions expand data shuffling or serialize aggregation in OLAP engines.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
@@ -496,7 +547,12 @@ class LeadingWildcardLikeRule(AuditRule):
         description="Patterns starting with `%` cannot utilize prefix/ngram inverted indexes cleanly.",
     )
 
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 

@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ..models import Catalog, Diagnostic, ParsedStatement, Severity
+
+if TYPE_CHECKING:
+    from ..config import DoctorConfig
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,7 +28,12 @@ class AuditRule(ABC):
     spec: RuleSpec
 
     @abstractmethod
-    def check(self, stmt: ParsedStatement, catalog: Catalog) -> list[Diagnostic]:
+    def check(
+        self,
+        stmt: ParsedStatement,
+        catalog: Catalog,
+        config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
         """Inspect a parsed SQL statement and return any diagnostics."""
 
 

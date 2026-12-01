@@ -9,6 +9,7 @@ from typing import Any, BinaryIO
 
 from . import __version__
 from .catalog import build_catalog
+from .config import DoctorConfig, load_config
 from .dqc import generate_dqc
 from .lineage import analyze_impact, build_lineage
 from .models import Severity
@@ -48,6 +49,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
                 },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to `.lh-doctor.toml`.",
+                },
             },
         },
     },
@@ -77,6 +82,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
                 },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to `.lh-doctor.toml`.",
+                },
             },
         },
     },
@@ -105,6 +114,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["downstream", "upstream"],
                     "default": "downstream",
                 },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to `.lh-doctor.toml`.",
+                },
             },
             "required": ["path"],
         },
@@ -114,7 +127,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Parse and diagnose a Doris or StarRocks Query Profile text for data skew (LP001), "
             "bottleneck operators (LP002), scan selectivity (LP003), broadcast join explosion (LP004), "
-            "memory/spill (LP005), and heavy shuffle (LP006)."
+            "memory/spill (LP005), heavy shuffle (LP006), and pipeline wait stalls (LP007)."
         ),
         "inputSchema": {
             "type": "object",
@@ -131,6 +144,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Return token-compressed AI summary JSON (default: true).",
                     "default": True,
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to `.lh-doctor.toml`.",
                 },
             },
         },
@@ -156,6 +173,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Partition date placeholder (default: `${biz_date}`).",
                     "default": "${biz_date}",
+                },
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to `.lh-doctor.toml`.",
                 },
             },
             "required": ["path"],
@@ -252,13 +273,21 @@ class LakehouseMcpServer:
             return self._tool_generate_dqc(args)
         raise ValueError(f"Unknown tool: {name}")
 
-    def _load_statements(self, args: dict[str, Any]) -> tuple[list[Any], int]:
-        dialect = args.get("dialect", "auto")
+    def _load_statements(
+        self,
+        args: dict[str, Any],
+        config: DoctorConfig | None = None,
+    ) -> tuple[list[Any], int]:
+        dialect = args.get("dialect") or (config.dialect if config is not None else "auto")
+        excludes = config.audit.exclude if config is not None else None
         if args.get("path"):
-            files = discover_sql_files(args["path"])
+            files = discover_sql_files(args["path"], exclude_patterns=excludes)
             if not files:
                 raise FileNotFoundError(f"No .sql files found under '{args['path']}'")
-            return parse_sql_files(args["path"], dialect=dialect), len(files)
+            return (
+                parse_sql_files(args["path"], dialect=dialect, exclude_patterns=excludes),
+                len(files),
+            )
 
         sql = args.get("sql")
         if not sql:
@@ -268,11 +297,12 @@ class LakehouseMcpServer:
         return parse_sql_text(combined, file_path="<inline>", dialect=dialect), 1
 
     def _tool_audit_sql(self, args: dict[str, Any]) -> dict[str, Any]:
-        statements, file_count = self._load_statements(args)
+        config = load_config(target=args.get("path"), config_path=args.get("config_path"))
+        statements, file_count = self._load_statements(args, config)
         catalog = build_catalog(statements)
         if args.get("dsn"):
             catalog = merge_catalogs(catalog, fetch_online_catalog(str(args["dsn"])))
-        diagnostics = run_audit(statements, catalog)
+        diagnostics = run_audit(statements, catalog, config=config)
         return {
             "summary": {
                 "files_scanned": file_count,
@@ -286,7 +316,8 @@ class LakehouseMcpServer:
         }
 
     def _tool_inspect_catalog(self, args: dict[str, Any]) -> dict[str, Any]:
-        statements, _ = self._load_statements(args)
+        config = load_config(target=args.get("path"), config_path=args.get("config_path"))
+        statements, _ = self._load_statements(args, config)
         catalog = build_catalog(statements)
         if args.get("dsn"):
             catalog = merge_catalogs(catalog, fetch_online_catalog(str(args["dsn"])))
@@ -296,7 +327,12 @@ class LakehouseMcpServer:
         path = args.get("path")
         if not path:
             raise ValueError("`path` is required.")
-        statements = parse_sql_files(path)
+        config = load_config(target=path, config_path=args.get("config_path"))
+        statements = parse_sql_files(
+            path,
+            dialect=config.dialect,
+            exclude_patterns=config.audit.exclude,
+        )
         catalog = build_catalog(statements)
         graph = build_lineage(statements, catalog)
         direction = args.get("direction", "downstream")
@@ -316,6 +352,7 @@ class LakehouseMcpServer:
 
     def _tool_analyze_profile(self, args: dict[str, Any]) -> dict[str, Any]:
         file_path = args.get("file_path")
+        config = load_config(target=file_path, config_path=args.get("config_path"))
         if file_path:
             p = Path(file_path)
             if not p.is_file():
@@ -326,7 +363,7 @@ class LakehouseMcpServer:
         else:
             raise ValueError("Either `file_path` or `profile_text` must be provided.")
 
-        report = analyze_profile(text)
+        report = analyze_profile(text, config=config)
         compact = args.get("compact", True)
         return report.to_ai_summary_dict() if compact else report.to_dict()
 
@@ -334,14 +371,19 @@ class LakehouseMcpServer:
         path = args.get("path")
         if not path:
             raise ValueError("`path` is required.")
-        statements = parse_sql_files(path)
+        config = load_config(target=path, config_path=args.get("config_path"))
+        statements = parse_sql_files(
+            path,
+            dialect=config.dialect,
+            exclude_patterns=config.audit.exclude,
+        )
         catalog = build_catalog(statements)
         graph = build_lineage(statements, catalog)
         suite = generate_dqc(
             catalog,
             graph,
             target_table=args.get("table"),
-            date_var=args.get("date_var", "${biz_date}"),
+            date_var=args.get("date_var") or config.date_var,
         )
         payload = suite.to_dict()
         payload["sql"] = suite.to_sql()

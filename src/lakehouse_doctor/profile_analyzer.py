@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .models import (
     SEVERITY_ORDER,
@@ -13,6 +14,9 @@ from .models import (
     ProfileReport,
     Severity,
 )
+
+if TYPE_CHECKING:
+    from .config import DoctorConfig
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ns|us|ms|s|m|h)(?![A-Za-z])")
 _BYTES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b", re.IGNORECASE)
@@ -382,12 +386,21 @@ def _bottleneck_advice(op: OperatorNode) -> str:
     return "Inspect operator predicates, memory limits, and upstream row fan-out."
 
 
-def analyze_profile(text: str) -> ProfileReport:
+def analyze_profile(
+    text: str,
+    config: DoctorConfig | None = None,
+) -> ProfileReport:
     """Parse and diagnose bottlenecks, data skew, wait stalls, and memory issues."""
     report = parse_profile(text)
     findings: list[ProfileFinding] = []
     gb = 1024.0**3
     mb = 1024.0**2
+
+    skew_thresh = config.profile.skew_ratio_threshold if config is not None else 3.0
+    max_mem_gb = config.profile.max_peak_memory_gb if config is not None else 1.5
+    wait_stall_ms = config.profile.wait_stall_ms if config is not None else 3000.0
+    ignored = config.audit.ignore if config is not None else set()
+    sev_overrides = config.audit.severity_overrides if config is not None else {}
 
     for op in report.operators:
         op_label = f"{op.name} (id={op.operator_id})" if op.operator_id else op.name
@@ -396,8 +409,8 @@ def analyze_profile(text: str) -> ProfileReport:
 
         # LP001: Data skew across instances
         max_rows = op.rows_read.max_val or op.rows_returned.max_val or 0.0
-        has_time_skew = op.time_skew_ratio >= 3.0 and max_ms >= 50.0
-        has_row_skew = op.row_skew_ratio >= 3.0 and max_rows >= 10_000.0
+        has_time_skew = op.time_skew_ratio >= skew_thresh and max_ms >= 50.0
+        has_row_skew = op.row_skew_ratio >= skew_thresh and max_rows >= 10_000.0
         skew = max(
             op.time_skew_ratio if has_time_skew else 1.0,
             op.row_skew_ratio if has_row_skew else 1.0,
@@ -405,7 +418,7 @@ def analyze_profile(text: str) -> ProfileReport:
         if has_time_skew or has_row_skew:
             sev = (
                 Severity.CRITICAL
-                if (skew >= 5.0 or (skew >= 3.0 and max_ms >= 2000.0))
+                if (skew >= max(5.0, skew_thresh * 1.5) or (skew >= skew_thresh and max_ms >= 2000.0))
                 else Severity.WARNING
             )
             findings.append(
@@ -497,8 +510,12 @@ def analyze_profile(text: str) -> ProfileReport:
             )
 
         # LP005: High peak memory or spill
-        if peak_max >= 1.5 * gb or op.spill_bytes > 0.0:
-            sev = Severity.CRITICAL if (op.spill_bytes > 0.0 or peak_max >= 4.0 * gb) else Severity.WARNING
+        if peak_max >= max_mem_gb * gb or op.spill_bytes > 0.0:
+            sev = (
+                Severity.CRITICAL
+                if (op.spill_bytes > 0.0 or peak_max >= max(4.0, max_mem_gb * 2.0) * gb)
+                else Severity.WARNING
+            )
             spill_msg = f", spilled {op.spill_bytes / mb:.1f} MB to disk" if op.spill_bytes > 0 else ""
             findings.append(
                 ProfileFinding(
@@ -542,8 +559,8 @@ def analyze_profile(text: str) -> ProfileReport:
 
         # LP007: Pipeline dependency / runtime filter stall
         wait_max = op.wait_time_ms.max_val or op.wait_time_ms.avg_val or 0.0
-        if wait_max >= 3000.0 and wait_max > 2.0 * max_ms:
-            sev = Severity.CRITICAL if wait_max >= 5000.0 else Severity.WARNING
+        if wait_max >= wait_stall_ms and wait_max > 2.0 * max_ms:
+            sev = Severity.CRITICAL if wait_max >= max(5000.0, wait_stall_ms * 1.5) else Severity.WARNING
             findings.append(
                 ProfileFinding(
                     rule_id="LP007",
@@ -561,6 +578,14 @@ def analyze_profile(text: str) -> ProfileReport:
                     ),
                 )
             )
+
+    if ignored:
+        findings = [f for f in findings if f.rule_id.upper() not in ignored]
+    if sev_overrides:
+        for finding in findings:
+            override = sev_overrides.get(finding.rule_id.upper())
+            if override is not None:
+                finding.severity = override
 
     findings.sort(key=lambda f: (SEVERITY_ORDER[f.severity], f.rule_id, f.operator))
     report.findings = findings

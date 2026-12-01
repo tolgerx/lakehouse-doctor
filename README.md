@@ -160,6 +160,7 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 ## CI 与扩展能力
 
 - **GitHub PR 自动门禁**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 扫描结果并自动评论违规 SQL。
+- **项目级配置文件 (`.lh-doctor.toml`)**：运行 `lh-doctor init` 生成配置（示例见 [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)），可自定义规则开关 `ignore`、严重级别覆盖、`max_buckets`、自定义分区列名与目录排除 `exclude`。 CLI 与 MCP 工具均会自动向上发现生效。
 - **内置 Agent Skills (`skills/`) 与斜杠命令 (`.claude/commands/`)**：包含 [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)、[`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)、[`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)、[`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) 及 `/lh-audit`、`/lh-profile`、`/lh-impact`。
 - **MCP 工具清单 (`lh-doctor mcp`)**：参考 [`examples/mcp_config.json`](examples/mcp_config.json)，暴露 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`generate_dqc`。
 
