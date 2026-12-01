@@ -19,19 +19,53 @@ _BYTES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b", re.IGNORECASE)
 _PAREN_INT_RE = re.compile(r"\((\d+)\)")
 _COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMBT])?\b", re.IGNORECASE)
 
+_MERGED_SECTION_RE = re.compile(r"^\s*MergedProfile\s*:", re.IGNORECASE | re.MULTILINE)
+_EXEC_SECTION_START_RE = re.compile(
+    r"^\s*(?:Execution\s+Profile(?:\s+\S+)?|Instance\s+[0-9a-f-]+)\s*:",
+    re.IGNORECASE,
+)
+_SECTION_SUBHEADER_RE = re.compile(
+    r"^\s*(?:Query\s+Profile|Query|Summary|MergedProfile|Execution\s+Profile(?:\s+\S+)?|Execution|"
+    r"CommonCounters|CustomCounters|CommonMetrics|UniqueMetrics|RuntimeFilters|OlapScanner|WaitForDependency)\s*:?\s*$",
+    re.IGNORECASE,
+)
 _FRAGMENT_RE = re.compile(r"^\s*(Fragment\s+\d+)\s*:?\s*$", re.IGNORECASE)
 _PIPELINE_RE = re.compile(
     r"^\s*(Pipeline(?:\s+\d+)?)\s*(?:\(([^)]*)\))?\s*:?\s*$",
     re.IGNORECASE,
 )
-_OPERATOR_RE = re.compile(
-    r"^\s*([A-Z][A-Z0-9_]*(?:_OPERATOR)?)\s*\(([^)]*(?:id|plan_node_id)\s*=\s*[^)]*)\)"
-    r"(?:\s*\(([^)]+)\))?(?:\s*\(([^)]+)\))?\s*:\s*$",
-    re.IGNORECASE,
+_OPERATOR_HEADER_RE = re.compile(
+    r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*((?:\([^)]*\)\s*)*):\s*$"
 )
-_KV_METRIC_RE = re.compile(r"^\s*-\s*([A-Za-z0-9_ /]+?)\s*:\s*(.+?)\s*$")
+_KNOWN_OP_PREFIXES = (
+    "OLAP_SCAN",
+    "CONNECTOR_SCAN",
+    "HASH_JOIN",
+    "NESTLOOP_JOIN",
+    "AGGREGATION",
+    "AGGREGATE",
+    "STREAMING_AGGREGATION",
+    "EXCHANGE",
+    "SORT",
+    "TOP_N",
+    "ANALYTIC",
+    "RESULT_SINK",
+    "DATA_STREAM_SINK",
+    "EXCHANGE_SINK",
+    "OLAP_TABLE_SINK",
+    "PROJECT",
+    "LIMIT",
+    "UNION",
+    "ASSERT_NUM_ROWS",
+    "VOLAPSCAN",
+    "VHASHJOIN",
+    "VAGGREGATION",
+    "VEXCHANGE",
+    "VSORT",
+)
+_KV_METRIC_RE = re.compile(r"^\s*(?:-\s*)?([A-Za-z0-9_ \[\]/.-]+?)\s*:\s*(.+?)\s*$")
 _STARROCKS_HINT_RE = re.compile(
-    r"\b(OperatorTotalTime|OperatorPeakMemoryUsage|PullRowNum|RawRowsRead|plan_node_id|dop=)\b"
+    r"\b(OperatorTotalTime|OperatorPeakMemoryUsage|PullRowNum|RawRowsRead|plan_node_id|dop=|__MAX_OF_)\b"
 )
 
 
@@ -88,7 +122,6 @@ def parse_count(text: str) -> float | None:
 def parse_metric_stats(raw: str, value_parser: Callable[[str], float | None]) -> MetricStats:
     """Parse Doris (`avg ..., max ..., min ...`) or StarRocks (`val [min=..., max=...]`) stats."""
     stats = MetricStats()
-    # StarRocks bracketed style: `6s200ms [min=5s100ms, max=7s100ms]`
     bracket_match = re.match(r"^\s*([^\[]+?)\s*\[([^\]]+)\]\s*$", raw)
     if bracket_match:
         lead_val = value_parser(bracket_match.group(1))
@@ -105,7 +138,6 @@ def parse_metric_stats(raw: str, value_parser: Callable[[str], float | None]) ->
             stats.min_val = lead_val
         return stats
 
-    # Doris comma-separated style: `sum X, avg Y, max Z, min W`
     found_labeled = False
     for label, attr in (("sum", "sum_val"), ("avg", "avg_val"), ("max", "max_val"), ("min", "min_val")):
         m = re.search(rf"\b{label}\s+([^,]+)", raw, re.IGNORECASE)
@@ -138,19 +170,33 @@ def _extract_paren_tags(tags: list[str]) -> tuple[str, str, str]:
         for part in tag.split(","):
             item = part.strip()
             low = item.lower()
-            if low.startswith(("id=", "plan_node_id=")):
-                op_id = item.split("=", 1)[1].strip()
-            elif low.startswith("table="):
+            if low.startswith(("id=", "plan_node_id=", "dest_id=")):
+                if not op_id:
+                    op_id = item.split("=", 1)[1].strip()
+            elif low.startswith(("table=", "table_name=")):
                 table_name = item.split("=", 1)[1].strip()
             elif low in {"broadcast", "shuffle", "bucket_shuffle", "colocate", "unpartitioned"}:
                 distribution = item.upper()
     return op_id, distribution, table_name
 
 
+def _is_operator_header(name: str, tags: list[str]) -> bool:
+    upper = name.upper()
+    if "OPERATOR" in upper:
+        return True
+    if any(upper.startswith(p) for p in _KNOWN_OP_PREFIXES):
+        return True
+    joined = " ".join(tags).lower()
+    return any(tok in joined for tok in ("id=", "plan_node_id=", "nereids_id=", "dest_id="))
+
+
 def parse_profile(text: str) -> ProfileReport:
-    """Parse a Doris or StarRocks text Query Profile into structured operators."""
+    """Parse a Doris (including PipelineX MergedProfile) or StarRocks 3.x Query Profile."""
     engine = "starrocks" if _STARROCKS_HINT_RE.search(text) else "doris"
     report = ProfileReport(engine=engine, raw_char_count=len(text))
+
+    has_merged = bool(_MERGED_SECTION_RE.search(text))
+    in_merged = False
 
     cur_fragment = ""
     cur_pipeline = ""
@@ -158,6 +204,14 @@ def parse_profile(text: str) -> ProfileReport:
     cur_op: OperatorNode | None = None
 
     for line in text.splitlines():
+        if has_merged:
+            if _MERGED_SECTION_RE.match(line):
+                in_merged = True
+                cur_op = None
+                continue
+            if in_merged and _EXEC_SECTION_START_RE.match(line):
+                break
+
         frag_m = _FRAGMENT_RE.match(line)
         if frag_m:
             cur_fragment = frag_m.group(1)
@@ -175,22 +229,26 @@ def parse_profile(text: str) -> ProfileReport:
             cur_op = None
             continue
 
-        op_m = _OPERATOR_RE.match(line)
-        if op_m:
-            op_name = op_m.group(1).upper()
-            tags = [op_m.group(2), op_m.group(3) or "", op_m.group(4) or ""]
-            op_id, dist, tbl_name = _extract_paren_tags(tags)
-            cur_op = OperatorNode(
-                name=op_name,
-                operator_id=op_id,
-                fragment=cur_fragment or "Fragment 0",
-                pipeline=cur_pipeline or "Pipeline 0",
-                instance_num=cur_instances,
-                distribution=dist,
-                table_name=tbl_name,
-            )
-            report.operators.append(cur_op)
+        if _SECTION_SUBHEADER_RE.match(line):
             continue
+
+        op_m = _OPERATOR_HEADER_RE.match(line)
+        if op_m:
+            raw_name = op_m.group(1)
+            tags = re.findall(r"\(([^)]*)\)", op_m.group(2) or "")
+            if _is_operator_header(raw_name, tags):
+                op_id, dist, tbl_name = _extract_paren_tags(tags)
+                cur_op = OperatorNode(
+                    name=raw_name.upper(),
+                    operator_id=op_id,
+                    fragment=cur_fragment or "Fragment 0",
+                    pipeline=cur_pipeline or "Pipeline 0",
+                    instance_num=cur_instances,
+                    distribution=dist,
+                    table_name=tbl_name,
+                )
+                report.operators.append(cur_op)
+                continue
 
         kv_m = _KV_METRIC_RE.match(line)
         if not kv_m:
@@ -213,23 +271,69 @@ def parse_profile(text: str) -> ProfileReport:
 
         cur_op.raw_metrics[key] = val
 
+        # Timing counters
         if low_key in {"exectime", "operatortotaltime", "totaltime"}:
             cur_op.exec_time_ms = parse_metric_stats(val, parse_duration_ms)
-        elif low_key in {"rowsread", "rawrowsread", "proberows"}:
+        elif low_key in {"__max_of_operatortotaltime", "__max_of_exectime"}:
+            parsed = parse_duration_ms(val)
+            if parsed is not None:
+                cur_op.exec_time_ms.max_val = parsed
+        elif low_key in {"__min_of_operatortotaltime", "__min_of_exectime"}:
+            parsed = parse_duration_ms(val)
+            if parsed is not None:
+                cur_op.exec_time_ms.min_val = parsed
+        elif low_key.startswith("waitfordependency") or low_key == "waitforruntimefilter":
+            wait_stats = parse_metric_stats(val, parse_duration_ms)
+            cur_w = cur_op.wait_time_ms.max_val or cur_op.wait_time_ms.avg_val or 0.0
+            new_w = wait_stats.max_val or wait_stats.avg_val or 0.0
+            if new_w >= cur_w:
+                cur_op.wait_time_ms = wait_stats
+
+        # Row counters
+        elif low_key in {"rowsread", "rawrowsread", "proberows", "pushrownum"}:
             stats = parse_metric_stats(val, parse_count)
-            # Keep whichever has larger rows if both ProbeRows & BuildRows appear
             cur_val = cur_op.rows_read.sum_val or cur_op.rows_read.max_val or 0.0
             new_val = stats.sum_val or stats.max_val or 0.0
             if new_val >= cur_val:
                 cur_op.rows_read = stats
+        elif low_key in {"__max_of_rawrowsread", "__max_of_rowsread", "__max_of_pushrownum"}:
+            parsed = parse_count(val)
+            if parsed is not None:
+                cur_op.rows_read.max_val = max(cur_op.rows_read.max_val or 0.0, parsed)
+        elif low_key in {"__min_of_rawrowsread", "__min_of_rowsread", "__min_of_pushrownum"}:
+            parsed = parse_count(val)
+            if parsed is not None:
+                cur_op.rows_read.min_val = parsed
         elif low_key in {"rowsreturned", "rowsproduced", "pullrownum"}:
             cur_op.rows_returned = parse_metric_stats(val, parse_count)
+        elif low_key in {"__max_of_pullrownum", "__max_of_rowsproduced"}:
+            parsed = parse_count(val)
+            if parsed is not None:
+                cur_op.rows_returned.max_val = max(cur_op.rows_returned.max_val or 0.0, parsed)
+        elif low_key in {"__min_of_pullrownum", "__min_of_rowsproduced"}:
+            parsed = parse_count(val)
+            if parsed is not None:
+                cur_op.rows_returned.min_val = parsed
+
+        # Memory & spill counters
         elif low_key in {"peakmemoryusage", "operatorpeakmemoryusage", "memoryusage"}:
             cur_op.peak_mem_bytes = parse_metric_stats(val, parse_bytes)
+        elif low_key in {"__max_of_operatorpeakmemoryusage", "__max_of_peakmemoryusage"}:
+            parsed = parse_bytes(val)
+            if parsed is not None:
+                cur_op.peak_mem_bytes.max_val = max(cur_op.peak_mem_bytes.max_val or 0.0, parsed)
         elif "spill" in low_key and "bytes" in low_key:
             sp = parse_bytes(val)
             if sp:
                 cur_op.spill_bytes += sp
+
+        # Metadata enrichment from UniqueMetrics / CustomCounters
+        elif low_key in {"table", "tablename", "table_name"} and not cur_op.table_name:
+            cur_op.table_name = val.strip("`\" ")
+        elif low_key in {"distributionmode", "joindistribution"} and not cur_op.distribution:
+            upper_val = val.strip().upper()
+            if upper_val in {"BROADCAST", "SHUFFLE", "BUCKET_SHUFFLE", "COLOCATE", "PARTITIONED"}:
+                cur_op.distribution = upper_val
 
     # Derive time shares, skew ratios, and scan selectivity
     total_op_ms = sum(
@@ -279,7 +383,7 @@ def _bottleneck_advice(op: OperatorNode) -> str:
 
 
 def analyze_profile(text: str) -> ProfileReport:
-    """Parse and diagnose bottlenecks, data skew, and memory issues in a Query Profile."""
+    """Parse and diagnose bottlenecks, data skew, wait stalls, and memory issues."""
     report = parse_profile(text)
     findings: list[ProfileFinding] = []
     gb = 1024.0**3
@@ -294,7 +398,10 @@ def analyze_profile(text: str) -> ProfileReport:
         max_rows = op.rows_read.max_val or op.rows_returned.max_val or 0.0
         has_time_skew = op.time_skew_ratio >= 3.0 and max_ms >= 50.0
         has_row_skew = op.row_skew_ratio >= 3.0 and max_rows >= 10_000.0
-        skew = max(op.time_skew_ratio if has_time_skew else 1.0, op.row_skew_ratio if has_row_skew else 1.0)
+        skew = max(
+            op.time_skew_ratio if has_time_skew else 1.0,
+            op.row_skew_ratio if has_row_skew else 1.0,
+        )
         if has_time_skew or has_row_skew:
             sev = (
                 Severity.CRITICAL
@@ -410,7 +517,11 @@ def analyze_profile(text: str) -> ProfileReport:
             )
 
         # LP006: Heavy network exchange
-        bytes_sent = parse_bytes(op.raw_metrics.get("BytesSent", "")) or 0.0
+        bytes_sent = (
+            parse_bytes(op.raw_metrics.get("BytesSent", ""))
+            or parse_bytes(op.raw_metrics.get("TotalBytesSent", ""))
+            or 0.0
+        )
         if "EXCHANGE" in op.name and (op.time_share_pct >= 25.0 or bytes_sent >= 1.0 * gb):
             findings.append(
                 ProfileFinding(
@@ -425,6 +536,28 @@ def analyze_profile(text: str) -> ProfileReport:
                     ),
                     suggestion=(
                         "Project only needed columns before shuffle and consider Colocate Join on aligned bucket keys."
+                    ),
+                )
+            )
+
+        # LP007: Pipeline dependency / runtime filter stall
+        wait_max = op.wait_time_ms.max_val or op.wait_time_ms.avg_val or 0.0
+        if wait_max >= 3000.0 and wait_max > 2.0 * max_ms:
+            sev = Severity.CRITICAL if wait_max >= 5000.0 else Severity.WARNING
+            findings.append(
+                ProfileFinding(
+                    rule_id="LP007",
+                    severity=sev,
+                    title="High pipeline dependency / runtime filter wait",
+                    operator=op_label,
+                    fragment=op.fragment,
+                    message=(
+                        f"Operator `{op_label}` spent max={wait_max:.0f}ms blocked waiting on upstream "
+                        f"dependencies/runtime filters (vs exec max={max_ms:.0f}ms)."
+                    ),
+                    suggestion=(
+                        "Check upstream join build/shuffle bottlenecks or disable slow runtime filters via "
+                        "`SET runtime_filter_wait_time_ms` / `runtime_filter_type`."
                     ),
                 )
             )

@@ -1,0 +1,84 @@
+Query:
+  Summary:
+    - Query ID: c4d8e1a2-9910-4b2f-a312-77b2109e4421
+    - Start Time: 2026-12-01 10:12:04
+    - End Time: 2026-12-01 10:12:17
+    - Total: 12s950ms
+    - Query State: FINISHED
+    - Doris Version: doris-2.1.7-rc01
+    - User: bi_query
+    - Default Db: dw_prod
+    - Sql Statement: SELECT o.user_id, SUM(o.pay_amount) AS gmv FROM dwd_order_detail o JOIN ods_users u ON o.user_id = u.id WHERE o.dt >= '2026-11-01' GROUP BY o.user_id
+  MergedProfile:
+    Fragment 0:
+      Pipeline 0(instance_num=16):
+        RESULT_SINK_OPERATOR(id=0):
+          CommonCounters:
+            - ExecTime: avg 18.200ms, max 35.000ms, min 9.100ms
+            - RowsProduced: sum 120.00K (120000), avg 7.50K (7500), max 9.10K (9100), min 5.20K (5200)
+        AGGREGATION_OPERATOR(nereids_id=312)(id=8):
+          CommonCounters:
+            - ExecTime: avg 420.000ms, max 780.000ms, min 210.000ms
+            - RowsProduced: sum 120.00K (120000), avg 7.50K (7500), max 9.10K (9100), min 5.20K (5200)
+            - PeakMemoryUsage: sum 512.00 MB, avg 32.00 MB, max 48.00 MB, min 24.00 MB
+    Fragment 1:
+      Pipeline 0(instance_num=16):
+        HASH_JOIN_OPERATOR(nereids_id=298)(id=4):
+          CommonCounters:
+            - ExecTime: avg 1s150ms, max 8s400ms, min 220.000ms
+            - ProbeRows: sum 72.00M (72000000), avg 4.50M (4500000), max 39.60M (39600000), min 880.00K (880000)
+            - RowsProduced: sum 14.40M (14400000), avg 900.00K (900000), max 8.10M (8100000), min 110.00K (110000)
+            - PeakMemoryUsage: sum 5.20 GB, avg 332.80 MB, max 2.40 GB, min 110.00 MB
+          CustomCounters:
+            - DistributionMode: BROADCAST
+            - WaitForDependency[HASH_JOIN_BUILD_DEPENDENCY]Time: avg 1s200ms, max 1s850ms, min 640.000ms
+        EXCHANGE_OPERATOR(id=3):
+          CommonCounters:
+            - ExecTime: avg 510.000ms, max 890.000ms, min 300.000ms
+            - BytesSent: sum 1.42 GB, avg 90.88 MB, max 130.00 MB, min 64.00 MB
+    Fragment 2:
+      Pipeline 0(instance_num=16):
+        OLAP_SCAN_OPERATOR(nereids_id=255, table_name=dwd_order_detail)(id=2):
+          CommonCounters:
+            - ExecTime: avg 640.000ms, max 920.000ms, min 410.000ms
+            - RowsRead: sum 95.00M (95000000), avg 5.94M (5937500), max 7.20M (7200000), min 4.90M (4900000)
+            - RowsReturned: sum 8.20M (8200000), avg 512.50K (512500), max 640.00K (640000), min 420.00K (420000)
+            - PeakMemoryUsage: sum 1.10 GB, avg 70.40 MB, max 96.00 MB, min 54.00 MB
+          CustomCounters:
+            - WaitForDependency[OLAP_SCAN_OPERATOR_DEPENDENCY]Time: avg 3s800ms, max 7s100ms, min 900.000ms
+            - WaitForRuntimeFilter: avg 2s900ms, max 5s600ms, min 450.000ms
+  Execution Profile 0:
+    Fragment 0:
+      Instance 41b2c9a0-1001-0000-0000-000000000001 (host=10.10.1.11:9060):
+        Pipeline 0:
+          RESULT_SINK_OPERATOR(id=0):
+            CommonCounters:
+              - ExecTime: 35.000ms
+              - RowsProduced: 9100
+          AGGREGATION_OPERATOR(nereids_id=312)(id=8):
+            CommonCounters:
+              - ExecTime: 780.000ms
+              - RowsProduced: 9100
+      Instance 41b2c9a0-1001-0000-0000-000000000002 (host=10.10.1.12:9060):
+        Pipeline 0:
+          HASH_JOIN_OPERATOR(nereids_id=298)(id=4):
+            CommonCounters:
+              - ExecTime: 8s400ms
+              - ProbeRows: 39600000
+              - PeakMemoryUsage: 2.40 GB
+          OLAP_SCAN_OPERATOR(nereids_id=255, table_name=dwd_order_detail)(id=2):
+            CommonCounters:
+              - ExecTime: 920.000ms
+              - RowsRead: 7200000
+              - RowsReturned: 640000
+      Instance 41b2c9a0-1001-0000-0000-000000000003 (host=10.10.1.13:9060):
+        Pipeline 0:
+          HASH_JOIN_OPERATOR(nereids_id=298)(id=4):
+            CommonCounters:
+              - ExecTime: 220.000ms
+              - ProbeRows: 880000
+          OLAP_SCAN_OPERATOR(nereids_id=255, table_name=dwd_order_detail)(id=2):
+            CommonCounters:
+              - ExecTime: 410.000ms
+              - RowsRead: 4900000
+              - RowsReturned: 420000

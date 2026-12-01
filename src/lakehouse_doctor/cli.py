@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from .html_report import render_lineage_html
 from .lineage import analyze_impact, build_lineage, to_mermaid
 from .mcp_server import serve_stdio
 from .models import Severity
+from .online import fetch_online_catalog, merge_catalogs, sanitize_dsn
 from .parser import discover_sql_files, parse_sql_files
 from .profile_analyzer import analyze_profile
 from .profile_html import render_profile_html
@@ -59,6 +61,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default="critical",
         help="Minimum severity that causes a non-zero exit code (default: critical)",
     )
+    p_audit.add_argument(
+        "--dsn",
+        help="Optional read-only MySQL DSN (`mysql://user:pass@host:9030/db`) to backfill missing DDLs",
+    )
 
     # catalog
     p_cat = subparsers.add_parser("catalog", help="Inspect inferred offline schema catalog")
@@ -69,6 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
         default="auto",
     )
+    p_cat.add_argument("--dsn", help="Optional read-only FE MySQL DSN to backfill missing DDLs")
 
     # lineage
     p_lin = subparsers.add_parser("lineage", help="Extract table & column lineage graph")
@@ -85,6 +92,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
         default="auto",
     )
+    p_lin.add_argument("--dsn", help="Optional read-only FE MySQL DSN to backfill missing DDLs")
 
     # impact
     p_imp = subparsers.add_parser("impact", help="Trace upstream or downstream table/column impact")
@@ -104,6 +112,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
         default="auto",
     )
+    p_imp.add_argument("--dsn", help="Optional read-only FE MySQL DSN to backfill missing DDLs")
 
     # profile
     p_prof = subparsers.add_parser("profile", help="Analyze Doris/StarRocks Query Profile text")
@@ -137,6 +146,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["auto", "doris", "starrocks", "paimon", "flink", "spark"],
         default="auto",
     )
+    p_dqc.add_argument("--dsn", help="Optional read-only FE MySQL DSN to backfill missing DDLs")
 
     # mcp
     subparsers.add_parser("mcp", help="Run zero-dependency MCP server over stdio")
@@ -192,6 +202,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     catalog = build_catalog(statements)
+    dsn = getattr(args, "dsn", None) or os.environ.get("LH_DOCTOR_DSN")
+    if dsn:
+        try:
+            online_catalog = fetch_online_catalog(dsn)
+            catalog = merge_catalogs(catalog, online_catalog)
+        except Exception as exc:
+            print(f"Error fetching online catalog ({sanitize_dsn(dsn)}): {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "audit":
         diagnostics = run_audit(statements, catalog)

@@ -11,6 +11,7 @@ from sqlglot import errors as sqlglot_errors
 from sqlglot import exp
 
 from .models import ParsedStatement
+from .template_preprocessor import preprocess_sql_templates
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
@@ -217,14 +218,15 @@ def parse_statement(
     if end_line is None:
         end_line = start_line + sql.count("\n")
 
-    candidates = _dialect_candidates(sql, dialect)
+    sanitized_sql, _ = preprocess_sql_templates(sql)
+    candidates = _dialect_candidates(sanitized_sql, dialect)
     fallback_expr: exp.Expression | None = None
     fallback_dialect = candidates[0] or "generic"
     last_error: str | None = None
 
     for cand in candidates:
         try:
-            expr = sqlglot.parse_one(sql, read=cand)
+            expr = sqlglot.parse_one(sanitized_sql, read=cand)
             if not isinstance(expr, exp.Command):
                 return ParsedStatement(
                     sql=sql,

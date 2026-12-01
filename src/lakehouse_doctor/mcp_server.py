@@ -12,6 +12,7 @@ from .catalog import build_catalog
 from .dqc import generate_dqc
 from .lineage import analyze_impact, build_lineage
 from .models import Severity
+from .online import fetch_online_catalog, merge_catalogs
 from .parser import discover_sql_files, parse_sql_files, parse_sql_text
 from .profile_analyzer import analyze_profile
 from .rules import run_audit
@@ -43,6 +44,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["auto", "doris", "starrocks", "paimon", "flink", "spark"],
                     "default": "auto",
                 },
+                "dsn": {
+                    "type": "string",
+                    "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
+                },
             },
         },
     },
@@ -67,6 +72,10 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["auto", "doris", "starrocks", "paimon", "flink", "spark"],
                     "default": "auto",
+                },
+                "dsn": {
+                    "type": "string",
+                    "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
                 },
             },
         },
@@ -261,6 +270,8 @@ class LakehouseMcpServer:
     def _tool_audit_sql(self, args: dict[str, Any]) -> dict[str, Any]:
         statements, file_count = self._load_statements(args)
         catalog = build_catalog(statements)
+        if args.get("dsn"):
+            catalog = merge_catalogs(catalog, fetch_online_catalog(str(args["dsn"])))
         diagnostics = run_audit(statements, catalog)
         return {
             "summary": {
@@ -277,6 +288,8 @@ class LakehouseMcpServer:
     def _tool_inspect_catalog(self, args: dict[str, Any]) -> dict[str, Any]:
         statements, _ = self._load_statements(args)
         catalog = build_catalog(statements)
+        if args.get("dsn"):
+            catalog = merge_catalogs(catalog, fetch_online_catalog(str(args["dsn"])))
         return catalog.to_dict()
 
     def _tool_trace_impact(self, args: dict[str, Any]) -> dict[str, Any]:

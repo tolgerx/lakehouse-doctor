@@ -1,0 +1,32 @@
+Query:
+  Summary:
+     - Query ID: 7b2291f0-883a-4c11-9e10-9102ab773201
+     - Start Time: 2026-12-01 11:05:18
+     - End Time: 2026-12-01 11:05:29
+     - Total: 11s240ms
+     - Query State: Finished
+     - StarRocks Version: 3.3.5
+     - Sql Statement: SELECT user_id, COUNT(*) AS cnt, SUM(pay_amount) AS gmv FROM dwd_order_detail WHERE dt >= '2026-11-01' GROUP BY user_id
+  Execution:
+     Fragment 0:
+       Pipeline (dop=16):
+         AGGREGATE (plan_node_id=2):
+           CommonMetrics:
+             - OperatorTotalTime: 850.000ms
+             - __MAX_OF_OperatorTotalTime: 6s400ms
+             - __MIN_OF_OperatorTotalTime: 190.000ms
+             - PullRowNum: 320.00K
+             - __MAX_OF_PullRowNum: 220.00K
+             - __MIN_OF_PullRowNum: 8.50K
+             - OperatorPeakMemoryUsage: 210.00 MB
+             - __MAX_OF_OperatorPeakMemoryUsage: 1.95 GB
+         OLAP_SCAN (plan_node_id=0):
+           CommonMetrics:
+             - OperatorTotalTime: 2s100ms
+             - __MAX_OF_OperatorTotalTime: 3s200ms
+             - __MIN_OF_OperatorTotalTime: 1s450ms
+             - PullRowNum: 6.50M
+           UniqueMetrics:
+             - Table: dwd_order_detail
+             - RawRowsRead: 140.00M
+             - BytesRead: 4.80 GB

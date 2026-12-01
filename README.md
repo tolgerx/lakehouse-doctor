@@ -16,10 +16,10 @@
 
 ## Features
 
-- **`catalog`**: Builds an offline metadata catalog (columns, type families, keys, partitions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs.
-- **`audit`**: Runs 15 schema-aware DDL (`LH101`–`LH106`) and DML (`LH201`–`LH209`) checks with Text, JSON, and SARIF 2.1.0 output.
+- **`catalog`**: Builds an offline metadata catalog (columns, type families, keys, partitions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs, with optional read-only `--dsn` FE backfill.
+- **`audit`**: Runs 15 schema-aware DDL (`LH101`–`LH106`) and DML (`LH201`–`LH209`) checks across raw SQL and scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`), with Text, JSON, and SARIF 2.1.0 output.
 - **`lineage` / `impact`**: Traces `ODS -> DWD -> DWS -> ADS` table and column lineage across CTEs, `SELECT *`, and `UNION ALL`; exports Mermaid, JSON, or a standalone HTML explorer.
-- **`profile`**: Diagnoses Doris and StarRocks Query Profile logs (`LP001`–`LP006`) for skew, bottlenecks, scan selectivity, and memory blowups; exports terminal flame bars, `--format ai-json`, or standalone HTML.
+- **`profile`**: Diagnoses Doris (including PipelineX `MergedProfile`) and StarRocks 3.x Query Profile logs (`LP001`–`LP007`) for skew, dependency stalls, bottlenecks, scan selectivity, and memory blowups; exports terminal flame bars, `--format ai-json`, or standalone HTML.
 - **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
 - **`mcp` & `skills/`**: Exposes all capabilities via a stdlib stdio MCP server (`lh-doctor mcp`) and open-standard Agent Skills.
 
@@ -34,6 +34,8 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+# Optional: enable read-only live FE catalog backfill (--dsn)
+pip install -e ".[online]"
 ```
 
 Try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) and sample Query Profiles (`examples/profiles`):
@@ -138,6 +140,7 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 | `LP004` | `CRITICAL`/`WARNING` | Profile | Heavy `BROADCAST` join memory/fan-out risk |
 | `LP005` | `CRITICAL`/`WARNING` | Profile | High operator peak memory (`>=1.5 GB`) or disk spill |
 | `LP006` | `WARNING` | Profile | Heavy network shuffle / exchange traffic (`>=1 GB` or `>=25%` time share) |
+| `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline dependency / runtime filter wait stall (`>=3s` and `>2x` exec time) |
 
 ---
 

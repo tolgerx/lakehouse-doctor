@@ -101,3 +101,48 @@ def test_profile_html_zero_cdn_and_embedded_json() -> None:
     payload = json.loads(match.group(1).replace("<\\/", "</"))
     assert payload["query_id"] == "9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104"
     assert payload["finding_count"] == 6
+
+
+def test_doris_pipelinex_merged_profile_and_lp007() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    text = (repo_root / "examples" / "profiles" / "doris_pipelinex_merged.txt").read_text(
+        encoding="utf-8"
+    )
+    report = analyze_profile(text)
+
+    # Must parse ONLY MergedProfile's 5 operators (ignoring duplicate Execution Profile instances)
+    assert report.engine == "doris"
+    assert len(report.operators) == 5
+
+    scan_op = next(op for op in report.operators if op.name == "OLAP_SCAN_OPERATOR")
+    assert scan_op.table_name == "dwd_order_detail"
+    assert scan_op.wait_time_ms.max_val == 7100.0
+
+    join_op = next(op for op in report.operators if op.name == "HASH_JOIN_OPERATOR")
+    assert join_op.distribution == "BROADCAST"
+
+    rule_ids = {f.rule_id for f in report.findings}
+    assert {"LP001", "LP002", "LP003", "LP004", "LP005", "LP006", "LP007"} <= rule_ids
+
+
+def test_starrocks_3x_max_of_and_unique_metrics() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    text = (repo_root / "examples" / "profiles" / "starrocks_3x_skewed.txt").read_text(
+        encoding="utf-8"
+    )
+    report = analyze_profile(text)
+
+    assert report.engine == "starrocks"
+    assert len(report.operators) == 2
+
+    agg_op = next(op for op in report.operators if op.name == "AGGREGATE")
+    assert agg_op.exec_time_ms.avg_val == 850.0
+    assert agg_op.exec_time_ms.max_val == 6400.0
+    assert round(agg_op.time_skew_ratio, 1) == 7.5
+
+    scan_op = next(op for op in report.operators if op.name == "OLAP_SCAN")
+    assert scan_op.table_name == "dwd_order_detail"
+    assert scan_op.scan_selectivity is not None
+
+    rule_ids = {f.rule_id for f in report.findings}
+    assert {"LP001", "LP002", "LP003", "LP005"} <= rule_ids

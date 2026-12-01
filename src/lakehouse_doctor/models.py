@@ -369,6 +369,7 @@ class OperatorNode:
     distribution: str = ""
     table_name: str = ""
     exec_time_ms: MetricStats = field(default_factory=MetricStats)
+    wait_time_ms: MetricStats = field(default_factory=MetricStats)
     rows_read: MetricStats = field(default_factory=MetricStats)
     rows_returned: MetricStats = field(default_factory=MetricStats)
     peak_mem_bytes: MetricStats = field(default_factory=MetricStats)
@@ -389,6 +390,7 @@ class OperatorNode:
             "distribution": self.distribution,
             "table_name": self.table_name,
             "exec_time_ms": self.exec_time_ms.to_dict(),
+            "wait_time_ms": self.wait_time_ms.to_dict(),
             "rows_read": self.rows_read.to_dict(),
             "rows_returned": self.rows_returned.to_dict(),
             "peak_mem_bytes": self.peak_mem_bytes.to_dict(),

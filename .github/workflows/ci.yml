@@ -40,5 +40,7 @@ jobs:
           lh-doctor lineage examples/ecommerce_lakehouse --format mermaid
           lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
           lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
+          lh-doctor profile examples/profiles/doris_pipelinex_merged.txt
+          lh-doctor profile examples/profiles/starrocks_3x_skewed.txt
           lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | lh-doctor mcp

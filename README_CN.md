@@ -16,10 +16,10 @@
 
 ## 核心功能
 
-- **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族、主键/分桶/分区键与引擎属性。
-- **`audit`**：基于离线 Catalog 运行 15 条 DDL（`LH101`–`LH106`）与 DML（`LH201`–`LH209`）审计规则，支持文本、JSON 与 SARIF 2.1.0 输出。
+- **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族、主键/分桶/分区键与引擎属性；支持通过 `--dsn` 只读拉取线上 FE 缺失的 DDL 补全目录。
+- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`），运行 15 条 DDL（`LH101`–`LH106`）与 DML（`LH201`–`LH209`）审计规则，支持文本、JSON 与 SARIF 2.1.0 输出。
 - **`lineage` / `impact`**：穿透 CTE、`SELECT *` 与 `UNION ALL` 构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘，支持上下游变更影响分析，并导出 Mermaid、JSON 或单文件交互式 HTML。
-- **`profile`**：解析 Doris / StarRocks 慢查询 `Query Profile`（`LP001`–`LP006`），定位实例倾斜、瓶颈算子、低效 Scan 与 Broadcast 内存膨胀，支持终端火焰图、`--format ai-json` 与单文件 HTML 报告。
+- **`profile`**：解析 Doris（含 PipelineX `MergedProfile`）与 StarRocks 3.x 慢查询 `Query Profile`（`LP001`–`LP007`），定位实例倾斜、算子等待阻塞、低效 Scan 与 Broadcast 内存膨胀，支持终端火焰图、`--format ai-json` 与单文件 HTML 报告。
 - **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
 - **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`）与开放标准 Agent Skills。
 
@@ -34,6 +34,8 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
+# 可选：启用只读 FE 建表补全（--dsn）
+pip install -e ".[online]"
 ```
 
 运行内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
