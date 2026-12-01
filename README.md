@@ -4,28 +4,28 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**English** | [简体中文](README_CN.md)
+**简体中文** | [English](README_EN.md)
 
-**Offline SQL static auditor, cross-file column lineage analyzer, Query Profile profiler, DQC generator, and MCP server for Apache Doris, StarRocks, Apache Paimon, and Flink SQL.**
+**面向 Apache Doris、StarRocks、Apache Paimon 与 Flink SQL 的离线 SQL 静态审计、字段级血缘分析、Query Profile 诊断、DQC 生成工具与 MCP 服务。**
 
-`lakehouse-doctor` parses project `CREATE TABLE` DDLs into an in-memory catalog to run schema-aware AST checks, column-level impact analysis, and Query Profile diagnostics without connecting to a live cluster.
+`lakehouse-doctor` 无需连接真实数据库集群，通过解析项目中的 `CREATE TABLE` 建表语句构建内存元数据目录（Catalog），在此基础上执行 Schema-Aware AST 静态检查、跨文件字段血缘影响面追踪与执行计划剖析。
 
 ![Lakehouse Doctor Demo](assets/demo-overview.svg)
 
 ---
 
-## Features
+## 核心功能
 
-- **`catalog`**: Builds an offline metadata catalog (columns, type families, keys, partitions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs, with optional read-only `--dsn` FE backfill.
-- **`audit`**: Runs 15 schema-aware DDL (`LH101`–`LH106`) and DML (`LH201`–`LH209`) checks across raw SQL and scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`), with Text, JSON, and SARIF 2.1.0 output.
-- **`lineage` / `impact`**: Traces `ODS -> DWD -> DWS -> ADS` table and column lineage across CTEs, `SELECT *`, and `UNION ALL`; exports Mermaid, JSON, or a standalone HTML explorer.
-- **`profile`**: Diagnoses Doris (including PipelineX `MergedProfile`) and StarRocks 3.x Query Profile logs (`LP001`–`LP007`) for skew, dependency stalls, bottlenecks, scan selectivity, and memory blowups; exports terminal flame bars, `--format ai-json`, or standalone HTML.
-- **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
-- **`mcp` & `skills/`**: Exposes all capabilities via a stdlib stdio MCP server (`lh-doctor mcp`) and open-standard Agent Skills.
+- **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族、主键/分桶/分区键与引擎属性；支持通过 `--dsn` 只读拉取线上 FE 缺失的 DDL 补全目录。
+- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`），运行 15 条 DDL（`LH101`–`LH106`）与 DML（`LH201`–`LH209`）审计规则，支持文本、JSON 与 SARIF 2.1.0 输出。
+- **`lineage` / `impact`**：穿透 CTE、`SELECT *` 与 `UNION ALL` 构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘，支持上下游变更影响分析，并导出 Mermaid、JSON 或单文件交互式 HTML。
+- **`profile`**：解析 Doris（含 PipelineX `MergedProfile`）与 StarRocks 3.x 慢查询 `Query Profile`（`LP001`–`LP007`），定位实例倾斜、算子等待阻塞、低效 Scan 与 Broadcast 内存膨胀，支持终端火焰图、`--format ai-json` 与单文件 HTML 报告。
+- **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
+- **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`）与开放标准 Agent Skills。
 
 ---
 
-## Quick Start
+## 快速上手
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
@@ -34,11 +34,11 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -e ".[dev]"
-# Optional: enable read-only live FE catalog backfill (--dsn)
+# 可选：启用只读 FE 建表补全（--dsn）
 pip install -e ".[online]"
 ```
 
-Try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) and sample Query Profiles (`examples/profiles`):
+运行内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
 
 ```bash
 lh-doctor catalog examples/ecommerce_lakehouse
@@ -51,7 +51,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 
 ---
 
-## Example Outputs
+## 输出示例
 
 ### `lh-doctor audit examples/ecommerce_lakehouse`
 
@@ -115,47 +115,47 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 ---
 
-## Rules Reference
+## 规则清单
 
-| Rule ID | Severity | Scope | Description |
+| 规则编号 | 级别 | 适用范围 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `LH101` | `WARNING` | DDL (Doris/SR) | `UNIQUE KEY` table missing `enable_unique_key_merge_on_write = "true"` |
-| `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64` (tablet proliferation) or `BUCKETS 1` on non-`dim_` table |
-| `LH103` | `WARNING` | DDL | Layered table (`ods_`/`dwd_`/`dws_`/`ads_`) missing partition clause |
-| `LH104` | `WARNING` | DDL (Paimon) | Missing `changelog-producer` or `snapshot.time-retained` / `snapshot.num-retained.max` |
-| `LH105` | `INFO` | DDL | Missing table `COMMENT` or >50% columns missing `COMMENT` |
-| `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` uses solely partition/date/low-cardinality columns |
-| `LH201` | `CRITICAL` | DML | Partition column wrapped in function/arithmetic inside `WHERE` or `JOIN ON` |
-| `LH202` | `CRITICAL` | DML | Partitioned catalog table scanned without any partition filter |
-| `LH203` | `CRITICAL` | DML | Implicit type cast across incompatible column families in `JOIN`/`WHERE` |
-| `LH204` | `WARNING` | DML | `SELECT *` used in ETL query (excludes `COUNT(*)`) |
-| `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` omits explicit target column list |
-| `LH206` | `CRITICAL` | DML | Unconstrained `CROSS JOIN`, missing `ON`/`USING`, or trivial `ON 1 = 1` |
-| `LH207` | `WARNING` | DML | Top-level `ORDER BY` without `LIMIT` |
-| `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
-| `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
-| `LP001` | `CRITICAL`/`WARNING` | Profile | Instance data skew (`>=3x` time or row skew across instances) |
-| `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>=40%` time share or `>=5s`) |
-| `LP003` | `WARNING` | Profile | Heavy scan with low filter selectivity (`<20%` on `>=10M` rows) |
-| `LP004` | `CRITICAL`/`WARNING` | Profile | Heavy `BROADCAST` join memory/fan-out risk |
-| `LP005` | `CRITICAL`/`WARNING` | Profile | High operator peak memory (`>=1.5 GB`) or disk spill |
-| `LP006` | `WARNING` | Profile | Heavy network shuffle / exchange traffic (`>=1 GB` or `>=25%` time share) |
-| `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline dependency / runtime filter wait stall (`>=3s` and `>2x` exec time) |
+| `LH101` | `WARNING` | DDL (Doris/SR) | `UNIQUE KEY` 表未开启 `enable_unique_key_merge_on_write = "true"` |
+| `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64`（Tablet 膨胀）或非维表使用 `BUCKETS 1` |
+| `LH103` | `WARNING` | DDL | 分层表（`ods_`/`dwd_`/`dws_`/`ads_`）缺失分区定义 |
+| `LH104` | `WARNING` | DDL (Paimon) | 缺失 `changelog-producer` 或 `snapshot.time-retained` / `snapshot.num-retained.max` |
+| `LH105` | `INFO` | DDL | 缺失表注释或超过 50% 字段缺失 `COMMENT` |
+| `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` 仅使用分区/日期/低基数列 |
+| `LH201` | `CRITICAL` | DML | `WHERE`/`JOIN ON` 中对分区字段套用函数或算术运算导致分区裁剪失效 |
+| `LH202` | `CRITICAL` | DML | 扫描已注册的分区表时未过滤任何分区字段 |
+| `LH203` | `CRITICAL` | DML | `JOIN`/`WHERE` 等值比较存在跨表不兼容类型的隐式转换 |
+| `LH204` | `WARNING` | DML | ETL 查询中使用 `SELECT *`（不含 `COUNT(*)`） |
+| `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` 未显式指定目标列名 |
+| `LH206` | `CRITICAL` | DML | 无约束 `CROSS JOIN`、缺失 `ON`/`USING` 或 `ON 1 = 1` 笛卡尔积风险 |
+| `LH207` | `WARNING` | DML | 顶层 `ORDER BY` 未配合 `LIMIT` |
+| `LH208` | `WARNING` | DML | 单条 `SELECT` 中包含多个 `COUNT(DISTINCT ...)` |
+| `LH209` | `INFO` | DML | 前导通配符 `LIKE '%...'` |
+| `LP001` | `CRITICAL`/`WARNING` | Profile | 实例间时间或行数倾斜度 `>= 3x` |
+| `LP002` | `CRITICAL`/`WARNING` | Profile | 主导耗时瓶颈算子（耗时占比 `>= 40%` 或 `>= 5s`） |
+| `LP003` | `WARNING` | Profile | 大表 Scan 过滤率过低（读取 `>= 10M` 行且过滤保留率 `< 20%`） |
+| `LP004` | `CRITICAL`/`WARNING` | Profile | `BROADCAST` Join 内存膨胀或探测行数过高 |
+| `LP005` | `CRITICAL`/`WARNING` | Profile | 算子峰值内存过高（`>= 1.5 GB`）或发生磁盘 Spill |
+| `LP006` | `WARNING` | Profile | 网络 Shuffle / Exchange 流量过大（`>= 1 GB` 或耗时占比 `>= 25%`） |
+| `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline 依赖或 Runtime Filter 等待阻塞（`>= 3s` 且超过自身执行耗时 2 倍） |
 
 ---
 
-## CI & AI Agent Integration
+## CI 与 AI 编程助手集成
 
-- **GitHub Actions PR Gate**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to upload SARIF findings to GitHub Code Scanning and comment SQL violations on pull requests.
-- **Agent Skills (`skills/`) & Slash Commands (`.claude/commands/`)**:
+- **GitHub PR 自动门禁**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 扫描结果并自动评论违规 SQL。
+- **Agent Skills (`skills/`) 与斜杠命令 (`.claude/commands/`)**：
   ```bash
   ln -s "$(pwd)/skills/"* ./.claude/skills/
   ```
-  Includes [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md), [`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md), [`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md), [`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md), plus `/lh-audit`, `/lh-profile`, and `/lh-impact`.
-- **MCP Server (`lh-doctor mcp`)**: Add [`examples/mcp_config.json`](examples/mcp_config.json) to Claude Code, Cursor, Codex CLI, or any MCP-compatible client to expose `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, and `generate_dqc`.
+  包含 [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)、[`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)、[`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)、[`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) 以及 `/lh-audit`、`/lh-profile`、`/lh-impact`。
+- **MCP Server (`lh-doctor mcp`)**：将 [`examples/mcp_config.json`](examples/mcp_config.json) 添加到 Claude Code、Cursor、Codex CLI 等支持 MCP 的客户端，即可调用 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`generate_dqc`。
 
 ---
 
-## License
+## 开源协议
 
 [MIT](LICENSE)
