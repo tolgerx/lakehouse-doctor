@@ -29,7 +29,7 @@
 
 ### Option 1: Let Your AI Agent Install It (Recommended)
 
-Send this prompt directly to **Claude Code, Cursor, Codex CLI**, or any MCP/Skills-capable coding agent:
+Send this prompt directly to **Claude Code, Codex, WorkBuddy, Qoder, DeepSeek Harness**, or any MCP/Skills-capable coding agent:
 
 ```text
 Please install and configure https://github.com/tolgerx/lakehouse-doctor.git for me:

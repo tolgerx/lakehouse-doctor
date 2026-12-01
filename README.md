@@ -29,7 +29,7 @@
 
 ### 方式一：发给你的 AI Agent 自动装好（推荐）
 
-直接复制下面这段话发给 **Claude Code / Cursor / Codex CLI** 等支持 MCP 和 Skills 的编程助手，让它自己克隆、安装、配置 MCP 并跑通首轮体检：
+直接复制下面这段话发给 **Claude Code / Codex / WorkBuddy / Qoder / DeepSeek Harness** 等支持 MCP 和 Skills 的编程助手，让它自己克隆、安装、配置 MCP 并跑通首轮体检：
 
 ```text
 请帮我把 https://github.com/tolgerx/lakehouse-doctor.git 接入到当前环境：
