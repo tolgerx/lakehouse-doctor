@@ -27,8 +27,12 @@ _PARTITION_BY_KW_RE = re.compile(r"\bPARTITION(?:ED)?\s+BY\b", re.IGNORECASE)
 _PARTITION_RANGE_LIST_RE = re.compile(r"^\s*(?:RANGE|LIST)\b\s*", re.IGNORECASE)
 _PARTITION_DATE_TRUNC_RE = re.compile(r"^\s*DATE_TRUNC\b\s*", re.IGNORECASE)
 _IDENT_RE = re.compile(r"^[`\w.]+$")
+_GENERIC_TYPE_BEFORE_ANGLE_RE = re.compile(
+    r"\b(?:ARRAY|MAP|STRUCT|ROW|MULTISET|LIST)\s*$",
+    re.IGNORECASE,
+)
 _DISTRIBUTED_HASH_RE = re.compile(
-    r"\bDISTRIBUTED\s+BY\s+HASH\s*\(([^)]+)\)\s*BUCKETS\s+(AUTO|\d+)",
+    r"\bDISTRIBUTED\s+BY\s+HASH\s*\(([^)]+)\)(?:\s*BUCKETS\s+(AUTO|\d+))?",
     re.IGNORECASE | re.DOTALL,
 )
 _DISTRIBUTED_RANDOM_RE = re.compile(
@@ -264,9 +268,11 @@ def _split_top_level_commas(text: str) -> list[str]:
         elif ch == ")":
             paren_depth = max(0, paren_depth - 1)
         elif ch == "<":
-            angle_depth += 1
+            if _GENERIC_TYPE_BEFORE_ANGLE_RE.search(text[:i]):
+                angle_depth += 1
         elif ch == ">":
-            angle_depth = max(0, angle_depth - 1)
+            if angle_depth > 0:
+                angle_depth -= 1
         elif ch == "," and paren_depth == 0 and angle_depth == 0:
             chunk = text[start:i].strip()
             if chunk:
@@ -314,6 +320,8 @@ def _parse_columns_from_body(body: str) -> dict[str, ColumnInfo]:
         )
         raw_type = type_match.group(1).strip() if type_match else rest.split()[0]
         raw_type = re.sub(r"\s+", " ", raw_type)
+        if raw_type.upper() == "AS":
+            raw_type = "COMPUTED"
 
         columns[col_name] = ColumnInfo(
             name=col_name,
@@ -454,6 +462,15 @@ def _extract_table_comment(after_cols_sql: str) -> str | None:
 
 def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
     """Parse a `CREATE TABLE` (or Spark `REPLACE TABLE`) statement into a `TableSchema`, or return `None`."""
+    if stmt._ddl_cache_sql == stmt.sql:
+        return stmt._ddl_cache_val
+    result = _parse_table_ddl_impl(stmt)
+    stmt._ddl_cache_sql = stmt.sql
+    stmt._ddl_cache_val = result
+    return result
+
+
+def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
     # Comments are blanked (same length) so `IF NOT EXISTS /* c */ t` and column lists with
     # `-- a, b, c` comments are parsed from their code tokens only.
     clean = _blank_sql_comments(stmt.sql)
@@ -539,7 +556,7 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
     dist_hash = _DISTRIBUTED_HASH_RE.search(clean)
     if dist_hash:
         bucket_columns = [_strip_ident(c) for c in dist_hash.group(1).split(",") if _strip_ident(c)]
-        raw_b = dist_hash.group(2).upper()
+        raw_b = dist_hash.group(2).upper() if dist_hash.group(2) else "AUTO"
         bucket_count = "AUTO" if raw_b == "AUTO" else int(raw_b)
     else:
         dist_rand = _DISTRIBUTED_RANDOM_RE.search(clean)
@@ -595,6 +612,118 @@ def is_create_table_statement(stmt: ParsedStatement) -> bool:
     return bool(_parse_columns_from_body(body))
 
 
+_ALTER_TABLE_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([`\w.]+)\s+(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALTER_ADD_PARENS_RE = re.compile(
+    r"^\s*ADD\s+(?:COLUMNS?\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\(",
+    re.IGNORECASE,
+)
+_ALTER_ADD_SINGLE_RE = re.compile(
+    r"^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_ALTER_DROP_COL_RE = re.compile(
+    r"^\s*DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(`[^`]+`|\"[^\"]+\"|\w+)\s*$",
+    re.IGNORECASE,
+)
+_ALTER_RENAME_COL_RE = re.compile(
+    r"^\s*RENAME\s+COLUMN\s+(`[^`]+`|\"[^\"]+\"|\w+)\s+(?:TO\s+)?(`[^`]+`|\"[^\"]+\"|\w+)\s*$",
+    re.IGNORECASE,
+)
+_ALTER_MODIFY_COL_RE = re.compile(
+    r"^\s*MODIFY\s+(?:COLUMN\s+)?(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _find_col_key(columns: dict[str, ColumnInfo], target_col: str) -> str | None:
+    target_low = _strip_ident(target_col).lower()
+    for key in columns:
+        if key.lower() == target_low:
+            return key
+    return None
+
+
+def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
+    """Apply `ALTER TABLE ADD/DROP/RENAME/MODIFY COLUMN` mutations to an existing `Catalog` table."""
+    clean = _blank_sql_comments(stmt.sql)
+    match = _ALTER_TABLE_RE.match(clean)
+    if not match:
+        return False
+
+    parts = _split_dotted_name(match.group(1))
+    full_ref = ".".join(parts)
+    schema = catalog.get(full_ref) or catalog.get(parts[-1])
+    if schema is None:
+        return False
+
+    changed = False
+    for action in _split_top_level_commas(match.group(2)):
+        item = action.strip()
+        if not item:
+            continue
+
+        add_parens = _ALTER_ADD_PARENS_RE.match(item)
+        if add_parens:
+            inner, _ = _extract_balanced_parens(item, add_parens.end() - 1)
+            for col_name, col_info in _parse_columns_from_body(inner).items():
+                if _find_col_key(schema.columns, col_name) is None:
+                    schema.columns[col_name] = col_info
+                    changed = True
+            continue
+
+        drop_m = _ALTER_DROP_COL_RE.match(item)
+        if drop_m:
+            existing_key = _find_col_key(schema.columns, drop_m.group(1))
+            if existing_key is not None:
+                del schema.columns[existing_key]
+                changed = True
+            continue
+
+        rename_m = _ALTER_RENAME_COL_RE.match(item)
+        if rename_m:
+            old_key = _find_col_key(schema.columns, rename_m.group(1))
+            new_name = _strip_ident(rename_m.group(2))
+            if old_key is not None and new_name:
+                old_info = schema.columns.pop(old_key)
+                schema.columns[new_name] = ColumnInfo(
+                    name=new_name,
+                    data_type=old_info.data_type,
+                    normalized_type=old_info.normalized_type,
+                    comment=old_info.comment,
+                    nullable=old_info.nullable,
+                )
+                changed = True
+            continue
+
+        modify_m = _ALTER_MODIFY_COL_RE.match(item)
+        if modify_m:
+            for col_name, col_info in _parse_columns_from_body(modify_m.group(1)).items():
+                existing_key = _find_col_key(schema.columns, col_name)
+                if existing_key is not None:
+                    old_info = schema.columns[existing_key]
+                    schema.columns[existing_key] = ColumnInfo(
+                        name=old_info.name,
+                        data_type=col_info.data_type,
+                        normalized_type=col_info.normalized_type,
+                        comment=col_info.comment if col_info.comment is not None else old_info.comment,
+                        nullable=col_info.nullable,
+                    )
+                    changed = True
+            continue
+
+        add_single = _ALTER_ADD_SINGLE_RE.match(item)
+        if add_single:
+            for col_name, col_info in _parse_columns_from_body(add_single.group(1)).items():
+                if _find_col_key(schema.columns, col_name) is None:
+                    schema.columns[col_name] = col_info
+                    changed = True
+
+    return changed
+
+
 def build_catalog(statements: list[ParsedStatement]) -> Catalog:
     """Build an in-memory `Catalog` from parsed project statements."""
     catalog = Catalog()
@@ -602,4 +731,6 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
         schema = parse_table_ddl(stmt)
         if schema is not None:
             catalog.add(schema)
+        else:
+            apply_alter_table(stmt, catalog)
     return catalog

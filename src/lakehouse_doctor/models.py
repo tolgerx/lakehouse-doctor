@@ -67,17 +67,24 @@ def normalize_type_family(raw_type: str) -> str:
 
 
 def infer_layer(table_name: str) -> str:
-    """Infer warehouse layer (ODS/DWD/DIM/DWS/ADS/OTHER) from table name."""
-    bare = table_name.split(".")[-1].lower()
-    for prefix, layer in (
-        ("ods_", "ODS"),
-        ("dwd_", "DWD"),
-        ("dim_", "DIM"),
-        ("dws_", "DWS"),
-        ("ads_", "ADS"),
-    ):
-        if bare.startswith(prefix):
+    """Infer warehouse layer (ODS/DWD/DIM/DWS/ADS/OTHER) from table name or database prefix."""
+    layers = (
+        ("ods", "ODS"),
+        ("dwd", "DWD"),
+        ("dim", "DIM"),
+        ("dws", "DWS"),
+        ("ads", "ADS"),
+    )
+    parts = [p.strip("`\" ").lower() for p in table_name.split(".") if p.strip("`\" ")]
+    bare = parts[-1] if parts else ""
+    for tag, layer in layers:
+        if bare.startswith(f"{tag}_"):
             return layer
+    if len(parts) >= 2:
+        db = parts[-2]
+        for tag, layer in layers:
+            if db == tag or db.startswith(f"{tag}_") or db.endswith(f"_{tag}"):
+                return layer
     return "OTHER"
 
 
@@ -198,6 +205,8 @@ class ParsedStatement:
     dialect: str
     parse_error: str | None = None
     suppressions: Any = None
+    _ddl_cache_sql: str | None = None
+    _ddl_cache_val: Any = None
 
 
 @dataclass(slots=True)

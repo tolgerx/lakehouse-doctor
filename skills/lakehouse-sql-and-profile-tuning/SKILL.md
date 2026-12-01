@@ -17,14 +17,11 @@ lh-doctor audit <project_dir>
 lh-doctor audit <project_dir> --dsn "mysql://ro:pwd@fe-host:9030/db" --explain
 ```
 
-Or via MCP: call `audit_sql(path="<project_dir>")` (with optional `dsn` and `explain=true`).
+Or via MCP: call `audit_sql(path="<project_dir>")` (set `LH_DOCTOR_DSN` in the environment and pass `explain=true` if live read-only FE validation is desired).
 
-Fix all `CRITICAL` findings (`LH001`, `LH201`–`LH203`, `LH206`, `LH210`, `LH211`, `LE001`) and `WARNING` findings (`LH204`, `LH205`, `LH207`, `LH208`, `LH212`):
-- Fix syntax errors (`LH001`), unknown column references (`LH210`), mismatched `INSERT` column counts/types (`LH211`), and unpartitioned `INSERT OVERWRITE` (`LH212`).
-- Replace `DATE_FORMAT(dt, ...)` in `WHERE` with half-open range predicates (`dt >= ... AND dt < ...`).
-- Align mismatched JOIN key types (`CAST(o.user_id AS BIGINT) = u.id`) or fix the DDL.
-- Replace `SELECT *` and positional `INSERT` with explicit column lists.
-- For intentional exceptions, use inline suppressions (`-- lh-doctor: disable=LHxxx`, `disable-next-line`, `disable-file`, or `-- noqa`).
+Verify findings (`LH001`, `LH101`–`LH106`, `LH201`–`LH212`, `LE001`) against the query's actual engine and intent before editing:
+- Apply concrete fixes for confirmed issues: syntax errors (`LH001`), unknown column references (`LH210`), mismatched `INSERT` column counts/types (`LH211`), unpartitioned `INSERT OVERWRITE` (`LH212`), `DATE_FORMAT(dt, ...)` in `WHERE` (replace with half-open range predicates `dt >= ... AND dt < ...`), mismatched JOIN key types (`CAST(...)` or DDL fix), and `SELECT *` / positional `INSERT`.
+- Do not blindly rewrite valid SQL just to clear an alert; for intentional exceptions or engine-specific constructs, suppress with `-- lh-doctor: disable=LHxxx`, `disable-next-line`, `disable-file`, or `-- noqa`.
 
 ## Part B: Diagnosing Slow Query Profiles
 

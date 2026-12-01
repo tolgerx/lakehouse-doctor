@@ -17,10 +17,10 @@
 
 ## Features
 
-- **`catalog`**: Builds an offline metadata catalog (columns, type families including `DECIMALV3`/`DATEV2`, keys, partitions including `AUTO PARTITION` / `date_trunc` expressions, buckets, engine properties) from Doris, StarRocks, Paimon, and Flink SQL DDLs, with optional read-only `--dsn` FE backfill.
-- **`audit`**: Handles scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`, bare `$var`) and UTF-8/GB18030/latin-1 files; runs syntax (`LH001`), DDL (`LH101`–`LH106`), and schema-aware DML (`LH201`–`LH212`) checks with inline suppressions (`-- lh-doctor: disable=...` / `-- noqa`), Audit Health Scorecard, optional read-only `--dsn --explain` (`LE001`) validation, and Text, JSON, or SARIF 2.1.0 output.
-- **`lineage` / `impact`**: Traces `ODS -> DWD -> DWS -> ADS` table and column lineage across CTEs, `CREATE VIEW`, `SELECT *`, and `UNION ALL` with `DIRECT`/`DERIVED`/`FILTER` edge semantics and `--upstream` traversal; exports Mermaid, JSON, or a standalone HTML explorer.
-- **`profile`**: Diagnoses Doris (including PipelineX `MergedProfile`) and StarRocks 3.x Query Profile logs (`LP001`–`LP009`) for skew, dependency stalls, inverted hash join build/probe sides, low pre-aggregation reduction, scan selectivity, and memory/spill blowups; supports `--diff` before/after comparison, terminal flame bars, `--format ai-json`, or standalone HTML.
+- **`catalog`**: Builds an offline metadata catalog from Doris, StarRocks, Paimon, and Flink `CREATE TABLE` and `ALTER TABLE` statements, with optional read-only `--dsn` FE backfill.
+- **`audit`**: Handles scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`) and GBK/UTF-8 files; checks syntax, DDL, and schema-aware DML rules (`LH001`, `LH101`–`LH212`) with inline suppressions, normalized Health Score, and Text/JSON/SARIF output (plus optional read-only `--explain` check `LE001`).
+- **`lineage` / `impact`**: Traces table and column lineage across views, CTEs, `SELECT *`, and `UNION ALL` (`DIRECT`/`DERIVED`/`FILTER` edges), with `--upstream` tracing and Mermaid, JSON, or HTML export.
+- **`profile`**: Diagnoses Doris (2.x–4.x & legacy nodes) and StarRocks Query Profiles (`LP001`–`LP009`) for skew, stalls, inverted joins, and memory/spill, with `--diff` comparison, `--format ai-json`, and HTML output.
 - **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
 - **`mcp` & `skills/`**: Exposes all capabilities via a stdlib stdio MCP server (`lh-doctor mcp`) and open-standard Agent Skills.
 
@@ -75,7 +75,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
-Health Score: 9/100 (Grade F)
+Health Score: 8/100 (Grade F)
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id

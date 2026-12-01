@@ -20,7 +20,10 @@ from .models import (
 if TYPE_CHECKING:
     from .config import DoctorConfig
 
-_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ns|us|ms|s|m|h)(?![A-Za-z])")
+_DURATION_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(ns|us|ms|sec|min|hr|s|m|h)(?![A-Za-z])",
+    re.IGNORECASE,
+)
 _BYTES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b", re.IGNORECASE)
 _PAREN_INT_RE = re.compile(r"\((\d+)\)")
 _COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMBT])?\b", re.IGNORECASE)
@@ -41,7 +44,7 @@ _PIPELINE_RE = re.compile(
     re.IGNORECASE,
 )
 _OPERATOR_HEADER_RE = re.compile(
-    r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*((?:\([^)]*\)\s*)*):\s*$"
+    r"^\s*([A-Za-z][A-Za-z0-9_]*)\s*((?:\([^)]*\)\s*)*):\s*(?:\(([^)]*)\))?\s*$"
 )
 _KNOWN_OP_PREFIXES = (
     "OLAP_SCAN",
@@ -85,8 +88,11 @@ def parse_duration_ms(text: str) -> float | None:
         "us": 1e-3,
         "ms": 1.0,
         "s": 1000.0,
+        "sec": 1000.0,
         "m": 60_000.0,
+        "min": 60_000.0,
         "h": 3_600_000.0,
+        "hr": 3_600_000.0,
     }
     total = 0.0
     for num_str, unit in matches:
@@ -242,6 +248,7 @@ def parse_profile(text: str) -> ProfileReport:
         if op_m:
             raw_name = op_m.group(1)
             tags = re.findall(r"\(([^)]*)\)", op_m.group(2) or "")
+            trailing_meta = op_m.group(3) or ""
             if _is_operator_header(raw_name, tags):
                 op_id, dist, tbl_name = _extract_paren_tags(tags)
                 cur_op = OperatorNode(
@@ -253,6 +260,17 @@ def parse_profile(text: str) -> ProfileReport:
                     distribution=dist,
                     table_name=tbl_name,
                 )
+                if trailing_meta:
+                    active_m = re.search(r"\bActive\s*:\s*([^,)]+)", trailing_meta, re.IGNORECASE)
+                    if active_m:
+                        active_ms = parse_duration_ms(active_m.group(1))
+                        if active_ms is not None:
+                            cur_op.exec_time_ms = MetricStats(
+                                sum_val=active_ms,
+                                avg_val=active_ms,
+                                max_val=active_ms,
+                                min_val=active_ms,
+                            )
                 report.operators.append(cur_op)
                 continue
 
@@ -267,7 +285,7 @@ def parse_profile(text: str) -> ProfileReport:
         if cur_op is None:
             if low_key == "query id":
                 report.query_id = val
-            elif low_key == "total":
+            elif low_key in {"total", "total time"}:
                 report.total_time_ms = parse_duration_ms(val) or 0.0
             elif low_key == "execution time":
                 report.execution_time_ms = parse_duration_ms(val) or 0.0

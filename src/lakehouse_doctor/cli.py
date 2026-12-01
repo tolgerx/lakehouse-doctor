@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -194,7 +195,12 @@ def _write_output(text: str, output_path: str | None) -> None:
         out.write_text(text, encoding="utf-8")
         print(f"Wrote output to {out}")
     else:
-        print(text, end="" if text.endswith("\n") else "\n")
+        try:
+            print(text, end="" if text.endswith("\n") else "\n", flush=True)
+        except BrokenPipeError:
+            # Gracefully exit when downstream pipeline closes stdout (e.g., `| head`)
+            with contextlib.suppress(OSError):
+                sys.stdout.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,11 +317,15 @@ def main(argv: list[str] | None = None) -> int:
             diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
 
         if args.format == "json":
-            output = format_audit_json(diagnostics, len(files), len(catalog.tables))
+            output = format_audit_json(
+                diagnostics, len(files), len(catalog.tables), statement_count=len(statements)
+            )
         elif args.format == "sarif":
             output = format_audit_sarif(diagnostics)
         else:
-            output = format_audit_text(diagnostics, len(files), len(catalog.tables))
+            output = format_audit_text(
+                diagnostics, len(files), len(catalog.tables), statement_count=len(statements)
+            )
         _write_output(output, None)
 
         has_critical = any(d.severity == Severity.CRITICAL for d in diagnostics)

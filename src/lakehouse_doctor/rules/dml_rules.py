@@ -89,6 +89,11 @@ _DATE_LITERAL_RE = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?(\.\d+
 _PARSE_LINE_RE = re.compile(r"\bLine\s+(\d+)", re.IGNORECASE)
 
 
+def _get_from_clause(select: exp.Select) -> exp.From | None:
+    """Compatibility helper for sqlglot (`from_` in 29+, `from` in 25–28)."""
+    return select.args.get("from_") or select.args.get("from")
+
+
 def _collect_cte_names(root: exp.Expression) -> set[str]:
     names: set[str] = set()
     for cte in root.find_all(exp.CTE):
@@ -108,7 +113,7 @@ def _resolve_select_tables(
     referenced: list[tuple[str, TableSchema]] = []
 
     table_nodes: list[exp.Table] = []
-    from_clause = select.args.get("from_")
+    from_clause = _get_from_clause(select)
     if from_clause and isinstance(from_clause.this, exp.Table):
         table_nodes.append(from_clause.this)
     for join in select.args.get("joins") or []:
@@ -137,7 +142,7 @@ def _resolve_select_tables(
 def _partition_selected_aliases(select: exp.Select) -> set[str]:
     """Aliases/names of tables read with an explicit partition selection (`FROM t PARTITION (p1)`)."""
     tables: list[exp.Table] = []
-    from_clause = select.args.get("from_")
+    from_clause = _get_from_clause(select)
     if from_clause is not None and isinstance(from_clause.this, exp.Table):
         tables.append(from_clause.this)
     for join in select.args.get("joins") or []:
@@ -255,13 +260,22 @@ class PartitionPruningDisabledRule(AuditRule):
             for pred in _predicate_roots(select):
                 pred_anchor = r"\bWHERE\b" if isinstance(pred, exp.Where) else r"\bON\b"
                 pred_min_line = find_line_in_statement(stmt, re.compile(pred_anchor, re.IGNORECASE))
-                for node in pred.walk():
+                for node in pred.walk(
+                    prune=lambda n, root=pred: n is not root
+                    and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+                ):
                     is_scalar_func = isinstance(node, exp.Func) and not isinstance(
                         node, (exp.Connector, exp.Predicate, exp.Unary, exp.Paren)
                     )
                     if not (is_scalar_func or isinstance(node, arith_types)):
                         continue
-                    for col in node.find_all(exp.Column):
+                    for sub in node.walk(
+                        prune=lambda n, root=node: n is not root
+                        and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+                    ):
+                        if not isinstance(sub, exp.Column):
+                            continue
+                        col = sub
                         if not _is_partition_column(col, alias_map, fallback_cols):
                             continue
                         func_sql = node.sql()
@@ -293,6 +307,78 @@ class PartitionPruningDisabledRule(AuditRule):
         return diagnostics
 
 
+def _is_meaningful_partition_predicate(col: exp.Column, pred_root: exp.Expression) -> bool:
+    """Return False for non-pruning NULL checks such as `dt IS NULL` / `dt IS NOT NULL`."""
+    cur = col.parent
+    while cur is not None and cur is not pred_root:
+        if isinstance(cur, exp.Is):
+            return False
+        cur = cur.parent
+    return True
+
+
+def _cte_pushed_partition_cols(
+    select: exp.Select,
+    stmt_root: exp.Expression,
+    part_set: set[str],
+) -> bool:
+    """True if an outer SELECT referencing this CTE applies a partition predicate pushed into it."""
+    parent = select.parent
+    if isinstance(parent, exp.Union):
+        parent = parent.parent
+    if not isinstance(parent, exp.CTE):
+        return False
+    cte_name = (parent.alias_or_name or "").lower()
+    if not cte_name:
+        return False
+
+    has_star = any(
+        isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
+        for p in select.expressions
+    )
+    exposed_to_source: dict[str, set[str]] = {}
+    for proj in select.expressions:
+        out_name = (proj.alias_or_name or "").lower()
+        if not out_name:
+            continue
+        exposed_to_source.setdefault(out_name, set()).update(
+            c.name.lower() for c in proj.find_all(exp.Column) if c.name
+        )
+
+    for outer_select in stmt_root.find_all(exp.Select):
+        if outer_select is select:
+            continue
+        outer_from = _get_from_clause(outer_select)
+        outer_tables: list[exp.Table] = []
+        if outer_from is not None and isinstance(outer_from.this, exp.Table):
+            outer_tables.append(outer_from.this)
+        for join in outer_select.args.get("joins") or []:
+            if isinstance(join.this, exp.Table):
+                outer_tables.append(join.this)
+
+        cte_aliases = {
+            (t.alias or t.name).lower()
+            for t in outer_tables
+            if t.name and not t.db and t.name.lower() == cte_name
+        }
+        if not cte_aliases:
+            continue
+        single_source = len(outer_tables) == 1
+        for pred in _predicate_roots(outer_select):
+            for col in pred.find_all(exp.Column):
+                if not col.name or not _is_meaningful_partition_predicate(col, pred):
+                    continue
+                qual = col.table.lower() if col.table else ""
+                if (qual and qual not in cte_aliases) or (not qual and not single_source):
+                    continue
+                col_low = col.name.lower()
+                if col_low in exposed_to_source and (exposed_to_source[col_low] & part_set):
+                    return True
+                if has_star and col_low in part_set:
+                    return True
+    return False
+
+
 class MissingPartitionFilterRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH202",
@@ -320,10 +406,11 @@ class MissingPartitionFilterRule(AuditRule):
                 continue
             partition_selected = _partition_selected_aliases(select)
 
-            # Collect referenced columns across WHERE + JOIN ON of this SELECT (and nested predicate subqueries)
             pred_cols: list[exp.Column] = []
             for pred in _predicate_roots(select):
-                pred_cols.extend(pred.find_all(exp.Column))
+                for col in pred.find_all(exp.Column):
+                    if _is_meaningful_partition_predicate(col, pred):
+                        pred_cols.append(col)
 
             for alias, schema in referenced:
                 if not schema.partition_columns:
@@ -331,13 +418,32 @@ class MissingPartitionFilterRule(AuditRule):
                 part_set = {p.lower() for p in schema.partition_columns}
 
                 has_filter = alias in partition_selected or schema.name.lower() in partition_selected
-                for col in pred_cols:
-                    if col.name.lower() not in part_set:
-                        continue
-                    qualifier = col.table.lower() if col.table else ""
-                    if not qualifier or qualifier == alias or qualifier == schema.name.lower():
-                        has_filter = True
-                        break
+                if not has_filter:
+                    for col in pred_cols:
+                        col_low = col.name.lower()
+                        if col_low not in part_set:
+                            continue
+                        qualifier = col.table.lower() if col.table else ""
+                        if qualifier:
+                            if qualifier == alias or qualifier == schema.name.lower():
+                                has_filter = True
+                                break
+                        elif len(referenced) == 1:
+                            has_filter = True
+                            break
+                        else:
+                            # Unqualified column in multi-table join only satisfies if unique to one table's partitions
+                            owners = [
+                                s
+                                for _, s in referenced
+                                if col_low in {p.lower() for p in s.partition_columns}
+                            ]
+                            if len(owners) == 1:
+                                has_filter = True
+                                break
+
+                if not has_filter and _cte_pushed_partition_cols(select, stmt.expression, part_set):
+                    has_filter = True
 
                 if not has_filter and schema.name.lower() not in seen:
                     seen.add(schema.name.lower())
@@ -529,7 +635,7 @@ def _join_constrained_by_where(select: exp.Select, join: exp.Join) -> bool:
     if not right:
         return False
     others: set[str] = set()
-    from_clause = select.args.get("from_")
+    from_clause = _get_from_clause(select)
     if from_clause is not None:
         others |= _table_qualifiers(from_clause.this)
     for other in select.args.get("joins") or []:
@@ -768,7 +874,7 @@ def _has_unknown_source(
     cte_names: set[str],
 ) -> bool:
     sources: list[exp.Expression] = []
-    from_clause = select.args.get("from_")
+    from_clause = _get_from_clause(select)
     if from_clause is not None:
         if from_clause.this is not None:
             sources.append(from_clause.this)
@@ -811,6 +917,31 @@ def _is_lambda_param(col: exp.Column, stop_at: exp.Select) -> bool:
     return False
 
 
+def _collect_lateral_aliases(select: exp.Select) -> tuple[set[str], set[str]]:
+    """Return `(table_aliases, column_aliases)` exposed by LATERAL VIEW clauses on `select`."""
+    tbl_aliases: set[str] = set()
+    col_aliases: set[str] = set()
+    laterals: list[exp.Lateral] = list(select.args.get("laterals") or [])
+    for join in select.args.get("joins") or []:
+        if isinstance(join.this, exp.Lateral):
+            laterals.append(join.this)
+    for lat in laterals:
+        if not isinstance(lat, exp.Lateral):
+            continue
+        ta = lat.args.get("alias")
+        if isinstance(ta, exp.TableAlias):
+            if ta.this and getattr(ta.this, "name", ""):
+                tbl_aliases.add(ta.this.name.lower())
+            for c in ta.expressions or ta.args.get("columns") or []:
+                if getattr(c, "name", ""):
+                    col_aliases.add(c.name.lower())
+    return tbl_aliases, col_aliases
+
+
+_FLINK_WINDOW_COLS = {"window_start", "window_end", "window_time"}
+_FLINK_TVF_SQL_RE = re.compile(r"\b(?:TUMBLE|HOP|CUMULATE)\s*\(", re.IGNORECASE)
+
+
 class UnknownColumnRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH210",
@@ -829,6 +960,7 @@ class UnknownColumnRule(AuditRule):
             return []
 
         cte_names = _collect_cte_names(stmt.expression)
+        is_flink_tvf = bool(_FLINK_TVF_SQL_RE.search(stmt.sql))
         diagnostics: list[Diagnostic] = []
         seen: set[tuple[int, str]] = set()
 
@@ -839,6 +971,7 @@ class UnknownColumnRule(AuditRule):
 
             unknown_src = _has_unknown_source(select, catalog, cte_names)
             output_aliases = {proj.alias.lower() for proj in select.expressions if proj.alias}
+            lat_tables, lat_cols = _collect_lateral_aliases(select)
 
             for node in select.walk(
                 prune=lambda n, cur_sel=select: n is not cur_sel
@@ -857,6 +990,8 @@ class UnknownColumnRule(AuditRule):
 
                 qualifier = node.table.lower() if node.table else ""
                 if qualifier:
+                    if qualifier in lat_tables:
+                        continue
                     schema = alias_map.get(qualifier)
                     if schema is None or not schema.columns:
                         continue
@@ -878,6 +1013,10 @@ class UnknownColumnRule(AuditRule):
                     continue
 
                 if unknown_src:
+                    continue
+                if node.name.lower() in lat_cols:
+                    continue
+                if is_flink_tvf and node.name.lower() in _FLINK_WINDOW_COLS:
                     continue
                 if node.name.lower() in output_aliases and _is_alias_allowed_context(node, select):
                     continue

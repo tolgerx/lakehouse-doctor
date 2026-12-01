@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -13,11 +14,13 @@ from .config import DoctorConfig, load_config
 from .dqc import generate_dqc
 from .formatters import compute_audit_scorecard
 from .lineage import analyze_impact, build_lineage
-from .models import Severity
+from .models import SEVERITY_ORDER, Severity
 from .online import explain_statements_online, fetch_online_catalog, merge_catalogs
 from .parser import discover_sql_files, parse_sql_files, parse_sql_text
 from .profile_analyzer import analyze_profile, diff_profiles
 from .rules import finalize_diagnostics, run_audit
+
+_SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -26,7 +29,7 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "Run schema-aware syntax (LH001), DDL (LH101-LH106), and DML (LH201-LH212) static SQL audit "
             "checks against a SQL directory, file, or inline SQL snippet with optional DDL context, "
             "respecting inline suppression comments and returning an Audit Health Scorecard (plus LE001 "
-            "when optional read-only `dsn` + `explain=True` is enabled)."
+            "when optional read-only `LH_DOCTOR_DSN` / `dsn` + `explain=True` is enabled)."
         ),
         "inputSchema": {
             "type": "object",
@@ -50,12 +53,31 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "dsn": {
                     "type": "string",
-                    "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
+                    "description": (
+                        "Optional read-only FE MySQL DSN override. Prefer setting the `LH_DOCTOR_DSN` "
+                        "environment variable so credentials never enter LLM context."
+                    ),
                 },
                 "explain": {
                     "type": "boolean",
-                    "description": "Run read-only FE EXPLAIN validation on DML queries (requires `dsn`).",
+                    "description": "Run read-only FE EXPLAIN validation on DML queries (requires `LH_DOCTOR_DSN` or `dsn`).",
                     "default": False,
+                },
+                "max_findings": {
+                    "type": "integer",
+                    "description": "Maximum diagnostics to return (`0` = unlimited, default: `50`).",
+                    "default": 50,
+                },
+                "min_severity": {
+                    "type": "string",
+                    "enum": ["INFO", "WARNING", "CRITICAL"],
+                    "description": "Minimum severity level to return (default: `INFO`).",
+                    "default": "INFO",
+                },
+                "compact": {
+                    "type": "boolean",
+                    "description": "Serialize compact JSON without extra indentation whitespace (default: `true`).",
+                    "default": True,
                 },
                 "config_path": {
                     "type": "string",
@@ -88,7 +110,9 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "dsn": {
                     "type": "string",
-                    "description": "Optional read-only FE MySQL DSN to backfill missing DDLs.",
+                    "description": (
+                        "Optional read-only FE MySQL DSN override. Prefer setting `LH_DOCTOR_DSN`."
+                    ),
                 },
                 "explain": {
                     "type": "boolean",
@@ -245,7 +269,8 @@ class LakehouseMcpServer:
             return None
 
         if method == "initialize":
-            protocol_version = params.get("protocolVersion") or "2024-11-05"
+            req_ver = params.get("protocolVersion")
+            protocol_version = req_ver if req_ver in _SUPPORTED_PROTOCOL_VERSIONS else "2025-03-26"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -272,8 +297,14 @@ class LakehouseMcpServer:
         if method == "tools/call":
             tool_name = params.get("name", "")
             arguments = params.get("arguments") or {}
+            compact = bool(arguments.get("compact", True))
             try:
                 payload = self._dispatch_tool(tool_name, arguments)
+                serialized = (
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    if compact
+                    else json.dumps(payload, indent=2, ensure_ascii=False)
+                )
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -281,7 +312,7 @@ class LakehouseMcpServer:
                         "content": [
                             {
                                 "type": "text",
-                                "text": json.dumps(payload, indent=2, ensure_ascii=False),
+                                "text": serialized,
                             }
                         ],
                         "isError": False,
@@ -348,35 +379,60 @@ class LakehouseMcpServer:
         config = load_config(target=args.get("path"), config_path=args.get("config_path"))
         statements, file_count = self._load_statements(args, config)
         catalog = build_catalog(statements)
-        dsn = args.get("dsn")
+        dsn = args.get("dsn") or os.environ.get("LH_DOCTOR_DSN")
         explain = bool(args.get("explain", False))
         if explain and not dsn:
-            raise ValueError("`explain=True` requires `dsn`.")
+            raise ValueError("`explain=True` requires `LH_DOCTOR_DSN` or `dsn`.")
         if dsn:
             catalog = merge_catalogs(catalog, fetch_online_catalog(str(dsn)))
         diagnostics = run_audit(statements, catalog, config=config)
         if explain and dsn:
             explain_diags = explain_statements_online(str(dsn), statements)
             diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
+
+        min_sev_raw = str(args.get("min_severity", "INFO")).strip().upper()
+        try:
+            min_sev = Severity(min_sev_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid min_severity '{min_sev_raw}'; expected INFO, WARNING, or CRITICAL."
+            ) from exc
+        min_rank = SEVERITY_ORDER[min_sev]
+        filtered = [d for d in diagnostics if SEVERITY_ORDER[d.severity] <= min_rank]
+
+        max_findings = int(args.get("max_findings", 50))
+        if max_findings > 0:
+            returned = filtered[:max_findings]
+            truncated = len(filtered) > max_findings
+        else:
+            returned = filtered
+            truncated = False
+
         return {
             "summary": {
                 "files_scanned": file_count,
+                "statements_scanned": len(statements),
                 "catalog_tables": len(catalog.tables),
                 "total": len(diagnostics),
+                "returned_count": len(returned),
+                "truncated": truncated,
                 "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
                 "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
                 "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
-                "scorecard": compute_audit_scorecard(diagnostics),
+                "scorecard": compute_audit_scorecard(
+                    diagnostics, statement_count=len(statements)
+                ),
             },
-            "diagnostics": [d.to_dict() for d in diagnostics],
+            "diagnostics": [d.to_dict() for d in returned],
         }
 
     def _tool_inspect_catalog(self, args: dict[str, Any]) -> dict[str, Any]:
         config = load_config(target=args.get("path"), config_path=args.get("config_path"))
         statements, _ = self._load_statements(args, config)
         catalog = build_catalog(statements)
-        if args.get("dsn"):
-            catalog = merge_catalogs(catalog, fetch_online_catalog(str(args["dsn"])))
+        dsn = args.get("dsn") or os.environ.get("LH_DOCTOR_DSN")
+        if dsn:
+            catalog = merge_catalogs(catalog, fetch_online_catalog(str(dsn)))
         return catalog.to_dict()
 
     def _tool_trace_impact(self, args: dict[str, Any]) -> dict[str, Any]:

@@ -17,10 +17,10 @@
 
 ## 核心功能
 
-- **`catalog`**：解析 Doris、StarRocks、Paimon 及 Flink SQL 建表语句，提取字段类型族（含 `DECIMALV3`/`DATEV2`）、主键/分桶/分区键（含 `AUTO PARTITION` / `date_trunc` 表达式分区）与引擎属性；支持通过 `--dsn` 只读拉取线上 FE 缺失的 DDL 补全目录。
-- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}` 与裸 `$var`）及 UTF-8/GB18030/latin-1 编码，运行语法/DDL/DML 审计规则（`LH001`、`LH101`–`LH106`、`LH201`–`LH212`），支持行内豁免注释（`-- lh-doctor: disable=...` / `-- noqa`）、健康分卡（Scorecard）、可选只读 `--dsn ... --explain`（`LE001`）校验及文本/JSON/SARIF 2.1.0 输出。
-- **`lineage` / `impact`**：穿透 CTE、`CREATE VIEW`、`SELECT *` 与 `UNION ALL` 构建 `ODS → DWD → DWS → ADS` 表级与字段级血缘，区分 `DIRECT`/`DERIVED`/`FILTER` 依赖边语义，支持上下游变更影响分析（`--upstream` 快捷溯源），并导出 Mermaid、JSON 或单文件交互式 HTML。
-- **`profile`**：解析 Doris（含 PipelineX `MergedProfile`）与 StarRocks 3.x 慢查询 `Query Profile`（`LP001`–`LP009`），定位实例倾斜、算子等待阻塞、低效 Scan、Hash Join Build/Probe 大小表颠倒、高基数预聚合失效、Broadcast 内存膨胀与磁盘 Spill，支持 `--diff` 调优前后对比、终端火焰图、`--format ai-json` 与单文件 HTML 报告。
+- **`catalog`**：从 Doris、StarRocks、Paimon 与 Flink SQL 建表及 `ALTER TABLE` 语句构建离线目录（字段类型、主/分区/分桶键与引擎属性），可选 `--dsn` 只读拉取 FE 缺失 DDL。
+- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`）与 GBK/UTF-8 文件，运行语法/DDL/DML 静态规则（`LH001`、`LH101`–`LH212`），支持行内豁免注释、归一化健康评分与文本/JSON/SARIF 输出（可选 `--explain` 做 FE 只读验证 `LE001`）。
+- **`lineage` / `impact`**：穿透视图、CTE、`SELECT *` 与 `UNION ALL` 构建表级和字段级血缘（标注 `DIRECT`/`DERIVED`/`FILTER`），支持 `--upstream` 逆向溯源，导出 Mermaid、JSON 或交互式 HTML。
+- **`profile`**：解析 Doris（2.x/3.x/4.x 与传统节点）及 StarRocks Query Profile（`LP001`–`LP009`），定位倾斜、阻塞、错位 Join 与内存/Spill 问题，支持 `--diff` 前后对比、`--format ai-json` 压缩与 HTML 火焰图。
 - **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
 - **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`）与开放标准 Agent Skills。
 
@@ -75,7 +75,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
-Health Score: 9/100 (Grade F)
+Health Score: 8/100 (Grade F)
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id

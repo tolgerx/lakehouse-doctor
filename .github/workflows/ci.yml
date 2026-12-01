@@ -46,3 +46,23 @@ jobs:
           lh-doctor profile examples/profiles/starrocks_3x_skewed.txt
           lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
           printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | lh-doctor mcp
+
+  sqlglot-lower-bound:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package with lower-bound sqlglot 25.34.1
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install "sqlglot==25.34.1"
+
+      - name: Run full test suite on sqlglot 25.34.1
+        run: pytest -v

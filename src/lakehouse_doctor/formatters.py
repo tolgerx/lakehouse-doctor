@@ -41,13 +41,23 @@ def _make_buffer_console(width: int = 100) -> tuple[Console, io.StringIO]:
     return console, buf
 
 
-def compute_audit_scorecard(diagnostics: list[Diagnostic]) -> dict[str, Any]:
+def compute_audit_scorecard(
+    diagnostics: list[Diagnostic],
+    statement_count: int = 0,
+) -> dict[str, Any]:
     """Compute a 0-100 health scorecard and category breakdown from diagnostics."""
     crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
     warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
     info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
 
-    score = max(0, 100 - crit * 15 - warn * 5 - info * 1)
+    penalty = crit * 15 + warn * 5 + info * 1
+    if statement_count > 0:
+        score = max(
+            0,
+            round(100 - min(50, crit * 8) - (penalty / max(1, statement_count)) * 6),
+        )
+    else:
+        score = max(0, 100 - penalty)
     if score >= 90:
         grade = "A"
     elif score >= 75:
@@ -83,13 +93,18 @@ def compute_audit_scorecard(diagnostics: list[Diagnostic]) -> dict[str, Any]:
     }
 
 
-def format_audit_text(diagnostics: list[Diagnostic], file_count: int, table_count: int) -> str:
+def format_audit_text(
+    diagnostics: list[Diagnostic],
+    file_count: int,
+    table_count: int,
+    statement_count: int = 0,
+) -> str:
     """Format audit diagnostics as readable terminal text."""
     console, buf = _make_buffer_console()
     crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
     warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
     info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
-    scorecard = compute_audit_scorecard(diagnostics)
+    scorecard = compute_audit_scorecard(diagnostics, statement_count=statement_count)
 
     console.print(
         f"[bold]Lakehouse Doctor Audit[/bold]  "
@@ -120,7 +135,12 @@ def format_audit_text(diagnostics: list[Diagnostic], file_count: int, table_coun
     return buf.getvalue()
 
 
-def format_audit_json(diagnostics: list[Diagnostic], file_count: int, table_count: int) -> str:
+def format_audit_json(
+    diagnostics: list[Diagnostic],
+    file_count: int,
+    table_count: int,
+    statement_count: int = 0,
+) -> str:
     """Format audit diagnostics as structured JSON."""
     payload: dict[str, Any] = {
         "version": __version__,
@@ -131,7 +151,7 @@ def format_audit_json(diagnostics: list[Diagnostic], file_count: int, table_coun
             "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
             "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
             "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
-            "scorecard": compute_audit_scorecard(diagnostics),
+            "scorecard": compute_audit_scorecard(diagnostics, statement_count=statement_count),
         },
         "diagnostics": [d.to_dict() for d in diagnostics],
     }

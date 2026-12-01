@@ -54,10 +54,31 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
     in_backtick = False
     in_line_comment = False
     in_block_comment = False
+    if_stack: list[bool] = []
 
     while i < n:
         ch = content[i]
         nxt = content[i + 1] if i + 1 < n else ""
+
+        if any(if_stack):
+            if content.startswith("{%", i):
+                end = content.find("%}", i + 2)
+                if end != -1:
+                    raw = content[i : end + 2]
+                    tag_kw_m = re.match(r"^\s*(if|elif|else|endif)\b", content[i + 2 : end], re.IGNORECASE)
+                    if tag_kw_m:
+                        kw = tag_kw_m.group(1).lower()
+                        if kw == "if":
+                            if_stack.append(True)
+                        elif kw == "endif":
+                            if_stack.pop()
+                    out.append(_preserve_newlines(raw, " "))
+                    i = end + 2
+                    continue
+            if ch == "\n":
+                out.append("\n")
+            i += 1
+            continue
 
         if in_line_comment:
             out.append(ch)
@@ -154,6 +175,15 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
             end = content.find("%}", i + 2)
             if end != -1:
                 raw = content[i : end + 2]
+                tag_kw_m = re.match(r"^\s*(if|elif|else|endif)\b", content[i + 2 : end], re.IGNORECASE)
+                if tag_kw_m:
+                    kw = tag_kw_m.group(1).lower()
+                    if kw == "if":
+                        if_stack.append(False)
+                    elif kw in {"elif", "else"} and if_stack:
+                        if_stack[-1] = True
+                    elif kw == "endif" and if_stack:
+                        if_stack.pop()
                 out.append(_preserve_newlines(raw, " "))
                 i = end + 2
                 continue
@@ -236,6 +266,10 @@ _FROM_BARE_PARTITION_RE = re.compile(r"(\b(?:FROM|JOIN)\s+[`\w.]+)\s+PARTITION\s
 _ALTER_DROP_PARTITION_RE = re.compile(r"\bDROP\s+PARTITION\s+(IF\s+EXISTS\s+)?([`\w]+)", re.IGNORECASE)
 _STATEMENT_SET_PREFIX_RE = re.compile(r"^\s*EXECUTE\s+STATEMENT\s+SET\s+BEGIN\b", re.IGNORECASE)
 _REPLACE_TABLE_RE = re.compile(r"^(\s*)REPLACE\s+TABLE\b", re.IGNORECASE)
+_FLINK_WINDOW_TVF_RE = re.compile(
+    r"\bTABLE\s*\(\s*(?:TUMBLE|HOP|CUMULATE)\s*\(\s*TABLE\s+([`\w.]+)\s*,",
+    re.IGNORECASE,
+)
 
 
 def _blank(text: str) -> str:
@@ -328,4 +362,17 @@ def normalize_engine_syntax(sql: str) -> str:
         lambda m: m.group(0) if m.group(2).upper() == "BY" else f"{m.group(1)} PARTITION ({m.group(2)})",
         out,
     )
+
+    # Flink Window TVF: `TABLE(TUMBLE(TABLE orders, DESCRIPTOR(ts), ...))` -> `orders`
+    while True:
+        tvf_m = _FLINK_WINDOW_TVF_RE.search(out)
+        if not tvf_m:
+            break
+        outer_open = out.find("(", tvf_m.start())
+        if outer_open == -1:
+            break
+        _, close_idx = _balanced_paren(out, outer_open)
+        span_nl = out[tvf_m.start() : close_idx + 1].count("\n")
+        rep = tvf_m.group(1) + ("\n" * span_nl)
+        out = out[: tvf_m.start()] + rep + out[close_idx + 1 :]
     return out
