@@ -32,6 +32,14 @@ jobs:
           python -m build
           twine check dist/*
 
+      - name: Smoke test built wheel
+        run: |
+          python -m venv /tmp/smoke-venv
+          /tmp/smoke-venv/bin/pip install dist/*.whl
+          /tmp/smoke-venv/bin/lh-doctor --version
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | /tmp/smoke-venv/bin/lh-doctor mcp > /tmp/mcp-smoke.out
+          grep -q '"audit_sql"' /tmp/mcp-smoke.out
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -24,6 +24,12 @@
 - **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
 - **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`）与开放标准 Agent Skills。
 
+### 适用边界与接入建议
+
+- **离线前提**：类型检查（`LH203`/`LH211`）、列存在性（`LH210`）与分区审计（`LH202`）依赖仓库内已包含对应建表 DDL（或 `--dsn` 只读拉取）；缺少 DDL 时不会瞎报，未命中明细均可在 `coverage.missing_tables` / `ambiguous_tables` 中核对。
+- **近似兼容与模板展开**：对 Flink/Paimon 方言回退、调度宏占位与 Jinja 条件首分支展开属于静态近似（会在 `coverage.parsed_normalized` 标出），涉及复杂水位线/窗口语义或实际分区裁剪仍应配合 `--explain` 或真实引擎校验。
+- **渐进落地**：建议新仓库先用 `lh-doctor audit ./sql --fail-on none` 跑报告模式观察基线，再在明确规则集下接入 PR 门禁。
+
 ---
 
 ## 快速上手

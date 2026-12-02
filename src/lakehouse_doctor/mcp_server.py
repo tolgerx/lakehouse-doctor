@@ -18,7 +18,7 @@ from .models import SEVERITY_ORDER, Severity
 from .online import explain_statements_online, fetch_online_catalog, merge_catalogs
 from .parser import discover_sql_files, parse_sql_files, parse_sql_text
 from .profile_analyzer import analyze_profile, diff_profiles
-from .rules import finalize_diagnostics, run_audit
+from .rules import finalize_diagnostics, run_audit_with_report
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
@@ -215,6 +215,11 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Raw tuned Query Profile text.",
                 },
+                "compact": {
+                    "type": "boolean",
+                    "description": "Return token-compressed diff summary JSON under output budget (default: true).",
+                    "default": True,
+                },
                 "config_path": {
                     "type": "string",
                     "description": "Optional path to `.lh-doctor.toml`.",
@@ -385,7 +390,9 @@ class LakehouseMcpServer:
             raise ValueError("`explain=True` requires `LH_DOCTOR_DSN` or `dsn`.")
         if dsn:
             catalog = merge_catalogs(catalog, fetch_online_catalog(str(dsn)))
-        diagnostics = run_audit(statements, catalog, config=config)
+        diagnostics, coverage = run_audit_with_report(
+            statements, catalog, config=config, file_count=file_count
+        )
         if explain and dsn:
             explain_diags = explain_statements_online(str(dsn), statements)
             diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
@@ -423,6 +430,7 @@ class LakehouseMcpServer:
                     diagnostics, statement_count=len(statements)
                 ),
             },
+            "coverage": coverage.to_dict(),
             "diagnostics": [d.to_dict() for d in returned],
         }
 
@@ -507,7 +515,9 @@ class LakehouseMcpServer:
         else:
             raise ValueError("Either `after_file_path` or `after_profile_text` must be provided.")
 
-        return diff_profiles(before_text, after_text, config=config).to_dict()
+        diff_report = diff_profiles(before_text, after_text, config=config)
+        compact = args.get("compact", True)
+        return diff_report.to_ai_summary_dict() if compact else diff_report.to_dict()
 
     def _tool_generate_dqc(self, args: dict[str, Any]) -> dict[str, Any]:
         path = args.get("path")

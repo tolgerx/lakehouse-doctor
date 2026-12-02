@@ -16,17 +16,19 @@ from .models import (
     LineageGraph,
     ParsedStatement,
     TableEdge,
+    format_table_ref,
     infer_layer,
 )
 
 # Output column entry: (output_col_name, [(source_table, source_col, edge_type), ...], transform_sql)
 _SourceRef = tuple[str, str, str]
 _ProjectedCol = tuple[str, list[_SourceRef], str]
+_UNRESOLVED_STAR = "<unresolved_star>"
 
 
 def _canonical_table_name(tbl: exp.Table, catalog: Catalog) -> str:
-    raw = f"{tbl.db}.{tbl.name}" if tbl.db else tbl.name
-    schema = catalog.get(raw) or catalog.get(tbl.name)
+    raw = format_table_ref(tbl)
+    schema = catalog.get(raw)
     return schema.full_name if schema else raw
 
 
@@ -96,6 +98,8 @@ def _lookup_virtual_column(
         return None
     target = col_name.lower()
     for c in cols:
+        if c == "*":
+            continue
         if c.lower() == target:
             return c
     return None
@@ -213,15 +217,24 @@ def _resolve_scope_outputs(
         if is_bare_star or is_qual_star:
             qualifier = proj.table.lower() if is_qual_star and proj.table else ""
             target_keys = [qualifier] if qualifier else list(scope.sources.keys())
+            if not target_keys:
+                results.append(("*", [], _UNRESOLVED_STAR))
             for raw_k in target_keys:
                 k = raw_k.lower()
                 if k in sub_outputs:
-                    for col_name, srcs, _ in sub_outputs[k]:
-                        results.append((col_name, list(srcs), f"{raw_k}.{col_name}"))
+                    outs = sub_outputs[k]
+                    if not outs:
+                        results.append(("*", [], _UNRESOLVED_STAR))
+                    else:
+                        for col_name, srcs, tx in outs:
+                            if tx == _UNRESOLVED_STAR:
+                                results.append(("*", [], _UNRESOLVED_STAR))
+                            else:
+                                results.append((col_name, list(srcs), f"{raw_k}.{col_name}"))
                 elif k in table_sources:
                     tbl_name = table_sources[k]
                     schema = catalog.get(tbl_name)
-                    if schema:
+                    if schema and schema.columns:
                         for col_name in schema.columns:
                             results.append(
                                 (
@@ -231,14 +244,25 @@ def _resolve_scope_outputs(
                                 )
                             )
                     elif virtual_columns and tbl_name.lower() in virtual_columns:
-                        for col_name in virtual_columns[tbl_name.lower()]:
-                            results.append(
-                                (
-                                    col_name,
-                                    [(tbl_name, col_name, "DIRECT")],
-                                    f"{tbl_name}.{col_name}",
-                                )
-                            )
+                        vcols = virtual_columns[tbl_name.lower()]
+                        if not vcols:
+                            results.append(("*", [], _UNRESOLVED_STAR))
+                        else:
+                            for col_name in vcols:
+                                if col_name == "*":
+                                    results.append(("*", [], _UNRESOLVED_STAR))
+                                else:
+                                    results.append(
+                                        (
+                                            col_name,
+                                            [(tbl_name, col_name, "DIRECT")],
+                                            f"{tbl_name}.{col_name}",
+                                        )
+                                    )
+                    else:
+                        results.append(("*", [], _UNRESOLVED_STAR))
+                else:
+                    results.append(("*", [], _UNRESOLVED_STAR))
             continue
 
         out_name = proj.alias or (proj.name if isinstance(proj, exp.Column) else "")
@@ -389,9 +413,10 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
             view_set.add(target_table)
         extracted_stmts.append((stmt, target_table, target_cols, query_expr))
 
-    # Pass 1: resolve virtual schemas for CREATE VIEW / CTAS / temp tables (for SELECT * expansion)
+    # Pass 1: resolve virtual schemas to fixpoint for CREATE VIEW / CTAS / temp tables
     virtual_columns: dict[str, list[str]] = {}
-    for _ in range(3):
+    max_passes = max(len(extracted_stmts) + 1, 16)
+    for _ in range(max_passes):
         changed = False
         for _, target_table, target_cols, query_expr in extracted_stmts:
             if catalog.get(target_table) is not None:
@@ -402,10 +427,18 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
             projected = _resolve_scope_outputs(root_scope, catalog, virtual_columns)
             if not projected:
                 continue
-            cols = [
-                target_cols[idx] if (target_cols and idx < len(target_cols)) else out_name
-                for idx, (out_name, _, _) in enumerate(projected)
-            ]
+            cols: list[str] = []
+            stop_pos = False
+            for idx, (out_name, _, tx_sql) in enumerate(projected):
+                if tx_sql == _UNRESOLVED_STAR:
+                    cols.append("*")
+                    if target_cols:
+                        stop_pos = True
+                    continue
+                if target_cols and not stop_pos and idx < len(target_cols):
+                    cols.append(target_cols[idx])
+                else:
+                    cols.append(out_name)
             if cols and virtual_columns.get(target_table.lower()) != cols:
                 virtual_columns[target_table.lower()] = cols
                 changed = True
@@ -430,6 +463,11 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         projected = _resolve_scope_outputs(root_scope, catalog, virtual_columns)
         projected_source_keys: set[tuple[str, str]] = set()
         for idx, (out_name, srcs, tx_sql) in enumerate(projected):
+            if tx_sql == _UNRESOLVED_STAR:
+                if target_cols:
+                    # Unknown `*` makes all subsequent positional offsets unreliable
+                    break
+                continue
             dest_col = target_cols[idx] if (target_cols and idx < len(target_cols)) else out_name
             for src_tbl, src_col, edge_type in srcs:
                 if src_tbl == target_table:
@@ -489,10 +527,15 @@ def analyze_impact(
 ) -> ImpactResult:
     """Perform BFS impact analysis at table level or column level."""
     resolved_table = target_table
-    for tbl in graph.tables:
-        if tbl.lower() == target_table.lower() or tbl.split(".")[-1].lower() == target_table.lower():
-            resolved_table = tbl
-            break
+    exact = [tbl for tbl in graph.tables if tbl.lower() == target_table.lower()]
+    if exact:
+        resolved_table = exact[0]
+    elif "." not in target_table:
+        bare_matches = [
+            tbl for tbl in graph.tables if tbl.split(".")[-1].lower() == target_table.lower()
+        ]
+        if len(bare_matches) == 1:
+            resolved_table = bare_matches[0]
 
     if target_column:
         return _analyze_column_impact(graph, resolved_table, target_column, direction)

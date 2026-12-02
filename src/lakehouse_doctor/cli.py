@@ -36,7 +36,7 @@ from .online import (
 from .parser import discover_sql_files, parse_sql_files
 from .profile_analyzer import analyze_profile, diff_profiles
 from .profile_html import render_profile_html
-from .rules import finalize_diagnostics, run_audit
+from .rules import finalize_diagnostics, run_audit_with_report
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -244,7 +244,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             after_text = after_path.read_text(encoding="utf-8")
             diff_report = diff_profiles(profile_text, after_text, config=config)
-            if args.format in {"json", "ai-json"}:
+            if args.format == "ai-json":
+                output = json.dumps(
+                    diff_report.to_ai_summary_dict(), ensure_ascii=False, separators=(",", ":")
+                )
+            elif args.format == "json":
                 output = json.dumps(diff_report.to_dict(), indent=2, ensure_ascii=False)
             else:
                 output = format_profile_diff_text(diff_report)
@@ -254,7 +258,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.format == "json":
             output = json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
         elif args.format == "ai-json":
-            output = json.dumps(report.to_ai_summary_dict(), indent=2, ensure_ascii=False)
+            output = json.dumps(
+                report.to_ai_summary_dict(), ensure_ascii=False, separators=(",", ":")
+            )
         elif args.format == "html":
             output = render_profile_html(report)
         else:
@@ -304,7 +310,9 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 2
 
-        diagnostics = run_audit(statements, catalog, config=config)
+        diagnostics, coverage = run_audit_with_report(
+            statements, catalog, config=config, file_count=len(files)
+        )
         if args.explain and dsn:
             try:
                 explain_diags = explain_statements_online(dsn, statements)
@@ -318,13 +326,21 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.format == "json":
             output = format_audit_json(
-                diagnostics, len(files), len(catalog.tables), statement_count=len(statements)
+                diagnostics,
+                len(files),
+                len(catalog.tables),
+                statement_count=len(statements),
+                coverage=coverage,
             )
         elif args.format == "sarif":
-            output = format_audit_sarif(diagnostics)
+            output = format_audit_sarif(diagnostics, coverage=coverage)
         else:
             output = format_audit_text(
-                diagnostics, len(files), len(catalog.tables), statement_count=len(statements)
+                diagnostics,
+                len(files),
+                len(catalog.tables),
+                statement_count=len(statements),
+                coverage=coverage,
             )
         _write_output(output, None)
 

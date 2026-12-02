@@ -274,11 +274,12 @@ def parse_statement(
     if end_line is None:
         end_line = start_line + sql.count("\n")
 
-    sanitized_sql, _ = preprocess_sql_templates(sql)
+    sanitized_sql, tmpl_hits = preprocess_sql_templates(sql)
     sanitized_sql = strip_non_hint_comments(sanitized_sql)
     candidates = _dialect_candidates(sanitized_sql, dialect)
     expr, used_dialect, last_error = _parse_with_dialects(sanitized_sql, candidates)
 
+    used_syntax_normalization = False
     needs_rescue = expr is None or isinstance(expr, exp.Command)
     if needs_rescue:
         normalized_sql = normalize_engine_syntax(sanitized_sql)
@@ -288,6 +289,7 @@ def parse_statement(
             )
             if n_expr is not None and not isinstance(n_expr, exp.Command):
                 expr, used_dialect = n_expr, n_dialect
+                used_syntax_normalization = True
             elif expr is None and n_error:
                 last_error = n_error
 
@@ -299,6 +301,8 @@ def parse_statement(
         end_line=end_line,
         dialect=used_dialect,
         parse_error=last_error if expr is None else None,
+        used_template_preprocessing=bool(tmpl_hits),
+        used_syntax_normalization=used_syntax_normalization,
     )
 
 

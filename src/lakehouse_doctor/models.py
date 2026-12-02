@@ -66,6 +66,12 @@ def normalize_type_family(raw_type: str) -> str:
     return "UNKNOWN"
 
 
+def format_table_ref(tbl: exp.Table) -> str:
+    """Format an `exp.Table` preserving catalog, db, and table segments when present."""
+    parts = [p for p in (tbl.catalog, tbl.db, tbl.name) if p]
+    return ".".join(parts)
+
+
 def infer_layer(table_name: str) -> str:
     """Infer warehouse layer (ODS/DWD/DIM/DWS/ADS/OTHER) from table name or database prefix."""
     layers = (
@@ -126,14 +132,15 @@ class TableSchema:
     source_file: str = ""
     start_line: int = 1
     raw_sql: str = ""
+    catalog_name: str | None = None
 
     @property
     def full_name(self) -> str:
-        return f"{self.database}.{self.name}" if self.database else self.name
+        return ".".join(p for p in (self.catalog_name, self.database, self.name) if p)
 
     @property
     def layer(self) -> str:
-        return infer_layer(self.name)
+        return infer_layer(self.full_name)
 
     def get_column(self, col_name: str) -> ColumnInfo | None:
         key = col_name.strip("`\" ").lower()
@@ -145,6 +152,7 @@ class TableSchema:
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
+            "catalog_name": self.catalog_name,
             "database": self.database,
             "full_name": self.full_name,
             "layer": self.layer,
@@ -171,17 +179,66 @@ class Catalog:
     def add(self, schema: TableSchema) -> None:
         self.tables[schema.full_name.lower()] = schema
 
-    def get(self, table_name: str) -> TableSchema | None:
-        key = table_name.strip("`\" ").lower()
+    def resolve(self, table_name: str) -> tuple[TableSchema | None, str, list[str]]:
+        """Resolve `table_name` cleanly; return `(schema, status, candidates)`.
+
+        Status is one of `'exact'`, `'ambiguous'`, or `'missing'`. Qualified lookups (`db.tbl` or
+        `cat.db.tbl`) never silently fall back to an unrelated database or catalog.
+        """
+        parts = [p.strip("`\"' ").lower() for p in table_name.split(".") if p.strip("`\"' ")]
+        if not parts:
+            return None, "missing", []
+
+        key = ".".join(parts)
         if key in self.tables:
-            return self.tables[key]
-        bare = key.split(".")[-1]
-        if bare in self.tables:
-            return self.tables[bare]
-        for full_key, schema in self.tables.items():
-            if full_key.split(".")[-1] == bare:
-                return schema
-        return None
+            schema = self.tables[key]
+            return schema, "exact", [schema.full_name]
+
+        # Strip template placeholder segments (`__lh_var__` from `${db}.tbl`) before matching
+        real_parts = [p for p in parts if p != "__lh_var__"]
+        if not real_parts:
+            return None, "missing", []
+
+        if len(real_parts) >= 3:
+            real_key = ".".join(real_parts)
+            if real_key in self.tables:
+                schema = self.tables[real_key]
+                return schema, "exact", [schema.full_name]
+            return None, "missing", []
+
+        if len(real_parts) == 2:
+            db_part, tbl_part = real_parts
+            matches = [
+                s
+                for s in self.tables.values()
+                if s.database and s.database.lower() == db_part and s.name.lower() == tbl_part
+            ]
+            if not matches and "__lh_var__" in parts:
+                matches = [s for s in self.tables.values() if s.name.lower() == tbl_part]
+            if not matches:
+                # Only match unscoped (schema-less) DDLs when no explicit-db DDL conflicts (e.g. `USE db` / dbt `source()`)
+                explicit_scoped = [
+                    s for s in self.tables.values() if s.name.lower() == tbl_part and (s.database or s.catalog_name)
+                ]
+                if not explicit_scoped:
+                    matches = [
+                        s
+                        for s in self.tables.values()
+                        if not s.database and not s.catalog_name and s.name.lower() == tbl_part
+                    ]
+        else:
+            tbl_part = real_parts[0]
+            matches = [s for s in self.tables.values() if s.name.lower() == tbl_part]
+
+        if len(matches) == 1:
+            return matches[0], "exact", [matches[0].full_name]
+        if len(matches) > 1:
+            return None, "ambiguous", sorted(m.full_name for m in matches)
+        return None, "missing", []
+
+    def get(self, table_name: str) -> TableSchema | None:
+        schema, _, _ = self.resolve(table_name)
+        return schema
 
     def all_tables(self) -> list[TableSchema]:
         return sorted(self.tables.values(), key=lambda t: (t.source_file, t.start_line, t.name))
@@ -207,6 +264,53 @@ class ParsedStatement:
     suppressions: Any = None
     _ddl_cache_sql: str | None = None
     _ddl_cache_val: Any = None
+    used_template_preprocessing: bool = False
+    used_syntax_normalization: bool = False
+
+
+@dataclass(slots=True)
+class AuditCoverage:
+    """Completeness and trust metadata for a static SQL audit run."""
+
+    files_scanned: int = 0
+    statements_total: int = 0
+    parsed_clean: int = 0
+    parsed_normalized: int = 0
+    templated_statements: int = 0
+    parse_errors: int = 0
+    catalog_tables: int = 0
+    missing_tables: list[str] = field(default_factory=list)
+    ambiguous_tables: list[str] = field(default_factory=list)
+    suppressed_count: int = 0
+    suppressed_by_rule: dict[str, int] = field(default_factory=dict)
+    suppressed_findings: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def complete(self) -> bool:
+        return (
+            self.parse_errors == 0
+            and self.parsed_normalized == 0
+            and not self.missing_tables
+            and not self.ambiguous_tables
+            and self.suppressed_count == 0
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "complete": self.complete,
+            "files_scanned": self.files_scanned,
+            "statements_total": self.statements_total,
+            "parsed_clean": self.parsed_clean,
+            "parsed_normalized": self.parsed_normalized,
+            "templated_statements": self.templated_statements,
+            "parse_errors": self.parse_errors,
+            "catalog_tables": self.catalog_tables,
+            "missing_tables": self.missing_tables,
+            "ambiguous_tables": self.ambiguous_tables,
+            "suppressed_count": self.suppressed_count,
+            "suppressed_by_rule": self.suppressed_by_rule,
+            "suppressed_findings": self.suppressed_findings,
+        }
 
 
 @dataclass(slots=True)
@@ -452,6 +556,22 @@ class ProfileFinding:
         }
 
 
+def _truncate_str(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
+
+
+def _compact_json_len(obj: Any) -> int:
+    import json
+
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
 @dataclass(slots=True)
 class ProfileReport:
     """Parsed and diagnosed Doris / StarRocks Query Profile report."""
@@ -464,6 +584,25 @@ class ProfileReport:
     operators: list[OperatorNode] = field(default_factory=list)
     findings: list[ProfileFinding] = field(default_factory=list)
     raw_char_count: int = 0
+    recognized_format: bool = False
+    metric_lines_total: int = 0
+    metric_lines_parsed: int = 0
+    parse_warnings: list[str] = field(default_factory=list)
+
+    def coverage_dict(self) -> dict[str, Any]:
+        ratio = (
+            round(self.metric_lines_parsed / self.metric_lines_total, 4)
+            if self.metric_lines_total > 0
+            else (1.0 if self.operators else 0.0)
+        )
+        return {
+            "recognized_format": self.recognized_format,
+            "operator_count": len(self.operators),
+            "metric_lines_parsed": self.metric_lines_parsed,
+            "metric_lines_total": self.metric_lines_total,
+            "metric_coverage_ratio": ratio,
+            "warnings": list(self.parse_warnings),
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -474,59 +613,124 @@ class ProfileReport:
             "sql_statement": self.sql_statement,
             "operator_count": len(self.operators),
             "finding_count": len(self.findings),
+            "coverage": self.coverage_dict(),
             "findings": [f.to_dict() for f in self.findings],
             "operators": [op.to_dict() for op in self.operators],
         }
 
-    def to_ai_summary_dict(self) -> dict[str, Any]:
-        """Return a token-compressed structured summary tailored for LLM / AI Agents."""
-        import json
-
+    def to_ai_summary_dict(self, max_chars: int | None = None) -> dict[str, Any]:
+        """Return a token-compressed structured summary tailored for LLM / AI Agents under a hard char budget."""
+        budget = (
+            max_chars
+            if max_chars is not None
+            else (min(3600, max(900, int(self.raw_char_count * 0.88))) if self.raw_char_count > 0 else 3600)
+        )
         top_ops = sorted(
             self.operators,
             key=lambda o: (o.exec_time_ms.max_val or o.exec_time_ms.avg_val or 0.0),
             reverse=True,
         )[:5]
+
+        def _compact_op(op: OperatorNode) -> dict[str, Any]:
+            entry: dict[str, Any] = {
+                "name": op.name,
+                "id": op.operator_id,
+                "fragment": op.fragment,
+                "max_ms": op.exec_time_ms.max_val,
+                "avg_ms": op.exec_time_ms.avg_val,
+                "share_pct": round(op.time_share_pct, 2),
+                "skew": round(op.time_skew_ratio, 2),
+            }
+            if op.row_skew_ratio > 1.0:
+                entry["row_skew"] = round(op.row_skew_ratio, 2)
+            if op.distribution:
+                entry["dist"] = op.distribution
+            if op.table_name:
+                entry["table"] = op.table_name
+            if op.peak_mem_bytes.max_val is not None:
+                entry["peak_mem"] = op.peak_mem_bytes.max_val
+            if op.scan_selectivity is not None:
+                entry["sel"] = round(op.scan_selectivity, 4)
+            return entry
+
+        findings_by_rule: dict[str, int] = {}
+        for f in self.findings:
+            findings_by_rule[f.rule_id] = findings_by_rule.get(f.rule_id, 0) + 1
+
+        compact_findings = [
+            {
+                "rule_id": f.rule_id,
+                "severity": f.severity.value,
+                "operator": f.operator,
+                "fragment": f.fragment,
+                "message": _truncate_str(f.message, 80),
+                "suggestion": _truncate_str(f.suggestion, 80),
+            }
+            for f in self.findings
+        ]
+
         payload: dict[str, Any] = {
             "query_id": self.query_id,
             "engine": self.engine,
             "total_time_ms": round(self.total_time_ms, 2),
             "execution_time_ms": round(self.execution_time_ms, 2),
-            "sql_statement": self.sql_statement,
-            "findings": [f.to_dict() for f in self.findings],
-            "top_bottleneck_operators": [
-                {
-                    "name": op.name,
-                    "operator_id": op.operator_id,
-                    "fragment": op.fragment,
-                    "distribution": op.distribution,
-                    "table_name": op.table_name,
-                    "max_time_ms": op.exec_time_ms.max_val,
-                    "avg_time_ms": op.exec_time_ms.avg_val,
-                    "time_share_pct": round(op.time_share_pct, 2),
-                    "time_skew_ratio": round(op.time_skew_ratio, 2),
-                    "row_skew_ratio": round(op.row_skew_ratio, 2),
-                    "peak_mem_max_bytes": op.peak_mem_bytes.max_val,
-                    "scan_selectivity": (
-                        round(op.scan_selectivity, 4)
-                        if op.scan_selectivity is not None
-                        else None
-                    ),
-                }
-                for op in top_ops
-            ],
+            "sql_statement": _truncate_str(self.sql_statement, 140),
+            "coverage": {
+                "recognized": self.recognized_format,
+                "operators": len(self.operators),
+                "metric_ratio": self.coverage_dict()["metric_coverage_ratio"],
+                "warnings": list(self.parse_warnings),
+            },
+            "total_findings": len(self.findings),
+            "findings_by_rule": findings_by_rule,
+            "findings": compact_findings,
+            "top_bottleneck_operators": [_compact_op(op) for op in top_ops],
         }
-        compact_len = len(json.dumps(payload, ensure_ascii=False))
-        compression_ratio = (
+
+        truncated = len(self.sql_statement) > 140
+
+        def _measure_with_stats(data: dict[str, Any], is_trunc: bool) -> int:
+            data["compression_stats"] = {
+                "raw_chars": self.raw_char_count,
+                "summary_chars": 0,
+                "output_budget_chars": budget,
+                "truncated": is_trunc,
+                "compression_ratio": 0.0,
+            }
+            return _compact_json_len(data)
+
+        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
+            truncated = True
+            for item in payload["findings"]:
+                item.pop("suggestion", None)
+                item["message"] = _truncate_str(item.get("message", ""), 50)
+            payload["sql_statement"] = _truncate_str(self.sql_statement, 64)
+
+        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
+            for item in payload["findings"]:
+                item.pop("message", None)
+            payload["sql_statement"] = ""
+
+        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
+            while payload["findings"] and _measure_with_stats(payload, True) > budget:
+                payload["findings"].pop()
+
+        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
+            while (
+                len(payload["top_bottleneck_operators"]) > 1
+                and _measure_with_stats(payload, True) > budget
+            ):
+                payload["top_bottleneck_operators"].pop()
+
+        # Finalize exact summary_chars & compression_ratio
+        _measure_with_stats(payload, truncated)
+        compact_len = _compact_json_len(payload)
+        payload["compression_stats"]["summary_chars"] = compact_len
+        payload["compression_stats"]["compression_ratio"] = (
             round(1.0 - (compact_len / self.raw_char_count), 4)
             if self.raw_char_count > 0
             else 0.0
         )
-        payload["compression_stats"] = {
-            "raw_chars": self.raw_char_count,
-            "summary_chars": compact_len,
-            "compression_ratio": compression_ratio,
-        }
         return payload
 
 
@@ -538,6 +742,7 @@ class OperatorDiff:
     name: str
     operator_id: str
     fragment: str
+    table_name: str = ""
     before_ms: float | None = None
     after_ms: float | None = None
     delta_ms: float | None = None
@@ -554,6 +759,7 @@ class OperatorDiff:
             "name": self.name,
             "operator_id": self.operator_id,
             "fragment": self.fragment,
+            "table_name": self.table_name,
             "before_ms": round(self.before_ms, 2) if self.before_ms is not None else None,
             "after_ms": round(self.after_ms, 2) if self.after_ms is not None else None,
             "delta_ms": round(self.delta_ms, 2) if self.delta_ms is not None else None,
@@ -577,6 +783,10 @@ class ProfileDiffReport:
     after_total_ms: float = 0.0
     delta_total_ms: float = 0.0
     speedup_ratio: float | None = None
+    comparable: bool = True
+    comparability_warnings: list[str] = field(default_factory=list)
+    before_coverage: dict[str, Any] = field(default_factory=dict)
+    after_coverage: dict[str, Any] = field(default_factory=dict)
     resolved_findings: list[ProfileFinding] = field(default_factory=list)
     new_findings: list[ProfileFinding] = field(default_factory=list)
     persisting_findings: list[ProfileFinding] = field(default_factory=list)
@@ -587,6 +797,10 @@ class ProfileDiffReport:
             "before_query_id": self.before_query_id,
             "after_query_id": self.after_query_id,
             "engine": self.engine,
+            "comparable": self.comparable,
+            "comparability_warnings": self.comparability_warnings,
+            "before_coverage": self.before_coverage,
+            "after_coverage": self.after_coverage,
             "before_total_ms": round(self.before_total_ms, 2),
             "after_total_ms": round(self.after_total_ms, 2),
             "delta_total_ms": round(self.delta_total_ms, 2),
@@ -596,6 +810,81 @@ class ProfileDiffReport:
             "persisting_findings": [f.to_dict() for f in self.persisting_findings],
             "operator_diffs": [d.to_dict() for d in self.operator_diffs],
         }
+
+    def to_ai_summary_dict(self, max_chars: int = 4000) -> dict[str, Any]:
+        """Return a token-compressed before/after diff summary under a hard char budget."""
+
+        def _compact_finding(f: ProfileFinding) -> dict[str, Any]:
+            return {
+                "rule_id": f.rule_id,
+                "severity": f.severity.value,
+                "operator": f.operator,
+                "fragment": f.fragment,
+            }
+
+        top_diffs = sorted(
+            self.operator_diffs,
+            key=lambda d: abs(d.delta_ms) if d.delta_ms is not None else (d.after_ms or d.before_ms or 0.0),
+            reverse=True,
+        )[:8]
+
+        def _compact_op_diff(d: OperatorDiff) -> dict[str, Any]:
+            item: dict[str, Any] = {
+                "key": d.key,
+                "status": d.status,
+                "before_ms": round(d.before_ms, 2) if d.before_ms is not None else None,
+                "after_ms": round(d.after_ms, 2) if d.after_ms is not None else None,
+                "delta_ms": round(d.delta_ms, 2) if d.delta_ms is not None else None,
+            }
+            if d.delta_pct is not None:
+                item["delta_pct"] = round(d.delta_pct, 2)
+            if d.table_name:
+                item["table"] = d.table_name
+            return item
+
+        payload: dict[str, Any] = {
+            "comparable": self.comparable,
+            "comparability_warnings": list(self.comparability_warnings),
+            "before_query_id": self.before_query_id,
+            "after_query_id": self.after_query_id,
+            "engine": self.engine,
+            "before_total_ms": round(self.before_total_ms, 2),
+            "after_total_ms": round(self.after_total_ms, 2),
+            "delta_total_ms": round(self.delta_total_ms, 2),
+            "speedup_ratio": round(self.speedup_ratio, 2) if self.speedup_ratio is not None else None,
+            "findings_summary": {
+                "resolved": len(self.resolved_findings),
+                "new": len(self.new_findings),
+                "persisting": len(self.persisting_findings),
+            },
+            "resolved_findings": [_compact_finding(f) for f in self.resolved_findings],
+            "new_findings": [_compact_finding(f) for f in self.new_findings],
+            "persisting_findings": [_compact_finding(f) for f in self.persisting_findings],
+            "total_operator_diffs": len(self.operator_diffs),
+            "operator_diffs": [_compact_op_diff(d) for d in top_diffs],
+            "output_budget_chars": max_chars,
+            "truncated": len(self.operator_diffs) > len(top_diffs),
+        }
+
+        if max_chars > 0 and _compact_json_len(payload) > max_chars:
+            payload["truncated"] = True
+            while (
+                payload["persisting_findings"] or payload["new_findings"] or payload["resolved_findings"]
+            ) and _compact_json_len(payload) > max_chars:
+                if payload["persisting_findings"]:
+                    payload["persisting_findings"].pop()
+                elif payload["resolved_findings"]:
+                    payload["resolved_findings"].pop()
+                elif payload["new_findings"]:
+                    payload["new_findings"].pop()
+            while payload["operator_diffs"] and _compact_json_len(payload) > max_chars:
+                payload["operator_diffs"].pop()
+            if _compact_json_len(payload) > max_chars and payload["comparability_warnings"]:
+                payload["comparability_warnings"] = [
+                    _truncate_str(w, 60) for w in payload["comparability_warnings"]
+                ]
+
+        return payload
 
 
 @dataclass(slots=True)

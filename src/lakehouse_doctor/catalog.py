@@ -183,11 +183,12 @@ def _partition_spec(text: str) -> list[tuple[str, str | None]]:
     return spec
 
 
-def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
-    """Extract content inside balanced `(...)` starting at `open_idx`."""
+def _extract_balanced_parens_checked(text: str, open_idx: int) -> tuple[str, int, bool]:
+    """Extract content inside `(...)` starting at `open_idx`; return `(inner, close_idx, closed_ok)`."""
     depth = 0
     in_single = False
     in_double = False
+    in_backtick = False
     n = len(text)
     i = open_idx
     while i < n:
@@ -212,18 +213,74 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
                 in_double = False
             i += 1
             continue
+        if in_backtick:
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
         if ch == "'":
             in_single = True
         elif ch == '"':
             in_double = True
+        elif ch == "`":
+            in_backtick = True
         elif ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return text[open_idx + 1 : i], i
+                return text[open_idx + 1 : i], i, True
         i += 1
-    return text[open_idx + 1 :], n - 1
+    return text[open_idx + 1 :], n - 1, False
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
+    """Extract content inside balanced `(...)` starting at `open_idx`."""
+    inner, close_idx, _ = _extract_balanced_parens_checked(text, open_idx)
+    return inner, close_idx
+
+
+def _has_balanced_parens(text: str) -> bool:
+    """Return True if all parentheses in `text` (outside quotes) are balanced."""
+    depth = 0
+    in_single = in_double = in_backtick = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_single:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == "'" and nxt == "'":
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == "\\" and nxt:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        elif in_backtick:
+            if ch == "`":
+                in_backtick = False
+        elif ch == "'":
+            in_single = True
+        elif ch == '"':
+            in_double = True
+        elif ch == "`":
+            in_backtick = True
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+        i += 1
+    return depth == 0
 
 
 def _split_top_level_commas(text: str) -> list[str]:
@@ -483,6 +540,7 @@ def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
         return None
 
     parts = _split_dotted_name(header_match.group(1))
+    catalog_name = parts[-3] if len(parts) >= 3 else None
     database = parts[-2] if len(parts) >= 2 else None
     table_name = parts[-1]
     if not _IDENT_RE.fullmatch(table_name):
@@ -499,12 +557,17 @@ def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
         # Ensure nothing like AS SELECT precedes the first '('
         between = clean[after_header_idx:open_paren_idx].strip()
         if not between or between.upper().startswith("LIKE"):
-            body, close_idx = _extract_balanced_parens(clean, open_paren_idx)
+            body, close_idx, closed_ok = _extract_balanced_parens_checked(clean, open_paren_idx)
+            if not closed_ok:
+                return None
             columns = _parse_columns_from_body(body)
             after_cols_sql = clean[close_idx + 1 :]
 
     if not columns:
         columns = _extract_columns_from_ast(stmt.expression)
+
+    if not columns and stmt.expression is None and not re.search(r"\bLIKE\b", clean[after_header_idx:], re.IGNORECASE):
+        return None
 
     # Properties from both PROPERTIES (...) and WITH (...)
     properties: dict[str, str] = {}
@@ -592,6 +655,7 @@ def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
         source_file=stmt.file_path,
         start_line=stmt.start_line,
         raw_sql=stmt.sql,
+        catalog_name=catalog_name,
     )
 
 
@@ -608,8 +672,13 @@ def is_create_table_statement(stmt: ParsedStatement) -> bool:
     open_idx = clean.find("(", header_match.end())
     if open_idx == -1:
         return False
-    body, _ = _extract_balanced_parens(clean, open_idx)
-    return bool(_parse_columns_from_body(body))
+    between = clean[header_match.end():open_idx].strip()
+    if between and not between.upper().startswith("LIKE"):
+        return False
+    if not _has_balanced_parens(clean):
+        return False
+    body, _, closed_ok = _extract_balanced_parens_checked(clean, open_idx)
+    return closed_ok and bool(_parse_columns_from_body(body))
 
 
 _ALTER_TABLE_RE = re.compile(
@@ -646,6 +715,17 @@ def _find_col_key(columns: dict[str, ColumnInfo], target_col: str) -> str | None
     return None
 
 
+def _sync_metadata_col_lists(schema: TableSchema, old_col: str, new_col: str | None) -> None:
+    """Drop or rename `old_col` across `key_columns`, `partition_columns`, and `bucket_columns`."""
+    old_low = old_col.lower()
+    for attr in ("key_columns", "partition_columns", "bucket_columns"):
+        cols = getattr(schema, attr)
+        if new_col is None:
+            setattr(schema, attr, [c for c in cols if c.lower() != old_low])
+        else:
+            setattr(schema, attr, [new_col if c.lower() == old_low else c for c in cols])
+
+
 def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
     """Apply `ALTER TABLE ADD/DROP/RENAME/MODIFY COLUMN` mutations to an existing `Catalog` table."""
     clean = _blank_sql_comments(stmt.sql)
@@ -655,7 +735,7 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
 
     parts = _split_dotted_name(match.group(1))
     full_ref = ".".join(parts)
-    schema = catalog.get(full_ref) or catalog.get(parts[-1])
+    schema = catalog.get(full_ref)
     if schema is None:
         return False
 
@@ -679,6 +759,7 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
             existing_key = _find_col_key(schema.columns, drop_m.group(1))
             if existing_key is not None:
                 del schema.columns[existing_key]
+                _sync_metadata_col_lists(schema, existing_key, None)
                 changed = True
             continue
 
@@ -695,6 +776,7 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
                     comment=old_info.comment,
                     nullable=old_info.nullable,
                 )
+                _sync_metadata_col_lists(schema, old_key, new_name)
                 changed = True
             continue
 

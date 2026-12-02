@@ -27,12 +27,20 @@ jobs:
       - name: Install lakehouse-doctor
         run: pip install lakehouse-doctor
 
-      - name: Run SQL audit (SARIF)
+      - name: Run SQL audit (JSON + SARIF)
         id: audit
-        continue-on-error: true
         run: |
-          lh-doctor audit ./sql --format sarif > lh-audit.sarif || echo "has_findings=true" >> "$GITHUB_OUTPUT"
-          lh-doctor audit ./sql --format json --fail-on none > lh-audit.json
+          set +e
+          lh-doctor audit ./sql --format json > lh-audit.json
+          rc=$?
+          set -e
+          if [ "$rc" -eq 1 ]; then
+            echo "has_findings=true" >> "$GITHUB_OUTPUT"
+          elif [ "$rc" -ne 0 ]; then
+            echo "lh-doctor audit aborted with configuration/runtime error (exit $rc)" >&2
+            exit "$rc"
+          fi
+          lh-doctor audit ./sql --format sarif --fail-on none > lh-audit.sarif
 
       - name: Upload SARIF report to GitHub Code Scanning
         if: always()
@@ -46,14 +54,19 @@ jobs:
         with:
           script: |
             const fs = require('fs');
+            if (!fs.existsSync('lh-audit.json')) return;
             const report = JSON.parse(fs.readFileSync('lh-audit.json', 'utf8'));
             const s = report.summary;
+            const c = report.coverage;
             const sc = s.scorecard ? ` | **Health Score**: ${s.scorecard.score}/100 (Grade ${s.scorecard.grade})` : '';
             const lines = [
               `### 🩺 Lakehouse Doctor SQL Guard`,
               `- **CRITICAL**: ${s.critical} | **WARNING**: ${s.warning} | **INFO**: ${s.info}${sc}`,
-              ``
             ];
+            if (c) {
+              lines.push(`- **Coverage**: complete=${c.complete} | parse_errors=${c.parse_errors} | missing_tables=${c.missing_tables.length} | ambiguous=${c.ambiguous_tables.length} | suppressed=${c.suppressed_count}`);
+            }
+            lines.push('');
             for (const d of report.diagnostics.slice(0, 15)) {
               lines.push(`- **[${d.severity}] ${d.rule_id}** \`${d.file_path}:${d.line}\` — ${d.title}: ${d.message}`);
             }

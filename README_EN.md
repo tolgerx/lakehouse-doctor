@@ -24,6 +24,12 @@
 - **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
 - **`mcp` & `skills/`**: Exposes all capabilities via a stdlib stdio MCP server (`lh-doctor mcp`) and open-standard Agent Skills.
 
+### Scope & Limitations
+
+- **Offline DDL prerequisites**: Type checks (`LH203`/`LH211`), unknown-column checks (`LH210`), and partition checks (`LH202`) depend on project DDLs (or read-only `--dsn` backfill); unresolved or ambiguous table references are reported explicitly under `coverage.missing_tables` / `ambiguous_tables`.
+- **Approximate syntax & template normalization**: Scheduler template placeholders, first-branch Jinja conditionals, and engine syntax fallbacks are static approximations (tracked via `coverage.parsed_normalized`). Validate complex Flink watermarks/window semantics or real partition pruning with `--explain` or your engine.
+- **Gradual rollout**: Start in report-only mode (`lh-doctor audit ./sql --fail-on none`) before enforcing PR blocking gates.
+
 ---
 
 ## Quick Start

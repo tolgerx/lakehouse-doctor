@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp
 
@@ -15,6 +15,7 @@ from ..models import (
     ParsedStatement,
     Severity,
     TableSchema,
+    format_table_ref,
     normalize_type_family,
 )
 from ..parser import find_line_in_statement
@@ -124,10 +125,10 @@ def _resolve_select_tables(
         raw_name = tbl.name
         if not raw_name:
             continue
-        if not tbl.db and raw_name.lower() in cte_names:
+        if not tbl.db and not tbl.catalog and raw_name.lower() in cte_names:
             continue
-        full_ref = f"{tbl.db}.{raw_name}" if tbl.db else raw_name
-        schema = catalog.get(full_ref) or catalog.get(raw_name)
+        full_ref = format_table_ref(tbl)
+        schema = catalog.get(full_ref)
         if schema is None:
             continue
 
@@ -317,6 +318,167 @@ def _is_meaningful_partition_predicate(col: exp.Column, pred_root: exp.Expressio
     return True
 
 
+def _cols_outside_subqueries(expr: exp.Expression | None) -> list[exp.Column]:
+    """Return all `exp.Column` nodes in `expr` without descending into subqueries."""
+    if expr is None:
+        return []
+    cols: list[exp.Column] = []
+    for node in expr.walk(
+        prune=lambda n, root=expr: n is not root
+        and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+    ):
+        if isinstance(node, exp.Column) and node.name:
+            cols.append(node)
+    return cols
+
+
+def _unwrap_bool_expr(node: exp.Expression | None) -> exp.Expression | None:
+    while isinstance(node, (exp.Where, exp.Paren)):
+        node = node.this
+    return node
+
+
+def _col_ref_key(
+    col: exp.Column,
+    alias_map: dict[str, TableSchema],
+    referenced: list[tuple[str, TableSchema]],
+) -> tuple[str, str] | None:
+    """Resolve `col` to canonical `(alias, col_name_lower)` within `referenced`, or None if ambiguous."""
+    col_low = col.name.lower() if col.name else ""
+    if not col_low:
+        return None
+    qual = col.table.lower() if col.table else ""
+    if qual:
+        if qual not in alias_map:
+            return None
+        for alias, _s in referenced:
+            if alias == qual:
+                return (alias, col_low)
+        for alias, s in referenced:
+            if s.name.lower() == qual:
+                return (alias, col_low)
+        return None
+
+    if len(referenced) == 1:
+        return (referenced[0][0], col_low)
+
+    owners = [
+        alias
+        for alias, s in referenced
+        if col_low in {p.lower() for p in s.partition_columns}
+    ]
+    if len(owners) == 1:
+        return (owners[0], col_low)
+    return None
+
+
+def _leaf_direct_bound_cols(
+    leaf: exp.Expression,
+) -> tuple[list[exp.Column], tuple[exp.Column, exp.Column] | None]:
+    """Inspect a non-boolean predicate leaf.
+
+    Returns `(directly_bound_cols, optional_eq_column_pair)`:
+    - A comparison where one side references column(s) and the other side has NO column references
+      (constant, template placeholder, scalar subquery, parameterless function) directly binds
+      those columns.
+    - A column-to-column `exp.EQ(col_a, col_b)` yields an equivalence pair rather than a direct bound.
+    """
+    if isinstance(leaf, (exp.EQ, exp.GT, exp.GTE, exp.LT, exp.LTE)):
+        lhs = _unwrap_bool_expr(leaf.this)
+        rhs = _unwrap_bool_expr(leaf.expression)
+        if isinstance(lhs, exp.Column) and isinstance(rhs, exp.Column):
+            if isinstance(leaf, exp.EQ) and lhs.name and rhs.name:
+                return [], (lhs, rhs)
+            return [], None
+        lhs_cols = _cols_outside_subqueries(lhs)
+        rhs_cols = _cols_outside_subqueries(rhs)
+        if lhs_cols and not rhs_cols:
+            return lhs_cols, None
+        if rhs_cols and not lhs_cols:
+            return rhs_cols, None
+        return [], None
+
+    if isinstance(leaf, exp.Between):
+        target = _unwrap_bool_expr(leaf.this)
+        low = leaf.args.get("low")
+        high = leaf.args.get("high")
+        if not _cols_outside_subqueries(low) and not _cols_outside_subqueries(high):
+            return _cols_outside_subqueries(target), None
+        return [], None
+
+    if isinstance(leaf, exp.In):
+        target = _unwrap_bool_expr(leaf.this)
+        other_exprs = [e for e in (leaf.expressions or []) if _cols_outside_subqueries(e)]
+        if not other_exprs:
+            return _cols_outside_subqueries(target), None
+        return [], None
+
+    if isinstance(leaf, (exp.Like, exp.ILike)):
+        target = _unwrap_bool_expr(leaf.this)
+        pattern = leaf.expression
+        if not _cols_outside_subqueries(pattern):
+            return _cols_outside_subqueries(target), None
+        return [], None
+
+    return [], None
+
+
+def _predicate_constrains_target(
+    expr: exp.Expression | None,
+    match_col: Any,
+    constrained_refs: set[tuple[str, str]] | None = None,
+    resolve_ref: Any = None,
+) -> bool:
+    """Boolean-algebra aware check whether `expr` constrains a target partition column."""
+    node = _unwrap_bool_expr(expr)
+    if node is None:
+        return False
+    if isinstance(node, exp.And):
+        return _predicate_constrains_target(
+            node.this, match_col, constrained_refs, resolve_ref
+        ) or _predicate_constrains_target(
+            node.expression, match_col, constrained_refs, resolve_ref
+        )
+    if isinstance(node, exp.Or):
+        return _predicate_constrains_target(
+            node.this, match_col, constrained_refs, resolve_ref
+        ) and _predicate_constrains_target(
+            node.expression, match_col, constrained_refs, resolve_ref
+        )
+    if isinstance(node, (exp.Is, exp.Not)):
+        return False
+
+    direct_cols, eq_pair = _leaf_direct_bound_cols(node)
+    if any(match_col(col) for col in direct_cols):
+        return True
+    if eq_pair is not None and constrained_refs and resolve_ref is not None:
+        c1, c2 = eq_pair
+        r1 = resolve_ref(c1)
+        r2 = resolve_ref(c2)
+        if match_col(c1) and r2 is not None and r2 in constrained_refs:
+            return True
+        if match_col(c2) and r1 is not None and r1 in constrained_refs:
+            return True
+    return False
+
+
+def _collect_conjunctive_eq_pairs(
+    expr: exp.Expression | None,
+    pairs: list[tuple[exp.Column, exp.Column]],
+) -> None:
+    """Collect `col_a = col_b` pairs appearing conjunctively (outside OR/NOT)."""
+    node = _unwrap_bool_expr(expr)
+    if node is None or isinstance(node, (exp.Or, exp.Not, exp.Is)):
+        return
+    if isinstance(node, exp.And):
+        _collect_conjunctive_eq_pairs(node.this, pairs)
+        _collect_conjunctive_eq_pairs(node.expression, pairs)
+        return
+    _, eq_pair = _leaf_direct_bound_cols(node)
+    if eq_pair is not None:
+        pairs.append(eq_pair)
+
+
 def _cte_pushed_partition_cols(
     select: exp.Select,
     stmt_root: exp.Expression,
@@ -364,18 +526,25 @@ def _cte_pushed_partition_cols(
         if not cte_aliases:
             continue
         single_source = len(outer_tables) == 1
+
+        def _matches_cte_part(
+            col: exp.Column,
+            aliases: set[str] = cte_aliases,
+            is_single: bool = single_source,
+        ) -> bool:
+            if not col.name:
+                return False
+            qual = col.table.lower() if col.table else ""
+            if (qual and qual not in aliases) or (not qual and not is_single):
+                return False
+            col_low = col.name.lower()
+            if col_low in exposed_to_source and (exposed_to_source[col_low] & part_set):
+                return True
+            return bool(has_star and col_low in part_set)
+
         for pred in _predicate_roots(outer_select):
-            for col in pred.find_all(exp.Column):
-                if not col.name or not _is_meaningful_partition_predicate(col, pred):
-                    continue
-                qual = col.table.lower() if col.table else ""
-                if (qual and qual not in cte_aliases) or (not qual and not single_source):
-                    continue
-                col_low = col.name.lower()
-                if col_low in exposed_to_source and (exposed_to_source[col_low] & part_set):
-                    return True
-                if has_star and col_low in part_set:
-                    return True
+            if _predicate_constrains_target(pred, _matches_cte_part):
+                return True
     return False
 
 
@@ -405,12 +574,59 @@ class MissingPartitionFilterRule(AuditRule):
             if not referenced:
                 continue
             partition_selected = _partition_selected_aliases(select)
+            preds = _predicate_roots(select)
 
-            pred_cols: list[exp.Column] = []
-            for pred in _predicate_roots(select):
-                for col in pred.find_all(exp.Column):
-                    if _is_meaningful_partition_predicate(col, pred):
-                        pred_cols.append(col)
+            # Seed directly constant/parameter-constrained column refs across conjunctive & OR-balanced predicates,
+            # then propagate equivalence across conjunctive col_a = col_b predicates.
+            constrained_refs: set[tuple[str, str]] = set()
+            all_ref_keys: set[tuple[str, str]] = set()
+            for alias, schema in referenced:
+                for pcol in schema.partition_columns:
+                    all_ref_keys.add((alias, pcol.lower()))
+                for cname in schema.columns:
+                    all_ref_keys.add((alias, cname.lower()))
+
+            for key in all_ref_keys:
+                def _match_exact_ref(
+                    col: exp.Column,
+                    target: tuple[str, str] = key,
+                    amap: dict[str, TableSchema] = alias_map,
+                    refs: list[tuple[str, TableSchema]] = referenced,
+                ) -> bool:
+                    return _col_ref_key(col, amap, refs) == target
+
+                if any(_predicate_constrains_target(p, _match_exact_ref) for p in preds):
+                    constrained_refs.add(key)
+
+            eq_pairs: list[tuple[exp.Column, exp.Column]] = []
+            for pred in preds:
+                _collect_conjunctive_eq_pairs(pred, eq_pairs)
+
+            eq_key_pairs: list[tuple[tuple[str, str], tuple[str, str]]] = []
+            for c1, c2 in eq_pairs:
+                k1 = _col_ref_key(c1, alias_map, referenced)
+                k2 = _col_ref_key(c2, alias_map, referenced)
+                if k1 is not None and k2 is not None and k1 != k2:
+                    eq_key_pairs.append((k1, k2))
+
+            while eq_key_pairs:
+                added = False
+                for k1, k2 in eq_key_pairs:
+                    if k1 in constrained_refs and k2 not in constrained_refs:
+                        constrained_refs.add(k2)
+                        added = True
+                    elif k2 in constrained_refs and k1 not in constrained_refs:
+                        constrained_refs.add(k1)
+                        added = True
+                if not added:
+                    break
+
+            def _resolve_in_select(
+                col: exp.Column,
+                amap: dict[str, TableSchema] = alias_map,
+                refs: list[tuple[str, TableSchema]] = referenced,
+            ) -> tuple[str, str] | None:
+                return _col_ref_key(col, amap, refs)
 
             for alias, schema in referenced:
                 if not schema.partition_columns:
@@ -419,34 +635,32 @@ class MissingPartitionFilterRule(AuditRule):
 
                 has_filter = alias in partition_selected or schema.name.lower() in partition_selected
                 if not has_filter:
-                    for col in pred_cols:
-                        col_low = col.name.lower()
-                        if col_low not in part_set:
-                            continue
-                        qualifier = col.table.lower() if col.table else ""
-                        if qualifier:
-                            if qualifier == alias or qualifier == schema.name.lower():
-                                has_filter = True
-                                break
-                        elif len(referenced) == 1:
-                            has_filter = True
-                            break
-                        else:
-                            # Unqualified column in multi-table join only satisfies if unique to one table's partitions
-                            owners = [
-                                s
-                                for _, s in referenced
-                                if col_low in {p.lower() for p in s.partition_columns}
-                            ]
-                            if len(owners) == 1:
-                                has_filter = True
-                                break
+                    def _matches_table_part(
+                        col: exp.Column,
+                        t_alias: str = alias,
+                        t_parts: set[str] = part_set,
+                        amap: dict[str, TableSchema] = alias_map,
+                        refs: list[tuple[str, TableSchema]] = referenced,
+                    ) -> bool:
+                        resolved = _col_ref_key(col, amap, refs)
+                        return resolved is not None and resolved[0] == t_alias and resolved[1] in t_parts
+
+                    has_filter = any(
+                        _predicate_constrains_target(
+                            pred,
+                            _matches_table_part,
+                            constrained_refs=constrained_refs,
+                            resolve_ref=_resolve_in_select,
+                        )
+                        for pred in preds
+                    )
 
                 if not has_filter and _cte_pushed_partition_cols(select, stmt.expression, part_set):
                     has_filter = True
 
-                if not has_filter and schema.name.lower() not in seen:
-                    seen.add(schema.name.lower())
+                dedup_key = schema.full_name.lower()
+                if not has_filter and dedup_key not in seen:
+                    seen.add(dedup_key)
                     line = find_line_in_statement(
                         stmt,
                         re.compile(rf"\b(?:FROM|JOIN)\s+[`\w.]*{re.escape(schema.name)}\b", re.IGNORECASE),
@@ -459,7 +673,7 @@ class MissingPartitionFilterRule(AuditRule):
                             self.spec,
                             stmt,
                             line,
-                            f"Partitioned table `{schema.name}` (partitioned by `{parts_str}`) is scanned without a partition predicate.",
+                            f"Partitioned table `{schema.full_name}` (partitioned by `{parts_str}`) is scanned without a partition predicate.",
                             f"Add a filter on `{parts_str}` in `WHERE` (or `JOIN ... ON` for outer-joined tables).",
                         )
                     )
@@ -886,10 +1100,10 @@ def _has_unknown_source(
     for src in sources:
         if not isinstance(src, exp.Table) or not src.name:
             return True
-        if not src.db and src.name.lower() in cte_names:
+        if not src.db and not src.catalog and src.name.lower() in cte_names:
             return True
-        full_ref = f"{src.db}.{src.name}" if src.db else src.name
-        schema = catalog.get(full_ref) or catalog.get(src.name)
+        full_ref = format_table_ref(src)
+        schema = catalog.get(full_ref)
         if schema is None or not schema.columns:
             return True
     return False
@@ -1122,8 +1336,8 @@ class InsertColumnMismatchRule(AuditRule):
         if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
             return []
 
-        full_ref = f"{tbl_node.db}.{tbl_node.name}" if tbl_node.db else tbl_node.name
-        target_schema = catalog.get(full_ref) or catalog.get(tbl_node.name)
+        full_ref = format_table_ref(tbl_node)
+        target_schema = catalog.get(full_ref)
         diagnostics: list[Diagnostic] = []
 
         if target_schema is not None and target_schema.columns and explicit_cols:
@@ -1237,7 +1451,7 @@ class UnpartitionedInsertOverwriteRule(AuditRule):
                 else stmt.expression.this
             )
             if isinstance(tbl_node, exp.Table) and tbl_node.name:
-                target_name = f"{tbl_node.db}.{tbl_node.name}" if tbl_node.db else tbl_node.name
+                target_name = format_table_ref(tbl_node)
             if stmt.expression.args.get("partition"):
                 has_partition_clause = True
         else:
@@ -1248,7 +1462,7 @@ class UnpartitionedInsertOverwriteRule(AuditRule):
         if not target_name or has_partition_clause:
             return []
 
-        schema = catalog.get(target_name) or catalog.get(target_name.split(".")[-1])
+        schema = catalog.get(target_name)
         if schema is None or not schema.partition_columns:
             return []
 

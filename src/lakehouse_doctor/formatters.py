@@ -12,6 +12,7 @@ from rich.table import Table
 
 from . import __version__
 from .models import (
+    AuditCoverage,
     Catalog,
     Diagnostic,
     ImpactResult,
@@ -98,6 +99,7 @@ def format_audit_text(
     file_count: int,
     table_count: int,
     statement_count: int = 0,
+    coverage: AuditCoverage | None = None,
 ) -> str:
     """Format audit diagnostics as readable terminal text."""
     console, buf = _make_buffer_console()
@@ -113,12 +115,25 @@ def format_audit_text(
     console.print(
         f"Summary: [red]{crit} CRITICAL[/red] | [yellow]{warn} WARNING[/yellow] | [cyan]{info} INFO[/cyan]"
     )
+    if coverage is not None:
+        cov_line = (
+            f"Coverage: clean={coverage.parsed_clean}, normalized={coverage.parsed_normalized}, "
+            f"parse_errors={coverage.parse_errors}, missing_tables={len(coverage.missing_tables)}, "
+            f"ambiguous={len(coverage.ambiguous_tables)}, suppressed={coverage.suppressed_count}"
+        )
+        console.print(cov_line)
     console.print(
         f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']})\n"
     )
 
     if not diagnostics:
-        console.print("[green]No issues detected. All checks passed.[/green]")
+        if coverage is not None and not coverage.complete:
+            console.print(
+                "[yellow]No issues reported, but audit coverage is incomplete "
+                "(check missing/ambiguous schemas, normalized fallback, or suppressions).[/yellow]"
+            )
+        else:
+            console.print("[green]No issues detected. All checks passed.[/green]")
         return buf.getvalue()
 
     for diag in diagnostics:
@@ -140,6 +155,7 @@ def format_audit_json(
     file_count: int,
     table_count: int,
     statement_count: int = 0,
+    coverage: AuditCoverage | None = None,
 ) -> str:
     """Format audit diagnostics as structured JSON."""
     payload: dict[str, Any] = {
@@ -155,10 +171,15 @@ def format_audit_json(
         },
         "diagnostics": [d.to_dict() for d in diagnostics],
     }
+    if coverage is not None:
+        payload["coverage"] = coverage.to_dict()
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
-def format_audit_sarif(diagnostics: list[Diagnostic]) -> str:
+def format_audit_sarif(
+    diagnostics: list[Diagnostic],
+    coverage: AuditCoverage | None = None,
+) -> str:
     """Format audit diagnostics as SARIF 2.1.0 for GitHub Code Scanning."""
     rules_meta = []
     known_ids: set[str] = set()
@@ -211,22 +232,24 @@ def format_audit_sarif(diagnostics: list[Diagnostic]) -> str:
             }
         )
 
+    run_obj: dict[str, Any] = {
+        "tool": {
+            "driver": {
+                "name": "lakehouse-doctor",
+                "version": __version__,
+                "informationUri": "https://github.com/tolgerx/lakehouse-doctor",
+                "rules": rules_meta,
+            }
+        },
+        "results": results,
+    }
+    if coverage is not None:
+        run_obj["properties"] = {"auditCoverage": coverage.to_dict()}
+
     sarif: dict[str, Any] = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
         "version": "2.1.0",
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": "lakehouse-doctor",
-                        "version": __version__,
-                        "informationUri": "https://github.com/tolgerx/lakehouse-doctor",
-                        "rules": rules_meta,
-                    }
-                },
-                "results": results,
-            }
-        ],
+        "runs": [run_obj],
     }
     return json.dumps(sarif, indent=2, ensure_ascii=False)
 
@@ -355,6 +378,8 @@ def format_profile_text(report: ProfileReport) -> str:
     if report.sql_statement:
         snippet = report.sql_statement[:140] + ("..." if len(report.sql_statement) > 140 else "")
         console.print(f"SQL:      {snippet}")
+    for warn in report.parse_warnings:
+        console.print(f"[yellow]Warning:  {rich_escape(warn)}[/yellow]")
     console.print("")
 
     if report.operators:
@@ -396,7 +421,10 @@ def format_profile_text(report: ProfileReport) -> str:
 
     console.print("[bold]Profile Findings:[/bold]")
     if not report.findings:
-        console.print("  [green]No major bottlenecks or data skew detected.[/green]")
+        if not report.operators:
+            console.print("  [yellow]Profile input could not be parsed into operators; no reliable diagnosis.[/yellow]")
+        else:
+            console.print("  [green]No major bottlenecks or data skew detected.[/green]")
         return buf.getvalue()
 
     for finding in report.findings:
@@ -422,6 +450,12 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
         f"after: {_fmt_ms(diff.after_total_ms)}, delta: {delta_sign}{_fmt_ms(diff.delta_total_ms)}, "
         f"speedup: {speedup_txt})\n"
     )
+    if not diff.comparable or diff.comparability_warnings:
+        tag = "[red]NOT RELIABLY COMPARABLE[/red]" if not diff.comparable else "[yellow]COMPARABILITY NOTICE[/yellow]"
+        console.print(f"Comparability: {tag}")
+        for warn in diff.comparability_warnings:
+            console.print(f"  - {rich_escape(warn)}")
+        console.print("")
 
     if diff.operator_diffs:
         table = Table(title="Operator Execution Delta")
@@ -450,6 +484,8 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
             a_sk = f"{op.after_skew:.1f}x" if op.after_skew is not None else "-"
             st_style = status_styles.get(op.status, "dim")
             op_label = f"{op.name} ({op.operator_id})" if op.operator_id else op.name
+            if op.table_name:
+                op_label = f"{op_label} [{op.table_name}]"
             table.add_row(
                 rich_escape(op.fragment),
                 rich_escape(op_label),

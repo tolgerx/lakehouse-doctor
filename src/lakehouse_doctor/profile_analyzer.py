@@ -208,6 +208,14 @@ def parse_profile(text: str) -> ProfileReport:
     report = ProfileReport(engine=engine, raw_char_count=len(text))
 
     has_merged = bool(_MERGED_SECTION_RE.search(text))
+    recognized = bool(
+        has_merged
+        or re.search(
+            r"^\s*(?:Query\s+Profile|Summary|Execution\s+Profile)\s*:",
+            text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+    )
     in_merged = False
 
     cur_fragment = ""
@@ -250,6 +258,7 @@ def parse_profile(text: str) -> ProfileReport:
             tags = re.findall(r"\(([^)]*)\)", op_m.group(2) or "")
             trailing_meta = op_m.group(3) or ""
             if _is_operator_header(raw_name, tags):
+                recognized = True
                 op_id, dist, tbl_name = _extract_paren_tags(tags)
                 cur_op = OperatorNode(
                     name=raw_name.upper(),
@@ -285,15 +294,21 @@ def parse_profile(text: str) -> ProfileReport:
         if cur_op is None:
             if low_key == "query id":
                 report.query_id = val
+                recognized = True
             elif low_key in {"total", "total time"}:
                 report.total_time_ms = parse_duration_ms(val) or 0.0
+                recognized = True
             elif low_key == "execution time":
                 report.execution_time_ms = parse_duration_ms(val) or 0.0
+                recognized = True
             elif low_key == "sql statement":
                 report.sql_statement = val
+                recognized = True
             continue
 
         cur_op.raw_metrics[key] = val
+        report.metric_lines_total += 1
+        matched_metric = True
 
         # Timing counters
         if low_key in {"exectime", "operatortotaltime", "totaltime"}:
@@ -377,6 +392,17 @@ def parse_profile(text: str) -> ProfileReport:
             upper_val = val.strip().upper()
             if upper_val in {"BROADCAST", "SHUFFLE", "BUCKET_SHUFFLE", "COLOCATE", "PARTITIONED"}:
                 cur_op.distribution = upper_val
+        else:
+            matched_metric = False
+
+        if matched_metric:
+            report.metric_lines_parsed += 1
+
+    report.recognized_format = recognized
+    if not report.operators:
+        report.parse_warnings.append("No recognized Doris/StarRocks operators found in profile input.")
+    elif report.total_time_ms == 0.0 and report.execution_time_ms == 0.0:
+        report.parse_warnings.append("Profile summary total/execution time missing; input may be truncated.")
 
     # Derive time shares, skew ratios, and scan selectivity
     total_op_ms = sum(
@@ -708,7 +734,11 @@ def _operator_match_keys(operators: list[OperatorNode]) -> list[tuple[str, Opera
     seen_counts: dict[str, int] = {}
     keyed: list[tuple[str, OperatorNode]] = []
     for op in operators:
-        base = f"{op.name}:{op.operator_id}" if op.operator_id else f"{op.name}@{op.fragment}"
+        tbl_tag = f"[{op.table_name.lower()}]" if op.table_name else ""
+        if op.operator_id:
+            base = f"{op.name}:{op.operator_id}{tbl_tag}"
+        else:
+            base = f"{op.name}@{op.fragment}{tbl_tag}"
         idx = seen_counts.get(base, 0)
         seen_counts[base] = idx + 1
         key = base if (op.operator_id and idx == 0) else f"{base}#{idx}"
@@ -792,6 +822,7 @@ def diff_profiles(
                 name=ref.name,
                 operator_id=ref.operator_id,
                 fragment=ref.fragment,
+                table_name=ref.table_name,
                 before_ms=b_ms,
                 after_ms=a_ms,
                 delta_ms=delta_ms,
@@ -804,12 +835,43 @@ def diff_profiles(
             )
         )
 
-    before_finding_keys = {(f.rule_id, f.operator): f for f in before_rep.findings}
-    after_finding_keys = {(f.rule_id, f.operator): f for f in after_rep.findings}
+    warnings: list[str] = []
+    comparable = True
+    if not before_rep.operators:
+        comparable = False
+        warnings.append("Baseline profile contains no recognized operators.")
+    if not after_rep.operators:
+        comparable = False
+        warnings.append("Tuned profile contains no recognized operators.")
+    if before_rep.operators and after_rep.operators and before_rep.engine != after_rep.engine:
+        comparable = False
+        warnings.append(
+            f"Engine mismatch between baseline ({before_rep.engine}) and tuned ({after_rep.engine}) profiles."
+        )
+    matched_count = sum(1 for k in ordered_keys if k in before_map and k in after_map)
+    if before_rep.operators and after_rep.operators and matched_count == 0:
+        comparable = False
+        warnings.append(
+            "No overlapping operators matched across baseline and tuned profiles (plans/tables differ)."
+        )
 
-    resolved = [f for k, f in before_finding_keys.items() if k not in after_finding_keys]
-    new = [f for k, f in after_finding_keys.items() if k not in before_finding_keys]
-    persisting = [f for k, f in after_finding_keys.items() if k in before_finding_keys]
+    b_sql = " ".join(before_rep.sql_statement.split()).lower() if before_rep.sql_statement else ""
+    a_sql = " ".join(after_rep.sql_statement.split()).lower() if after_rep.sql_statement else ""
+    if b_sql and a_sql and b_sql != a_sql:
+        warnings.append("SQL statements in baseline and tuned profiles differ; verify queries are comparable.")
+
+    if not before_rep.operators or not after_rep.operators:
+        speedup = None
+        resolved: list[ProfileFinding] = []
+        new: list[ProfileFinding] = []
+        persisting: list[ProfileFinding] = []
+    else:
+        before_finding_keys = {(f.rule_id, f.operator): f for f in before_rep.findings}
+        after_finding_keys = {(f.rule_id, f.operator): f for f in after_rep.findings}
+
+        resolved = [f for k, f in before_finding_keys.items() if k not in after_finding_keys]
+        new = [f for k, f in after_finding_keys.items() if k not in before_finding_keys]
+        persisting = [f for k, f in after_finding_keys.items() if k in before_finding_keys]
 
     return ProfileDiffReport(
         before_query_id=before_rep.query_id,
@@ -819,6 +881,10 @@ def diff_profiles(
         after_total_ms=after_total,
         delta_total_ms=delta_total,
         speedup_ratio=speedup,
+        comparable=comparable,
+        comparability_warnings=warnings,
+        before_coverage=before_rep.coverage_dict(),
+        after_coverage=after_rep.coverage_dict(),
         resolved_findings=resolved,
         new_findings=new,
         persisting_findings=persisting,
