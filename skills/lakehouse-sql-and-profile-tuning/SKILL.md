@@ -21,7 +21,7 @@ Or via MCP: call `audit_sql(path="<project_dir>")` (set `LH_DOCTOR_DSN` in the e
 
 Verify findings (`LH001`, `LH101`–`LH106`, `LH201`–`LH212`, `LE001`) against the query's actual engine and intent before editing:
 - Apply concrete fixes for confirmed issues: syntax errors (`LH001`), unknown column references (`LH210`), mismatched `INSERT` column counts/types (`LH211`), unpartitioned `INSERT OVERWRITE` (`LH212`), `DATE_FORMAT(dt, ...)` in `WHERE` (replace with half-open range predicates `dt >= ... AND dt < ...`), mismatched JOIN key types (`CAST(...)` or DDL fix), and `SELECT *` / positional `INSERT`.
-- Do not blindly rewrite valid SQL just to clear an alert; for intentional exceptions or engine-specific constructs, suppress with `-- lh-doctor: disable=LHxxx`, `disable-next-line`, `disable-file`, or `-- noqa`.
+- Do not blindly rewrite valid SQL just to clear an alert; for intentional exceptions or engine-specific constructs, suppress ONLY with an explicit documented reason (e.g. `-- lh-doctor: disable=LHxxx -- reason: <justification>`, `disable-next-line`, or `-- noqa: LHxxx -- reason: <justification>`). Never suppress warnings merely to inflate scores or silence unverified findings.
 
 ## Part B: Diagnosing Slow Query Profiles
 

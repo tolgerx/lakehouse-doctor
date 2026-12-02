@@ -4,13 +4,23 @@ from __future__ import annotations
 
 import fnmatch
 import logging
+import os
+import pickle
 import re
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path, PurePosixPath
 
 import sqlglot
 from sqlglot import exp
 
+from .cache import get_cached_file_statements, put_cached_file_statements
 from .models import ParsedStatement
+from .sql_scanner import (
+    blank_sql_comments,
+    extract_balanced_parens_checked,
+    has_balanced_parens,
+    split_sql_statements,
+)
 from .suppressions import parse_suppressions, strip_non_hint_comments
 from .template_preprocessor import normalize_engine_syntax, preprocess_sql_templates
 
@@ -24,6 +34,25 @@ _DORIS_SR_HINT = re.compile(
     r"\b(DUPLICATE\s+KEY|UNIQUE\s+KEY|AGGREGATE\s+KEY|DISTRIBUTED\s+BY|BUCKETS)\b",
     re.IGNORECASE,
 )
+_TMPL_TOKEN_RE = re.compile(r"\$\{[^}]+\}|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*")
+_USE_CATALOG_RE = re.compile(
+    r"^\s*USE\s+CATALOG\s+[`\"']?([A-Za-z_]\w*)[`\"']?\s*;?\s*$",
+    re.IGNORECASE,
+)
+_USE_DB_RE = re.compile(
+    r"^\s*USE\s+(?:DATABASE\s+|SCHEMA\s+)?[`\"']?([A-Za-z_]\w*)[`\"']?"
+    r"(?:\s*\.\s*[`\"']?([A-Za-z_]\w*)[`\"']?)?\s*;?\s*$",
+    re.IGNORECASE,
+)
+_FAST_DDL_HEADER_RE = re.compile(
+    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|REPLACE\s+)(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.$]+)",
+    re.IGNORECASE | re.DOTALL,
+)
+_CTAS_KW_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.IGNORECASE)
+_LIKE_DDL_RE = re.compile(r"^\s*LIKE\b", re.IGNORECASE)
+_HAS_COL_DEF_RE = re.compile(r"[`\"']?[A-Za-z_]\w*[`\"']?\s+[A-Za-z_]")
+_DDL_FILE_HINT_RE = re.compile(r"\b(?:CREATE|REPLACE|ALTER)\b", re.IGNORECASE)
 
 
 def _is_excluded(rel_posix: str, exclude_patterns: list[str] | None) -> bool:
@@ -59,157 +88,12 @@ def discover_sql_files(
     return files
 
 
-def _strip_leading_comments_and_ws(text: str, base_line: int) -> tuple[str, int]:
-    """Strip leading whitespace and SQL comments while advancing the 1-based line number."""
-    i = 0
-    n = len(text)
-    line = base_line
-
-    while i < n:
-        ch = text[i]
-        if ch in " \t\r\n":
-            if ch == "\n":
-                line += 1
-            i += 1
-            continue
-        if text.startswith("--", i):
-            nl = text.find("\n", i)
-            if nl == -1:
-                return "", line
-            line += 1
-            i = nl + 1
-            continue
-        if text.startswith("/*", i):
-            end = text.find("*/", i + 2)
-            if end == -1:
-                return "", line
-            line += text[i : end + 2].count("\n")
-            i = end + 2
-            continue
-        break
-
-    return text[i:].rstrip(), line
-
-
 def split_statements(content: str) -> list[tuple[str, int, int]]:
     """Split SQL text into `(statement_sql, start_line, end_line)` tuples.
 
     Ignores semicolons inside string literals, quoted identifiers, and comments.
     """
-    statements: list[tuple[str, int, int]] = []
-    n = len(content)
-    i = 0
-    stmt_start_idx = 0
-    stmt_start_line = 1
-    cur_line = 1
-
-    in_single = False
-    in_double = False
-    in_backtick = False
-    in_line_comment = False
-    in_block_comment = False
-
-    while i < n:
-        ch = content[i]
-        nxt = content[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-                cur_line += 1
-            i += 1
-            continue
-
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            if ch == "\n":
-                cur_line += 1
-            i += 1
-            continue
-
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            elif ch == "\n":
-                cur_line += 1
-            i += 1
-            continue
-
-        if in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"' and nxt == '"':
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            elif ch == "\n":
-                cur_line += 1
-            i += 1
-            continue
-
-        if in_backtick:
-            if ch == "`":
-                in_backtick = False
-            elif ch == "\n":
-                cur_line += 1
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch == "`":
-            in_backtick = True
-            i += 1
-            continue
-
-        if ch == ";":
-            raw_chunk = content[stmt_start_idx:i]
-            cleaned, code_start_line = _strip_leading_comments_and_ws(raw_chunk, stmt_start_line)
-            if cleaned:
-                end_line = code_start_line + cleaned.count("\n")
-                statements.append((cleaned, code_start_line, end_line))
-            stmt_start_idx = i + 1
-            stmt_start_line = cur_line
-            i += 1
-            continue
-
-        if ch == "\n":
-            cur_line += 1
-        i += 1
-
-    if stmt_start_idx < n:
-        raw_chunk = content[stmt_start_idx:]
-        cleaned, code_start_line = _strip_leading_comments_and_ws(raw_chunk, stmt_start_line)
-        if cleaned:
-            end_line = code_start_line + cleaned.count("\n")
-            statements.append((cleaned, code_start_line, end_line))
-
-    return statements
+    return split_sql_statements(content)
 
 
 def _dialect_candidates(sql: str, requested_dialect: str) -> list[str | None]:
@@ -259,12 +143,39 @@ def _parse_with_dialects(
     return fallback_expr, fallback_dialect, last_error
 
 
+def _can_fast_parse_ddl(sql: str) -> bool:
+    """True for structurally complete plain CREATE TABLE DDLs that regex catalog parser handles without AST."""
+    clean = blank_sql_comments(sql)
+    m = _FAST_DDL_HEADER_RE.match(clean)
+    if not m:
+        return False
+    after = clean[m.end() :]
+    if _CTAS_KW_RE.search(after):
+        return False
+    open_idx = clean.find("(", m.end())
+    if open_idx == -1:
+        return False
+    between = clean[m.end() : open_idx].strip()
+    if between and _LIKE_DDL_RE.match(between):
+        return False
+    if between:
+        return False
+    if not has_balanced_parens(clean):
+        return False
+    body, _, closed_ok = extract_balanced_parens_checked(clean, open_idx)
+    return closed_ok and bool(_HAS_COL_DEF_RE.search(body))
+
+
 def parse_statement(
     sql: str,
     file_path: str = "<memory>",
     start_line: int = 1,
     end_line: int | None = None,
     dialect: str = "auto",
+    pre_sanitized: str | None = None,
+    used_templates: bool | None = None,
+    default_catalog: str | None = None,
+    default_database: str | None = None,
 ) -> ParsedStatement:
     """Parse a single SQL statement with dialect fallback.
 
@@ -274,16 +185,45 @@ def parse_statement(
     if end_line is None:
         end_line = start_line + sql.count("\n")
 
-    sanitized_sql, tmpl_hits = preprocess_sql_templates(sql)
-    sanitized_sql = strip_non_hint_comments(sanitized_sql)
-    candidates = _dialect_candidates(sanitized_sql, dialect)
-    expr, used_dialect, last_error = _parse_with_dialects(sanitized_sql, candidates)
+    if pre_sanitized is not None:
+        sanitized_sql = pre_sanitized
+        has_tmpl = (
+            used_templates
+            if used_templates is not None
+            else bool(_TMPL_TOKEN_RE.search(sql))
+        )
+    else:
+        sanitized_sql, tmpl_hits = preprocess_sql_templates(sql)
+        has_tmpl = bool(tmpl_hits)
+
+    stripped_sql = strip_non_hint_comments(sanitized_sql)
+    stored_sanitized = sql if stripped_sql == sql else stripped_sql
+    candidates = _dialect_candidates(stripped_sql, dialect)
+
+    if _can_fast_parse_ddl(sql):
+        used_dialect = (candidates[0] or "generic") if candidates else "generic"
+        return ParsedStatement(
+            sql=sql,
+            expression=None,
+            file_path=file_path,
+            start_line=start_line,
+            end_line=end_line,
+            dialect=used_dialect,
+            parse_error=None,
+            used_template_preprocessing=has_tmpl,
+            used_syntax_normalization=False,
+            sanitized_sql=stored_sanitized,
+            default_catalog=default_catalog,
+            default_database=default_database,
+        )
+
+    expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
 
     used_syntax_normalization = False
     needs_rescue = expr is None or isinstance(expr, exp.Command)
     if needs_rescue:
-        normalized_sql = normalize_engine_syntax(sanitized_sql)
-        if normalized_sql != sanitized_sql:
+        normalized_sql = normalize_engine_syntax(stripped_sql)
+        if normalized_sql != stripped_sql:
             n_expr, n_dialect, n_error = _parse_with_dialects(
                 normalized_sql, _dialect_candidates(normalized_sql, dialect)
             )
@@ -301,8 +241,11 @@ def parse_statement(
         end_line=end_line,
         dialect=used_dialect,
         parse_error=last_error if expr is None else None,
-        used_template_preprocessing=bool(tmpl_hits),
+        used_template_preprocessing=has_tmpl,
         used_syntax_normalization=used_syntax_normalization,
+        sanitized_sql=stored_sanitized,
+        default_catalog=default_catalog,
+        default_database=default_database,
     )
 
 
@@ -311,16 +254,59 @@ def parse_sql_text(
     file_path: str = "<memory>",
     dialect: str = "auto",
 ) -> list[ParsedStatement]:
-    """Parse raw SQL text into a list of `ParsedStatement` objects."""
+    """Parse raw SQL text into `ParsedStatement` objects (templates processed before splitting)."""
     supp = parse_suppressions(content)
+    sanitized_content, _ = preprocess_sql_templates(content)
+    san_spans = split_statements(sanitized_content)
+    orig_lines = content.splitlines()
+
+    line_touch_counts: dict[int, int] = {}
+    for _, s_line, e_line in san_spans:
+        line_touch_counts[s_line] = line_touch_counts.get(s_line, 0) + 1
+        if e_line != s_line:
+            line_touch_counts[e_line] = line_touch_counts.get(e_line, 0) + 1
+
     parsed: list[ParsedStatement] = []
-    for stmt_sql, start_line, end_line in split_statements(content):
+    cur_catalog: str | None = None
+    cur_database: str | None = None
+
+    for san_sql, start_line, end_line in san_spans:
+        clean_single = strip_non_hint_comments(san_sql).strip()
+        m_cat = _USE_CATALOG_RE.match(clean_single)
+        if m_cat:
+            cur_catalog = m_cat.group(1)
+            cur_database = None
+        else:
+            m_db = _USE_DB_RE.match(clean_single)
+            if m_db:
+                if m_db.group(2):
+                    cur_catalog = m_db.group(1)
+                    cur_database = m_db.group(2)
+                else:
+                    cur_database = m_db.group(1)
+
+        if (
+            orig_lines
+            and 1 <= start_line <= end_line <= len(orig_lines)
+            and line_touch_counts.get(start_line, 0) == 1
+            and line_touch_counts.get(end_line, 0) == 1
+        ):
+            raw_sql = "\n".join(orig_lines[start_line - 1 : end_line]).strip() or san_sql
+            if raw_sql.endswith(";") and not san_sql.rstrip().endswith(";"):
+                raw_sql = raw_sql[:-1].rstrip()
+        else:
+            raw_sql = san_sql
+
         stmt = parse_statement(
-            stmt_sql,
+            raw_sql,
             file_path=file_path,
             start_line=start_line,
             end_line=end_line,
             dialect=dialect,
+            pre_sanitized=san_sql,
+            used_templates=bool(_TMPL_TOKEN_RE.search(raw_sql)),
+            default_catalog=cur_catalog,
+            default_database=cur_database,
         )
         stmt.suppressions = supp
         parsed.append(stmt)
@@ -328,7 +314,7 @@ def parse_sql_text(
 
 
 def _read_sql_text(path: Path) -> str:
-    """Decode a SQL file as UTF-8 (with or without BOM), then GB18030 (GBK/GB2312 superset) and latin-1.
+    """Decode a SQL file as UTF-8 (with or without BOM), then GB18030 (GBK/GB2302 superset) and latin-1.
 
     Legacy Chinese warehouse repositories commonly contain GBK-encoded SQL files; decoding must never
     abort an audit run.
@@ -342,25 +328,86 @@ def _read_sql_text(path: Path) -> str:
     return data.decode("latin-1")
 
 
+def _parse_file_batch_worker(
+    batch: list[tuple[int, str, str]],
+    dialect: str,
+) -> list[tuple[int, list[ParsedStatement]]]:
+    """Worker helper executed in a subprocess to parse a batch of uncached SQL files."""
+    out: list[tuple[int, list[ParsedStatement]]] = []
+    for idx, file_path_str, rel_path in batch:
+        content = _read_sql_text(Path(file_path_str))
+        stmts = parse_sql_text(content, file_path=rel_path, dialect=dialect)
+        out.append((idx, stmts))
+    return out
+
+
 def parse_sql_files(
     target: str | Path,
     dialect: str = "auto",
     base_dir: Path | None = None,
     exclude_patterns: list[str] | None = None,
+    use_cache: bool = True,
+    jobs: int | None = None,
+    ddl_only_except: set[str] | None = None,
 ) -> list[ParsedStatement]:
-    """Discover and parse all `.sql` files under `target`."""
+    """Discover and parse `.sql` files under `target` (optionally skipping non-DDL outside `ddl_only_except`)."""
     target_path = Path(target)
     root = base_dir or (target_path.parent if target_path.is_file() else target_path)
-    results: list[ParsedStatement] = []
+    discovered = discover_sql_files(target_path, exclude_patterns=exclude_patterns)
 
-    for file_path in discover_sql_files(target_path, exclude_patterns=exclude_patterns):
+    slot_results: list[list[ParsedStatement] | None] = [None] * len(discovered)
+    uncached: list[tuple[int, Path, str]] = []
+
+    for idx, file_path in enumerate(discovered):
         try:
             rel_path = file_path.relative_to(root).as_posix()
         except ValueError:
             rel_path = file_path.as_posix()
-        content = _read_sql_text(file_path)
-        results.extend(parse_sql_text(content, file_path=rel_path, dialect=dialect))
 
+        cached = get_cached_file_statements(file_path, rel_path, dialect) if use_cache else None
+        if cached is not None:
+            slot_results[idx] = cached
+        elif ddl_only_except is not None and rel_path not in ddl_only_except:
+            content = _read_sql_text(file_path)
+            if _DDL_FILE_HINT_RE.search(content):
+                uncached.append((idx, file_path, rel_path))
+            else:
+                slot_results[idx] = []
+        else:
+            uncached.append((idx, file_path, rel_path))
+
+    worker_count = max(1, jobs) if jobs is not None else min(os.cpu_count() or 4, 8)
+    if worker_count > 1 and len(uncached) >= 32:
+        num_batches = min(len(uncached), worker_count * 4)
+        batches: list[list[tuple[int, str, str]]] = [
+            [(idx, str(fp), rel) for idx, fp, rel in uncached[i::num_batches]]
+            for i in range(num_batches)
+        ]
+        try:
+            with ProcessPoolExecutor(max_workers=worker_count) as pool:
+                for batch_out in pool.map(
+                    _parse_file_batch_worker,
+                    batches,
+                    [dialect] * len(batches),
+                ):
+                    for idx, stmts in batch_out:
+                        slot_results[idx] = stmts
+        except (OSError, RuntimeError, pickle.PickleError):
+            pass
+
+    for idx, file_path, rel_path in uncached:
+        file_stmts = slot_results[idx]
+        if file_stmts is None:
+            content = _read_sql_text(file_path)
+            file_stmts = parse_sql_text(content, file_path=rel_path, dialect=dialect)
+            slot_results[idx] = file_stmts
+        if use_cache:
+            put_cached_file_statements(file_path, rel_path, dialect, file_stmts)
+
+    results: list[ParsedStatement] = []
+    for file_stmts in slot_results:
+        if file_stmts:
+            results.extend(file_stmts)
     return results
 
 

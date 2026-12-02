@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from .sql_scanner import extract_balanced_parens_checked, iter_sql_segments
+
 _REF_RE = re.compile(
     r"^\s*ref\s*\((?:[^,)]*,\s*)?['\"]([^'\"]+)['\"]\s*\)\s*$",
     re.IGNORECASE,
@@ -44,6 +46,15 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
 
     Returns `(sanitized_sql, sorted_unique_variables)`.
     """
+    if (
+        "$" not in content
+        and "{{" not in content
+        and "{%" not in content
+        and "{#" not in content
+        and "#{" not in content
+    ):
+        return content, []
+
     n = len(content)
     i = 0
     out: list[str] = []
@@ -52,6 +63,7 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
     in_single = False
     in_double = False
     in_backtick = False
+    in_dollar = False
     in_line_comment = False
     in_block_comment = False
     if_stack: list[bool] = []
@@ -134,15 +146,35 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
             i += 1
             continue
 
+        if in_dollar:
+            out.append(ch)
+            if ch == "$" and nxt == "$":
+                out.append(nxt)
+                in_dollar = False
+                i += 2
+                continue
+            i += 1
+            continue
+
         # Comment and quote openers
         if ch == "-" and nxt == "-":
             in_line_comment = True
             out.append("--")
             i += 2
             continue
+        if ch == "#" and nxt != "{":
+            in_line_comment = True
+            out.append("#")
+            i += 1
+            continue
         if ch == "/" and nxt == "*":
             in_block_comment = True
             out.append("/*")
+            i += 2
+            continue
+        if ch == "$" and nxt == "$":
+            in_dollar = True
+            out.append("$$")
             i += 2
             continue
         if ch == "'":
@@ -287,54 +319,8 @@ def _blank(text: str) -> str:
 
 def _balanced_paren(text: str, open_idx: int) -> tuple[int, int]:
     """Return `(open_idx, close_idx)` of the balanced parenthesis block starting at `open_idx`."""
-    depth = 0
-    in_single = in_double = in_backtick = False
-    i = open_idx
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"' and nxt == '"':
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if in_backtick:
-            if ch == "`":
-                in_backtick = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "`":
-            in_backtick = True
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return open_idx, i
-        i += 1
-    return open_idx, n - 1
+    _, close_idx, _ = extract_balanced_parens_checked(text, open_idx)
+    return open_idx, close_idx
 
 
 def normalize_engine_syntax(sql: str) -> str:
@@ -345,6 +331,17 @@ def normalize_engine_syntax(sql: str) -> str:
     head = sql.lstrip()[:200]
     upper = head.upper()
     out = sql
+
+    if "$$" in out:
+        rebuilt: list[str] = []
+        for kind, start, end in iter_sql_segments(out):
+            seg = out[start:end]
+            if kind == "dollar" and seg.startswith("$$") and seg.endswith("$$") and len(seg) >= 4:
+                inner = seg[2:-2].replace("'", "''")
+                rebuilt.append(f"'{inner}'")
+            else:
+                rebuilt.append(seg)
+        out = "".join(rebuilt)
 
     if upper.startswith("INSERT") and _INSERT_HEAD_RE.match(sql):
         out = _WITH_LABEL_RE.sub(lambda m: _blank(m.group(0)), out)

@@ -6,14 +6,17 @@ import argparse
 import contextlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 from . import __version__
+from .cache import filter_with_baseline, load_baseline, write_baseline
 from .catalog import build_catalog
 from .config import CONFIG_FILENAME, DEFAULT_CONFIG_TEMPLATE, load_config
 from .dqc import generate_dqc
 from .formatters import (
+    format_audit_ai_json,
     format_audit_json,
     format_audit_sarif,
     format_audit_text,
@@ -24,13 +27,15 @@ from .formatters import (
     format_profile_text,
 )
 from .html_report import render_lineage_html
-from .lineage import analyze_impact, build_lineage, to_mermaid
+from .lineage import AmbiguousTableError, analyze_impact, build_lineage, to_mermaid
 from .mcp_server import serve_stdio
 from .models import Severity
 from .online import (
+    collect_missing_table_refs,
     explain_statements_online,
     fetch_online_catalog,
     merge_catalogs,
+    parse_dsn,
     sanitize_dsn,
 )
 from .parser import discover_sql_files, parse_sql_files
@@ -54,9 +59,30 @@ def _build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--config", help="Path to .lh-doctor.toml config file")
     p_audit.add_argument(
         "--format",
-        choices=["text", "json", "sarif"],
+        choices=["text", "json", "ai-json", "sarif"],
         default="text",
         help="Output format (default: text)",
+    )
+    p_audit.add_argument(
+        "--changed-files",
+        action="append",
+        help="Audit only specific SQL file(s) (comma-separated or repeated) while keeping full repo catalog",
+    )
+    p_audit.add_argument(
+        "--since",
+        help="Audit only SQL files changed since a git ref (e.g. origin/main) while keeping full repo catalog",
+    )
+    p_audit.add_argument(
+        "--baseline",
+        help="Path to a baseline JSON file of accepted findings to filter out",
+    )
+    p_audit.add_argument(
+        "--write-baseline",
+        help="Write the current audit findings to a baseline JSON file",
+    )
+    p_audit.add_argument(
+        "--sarif-out",
+        help="Also write SARIF 2.1.0 output to this file path",
     )
     p_audit.add_argument(
         "--dialect",
@@ -78,6 +104,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--explain",
         action="store_true",
         help="Run read-only FE EXPLAIN validation on DML queries (requires --dsn or LH_DOCTOR_DSN)",
+    )
+    p_audit.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        help="Parallel worker processes for parsing uncached SQL files (default: auto)",
     )
 
     # catalog
@@ -188,6 +221,69 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_target_files(
+    target_path: str | Path,
+    changed_files: list[str] | None,
+    since_ref: str | None,
+) -> set[str] | None:
+    """Resolve incremental `--changed-files` and `--since` filters into normalized relative paths."""
+    if not changed_files and not since_ref:
+        return None
+
+    tpath = Path(target_path).resolve()
+    root = tpath.parent if tpath.is_file() else tpath
+    selected: set[str] = set()
+
+    if changed_files:
+        for entry in changed_files:
+            for item in entry.split(","):
+                raw = item.strip()
+                if not raw:
+                    continue
+                cand = (root / raw).resolve() if (root / raw).exists() else Path(raw).resolve()
+                try:
+                    selected.add(cand.relative_to(root).as_posix())
+                except ValueError:
+                    selected.add(raw.replace("\\", "/").lstrip("./"))
+
+    if since_ref:
+        top_proc = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if top_proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to resolve git repository for `--since {since_ref}`: "
+                f"{top_proc.stderr.strip() or 'not a git repository'}"
+            )
+        git_root = Path(top_proc.stdout.strip()).resolve()
+        diff_proc = subprocess.run(
+            ["git", "diff", "--name-only", "--diff-filter=ACMR", since_ref, "--", "*.sql"],
+            cwd=git_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if diff_proc.returncode != 0:
+            raise RuntimeError(
+                f"`git diff` failed for ref `{since_ref}`: {diff_proc.stderr.strip()}"
+            )
+        for line in diff_proc.stdout.splitlines():
+            rel_git = line.strip()
+            if not rel_git:
+                continue
+            abs_file = (git_root / rel_git).resolve()
+            try:
+                selected.add(abs_file.relative_to(root).as_posix())
+            except ValueError:
+                continue
+
+    return selected
+
+
 def _write_output(text: str, output_path: str | None) -> None:
     if output_path:
         out = Path(output_path)
@@ -253,6 +349,11 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 output = format_profile_diff_text(diff_report)
             _write_output(output, args.output)
+            if (
+                diff_report.before_coverage.get("operator_count", 0) == 0
+                or diff_report.after_coverage.get("operator_count", 0) == 0
+            ):
+                return 2
             return 0
         report = analyze_profile(profile_text, config=config)
         if args.format == "json":
@@ -266,6 +367,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             output = format_profile_text(report)
         _write_output(output, args.output)
+        if not report.operators and not report.recognized_format:
+            return 2
         return 0
 
     try:
@@ -278,6 +381,14 @@ def main(argv: list[str] | None = None) -> int:
     effective_fail_on = getattr(args, "fail_on", None) or config.fail_on
     effective_date_var = getattr(args, "date_var", None) or config.date_var
 
+    target_files: set[str] | None = None
+    if args.command == "audit":
+        try:
+            target_files = _resolve_target_files(args.path, args.changed_files, args.since)
+        except RuntimeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
     try:
         files = discover_sql_files(args.path, exclude_patterns=config.audit.exclude)
         if not files:
@@ -287,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
             args.path,
             dialect=effective_dialect,
             exclude_patterns=config.audit.exclude,
+            jobs=getattr(args, "jobs", None),
+            ddl_only_except=target_files,
         )
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -296,8 +409,15 @@ def main(argv: list[str] | None = None) -> int:
     dsn = getattr(args, "dsn", None) or os.environ.get("LH_DOCTOR_DSN")
     if dsn:
         try:
-            online_catalog = fetch_online_catalog(dsn)
-            catalog = merge_catalogs(catalog, online_catalog)
+            parse_dsn(dsn)
+            if args.command == "catalog":
+                online_catalog = fetch_online_catalog(dsn)
+                catalog = merge_catalogs(catalog, online_catalog)
+            else:
+                missing_refs = collect_missing_table_refs(statements, catalog)
+                if missing_refs:
+                    online_catalog = fetch_online_catalog(dsn, tables=missing_refs)
+                    catalog = merge_catalogs(catalog, online_catalog)
         except Exception as exc:
             print(f"Error fetching online catalog ({sanitize_dsn(dsn)}): {exc}", file=sys.stderr)
             return 2
@@ -311,11 +431,20 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
         diagnostics, coverage = run_audit_with_report(
-            statements, catalog, config=config, file_count=len(files)
+            statements,
+            catalog,
+            config=config,
+            file_count=len(target_files) if target_files is not None else len(files),
+            target_files=target_files,
         )
         if args.explain and dsn:
+            explain_targets = (
+                [s for s in statements if s.file_path in target_files]
+                if target_files is not None
+                else statements
+            )
             try:
-                explain_diags = explain_statements_online(dsn, statements)
+                explain_diags = explain_statements_online(dsn, explain_targets)
             except Exception as exc:
                 print(
                     f"Error running online EXPLAIN validation ({sanitize_dsn(dsn)}): {exc}",
@@ -324,12 +453,42 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
 
-        if args.format == "json":
+        if args.baseline:
+            try:
+                baseline_fps = load_baseline(Path(args.baseline))
+            except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+                print(f"Error loading baseline file '{args.baseline}': {exc}", file=sys.stderr)
+                return 2
+            diagnostics, filtered_cnt = filter_with_baseline(diagnostics, baseline_fps)
+            coverage.baseline_filtered_count = filtered_cnt
+
+        if args.write_baseline:
+            write_baseline(Path(args.write_baseline), diagnostics)
+
+        if args.sarif_out:
+            sarif_path = Path(args.sarif_out)
+            sarif_path.parent.mkdir(parents=True, exist_ok=True)
+            sarif_path.write_text(
+                format_audit_sarif(diagnostics, coverage=coverage),
+                encoding="utf-8",
+            )
+
+        stmt_count = coverage.statements_total
+        file_count = coverage.files_scanned
+        if args.format == "ai-json":
+            output = format_audit_ai_json(
+                diagnostics,
+                file_count,
+                len(catalog.tables),
+                statement_count=stmt_count,
+                coverage=coverage,
+            )
+        elif args.format == "json":
             output = format_audit_json(
                 diagnostics,
-                len(files),
+                file_count,
                 len(catalog.tables),
-                statement_count=len(statements),
+                statement_count=stmt_count,
                 coverage=coverage,
             )
         elif args.format == "sarif":
@@ -337,9 +496,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             output = format_audit_text(
                 diagnostics,
-                len(files),
+                file_count,
                 len(catalog.tables),
-                statement_count=len(statements),
+                statement_count=stmt_count,
                 coverage=coverage,
             )
         _write_output(output, None)
@@ -376,14 +535,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "impact":
         graph = build_lineage(statements, catalog)
         direction = "upstream" if args.upstream else args.direction
-        if args.column:
-            if "." not in args.column:
-                print("Error: --column must use TABLE.COLUMN format", file=sys.stderr)
-                return 2
-            tbl_part, col_part = args.column.rsplit(".", 1)
-            result = analyze_impact(graph, tbl_part, target_column=col_part, direction=direction)
-        else:
-            result = analyze_impact(graph, args.table, direction=direction)
+        try:
+            if args.column:
+                if "." not in args.column:
+                    print("Error: --column must use TABLE.COLUMN format", file=sys.stderr)
+                    return 2
+                tbl_part, col_part = args.column.rsplit(".", 1)
+                result = analyze_impact(graph, tbl_part, target_column=col_part, direction=direction)
+            else:
+                result = analyze_impact(graph, args.table, direction=direction)
+        except AmbiguousTableError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
 
         if args.format == "json":
             output = json.dumps(result.to_dict(), indent=2, ensure_ascii=False)

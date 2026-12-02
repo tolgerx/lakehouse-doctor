@@ -17,47 +17,50 @@
 
 ## 核心功能
 
-- **`catalog`**：从 Doris、StarRocks、Paimon 与 Flink SQL 建表及 `ALTER TABLE` 语句构建离线目录（字段类型、主/分区/分桶键与引擎属性），可选 `--dsn` 只读拉取 FE 缺失 DDL。
-- **`audit`**：兼容调度宏变量（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`）与 GBK/UTF-8 文件，运行语法/DDL/DML 静态规则（`LH001`、`LH101`–`LH212`），支持行内豁免注释、归一化健康评分与文本/JSON/SARIF 输出（可选 `--explain` 做 FE 只读验证 `LE001`）。
-- **`lineage` / `impact`**：穿透视图、CTE、`SELECT *` 与 `UNION ALL` 构建表级和字段级血缘（标注 `DIRECT`/`DERIVED`/`FILTER`），支持 `--upstream` 逆向溯源，导出 Mermaid、JSON 或交互式 HTML。
-- **`profile`**：解析 Doris（2.x/3.x/4.x 与传统节点）及 StarRocks Query Profile（`LP001`–`LP009`），定位倾斜、阻塞、错位 Join 与内存/Spill 问题，支持 `--diff` 前后对比、`--format ai-json` 压缩与 HTML 火焰图。
-- **`dqc`**：结合主键约束与血缘依赖，一键生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
-- **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`）与开放标准 Agent Skills。
+- **`catalog`**：从 `CREATE TABLE`、CTAS 与乱序 `ALTER TABLE` 语句构建离线目录（支持三段式 `catalog.db.table` 命名空间与 `USE` / `USE CATALOG` 会话上下文），可选 `--dsn` 按缺失表只读补全 FE 元数据。
+- **`audit`**：文件级预处理调度模板（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`、`{% if %}`）并保持精确行号，兼容 GB18030/UTF-8 与 `#` 注释；执行语法/DDL/DML 规则（`LH001`、`LH101`–`LH212`），输出显式 `coverage` 审计覆盖率契约（含缺失/歧义表、降级解析、不可判定模板谓词及带原因的行内豁免记录）；支持 `--since` / `--changed-files` 增量审计、`--baseline` 基线过滤、Text/`json`/`ai-json`/SARIF（及 `--sarif-out` 单遍双出）与可选 `--explain`（`LE001`）。
+- **`lineage` / `impact`**：穿透视图、CTE、`LATERAL VIEW`、`SELECT *`（遇未知 `*` 立即止步防错位）与 `UNION ALL` 构建表/字段级血缘，`impact` 遇歧义裸表名直接报错提示而非静默返回空结果。
+- **`profile`**：诊断 Doris（2.x/3.x/4.x 与传统节点）及 StarRocks 3.x Query Profile（含 `HashTableMemoryUsage` 等真实内存指标，`LP001`–`LP009`），支持覆盖率校验、不可解析输入非 0 退出码、`--diff` 可比性判定与硬输出预算 `--format ai-json`。
+- **`dqc`**：结合主键约束与血缘依赖生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
+- **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`，含常驻缓存、畸形 JSON `-32700` 容错、`structuredContent`、`annotations` 与 `rules/catalog` resource）与 Agent Skills。
 
-### 适用边界与接入建议
+### 适用边界与工程定位
 
-- **离线前提**：类型检查（`LH203`/`LH211`）、列存在性（`LH210`）与分区审计（`LH202`）依赖仓库内已包含对应建表 DDL（或 `--dsn` 只读拉取）；缺少 DDL 时不会瞎报，未命中明细均可在 `coverage.missing_tables` / `ambiguous_tables` 中核对。
-- **近似兼容与模板展开**：对 Flink/Paimon 方言回退、调度宏占位与 Jinja 条件首分支展开属于静态近似（会在 `coverage.parsed_normalized` 标出），涉及复杂水位线/窗口语义或实际分区裁剪仍应配合 `--explain` 或真实引擎校验。
-- **渐进落地**：建议新仓库先用 `lh-doctor audit ./sql --fail-on none` 跑报告模式观察基线，再在明确规则集下接入 PR 门禁。
+- **核心定位**：离线静态检查依赖仓库内的 `CREATE TABLE`/CTAS/`ALTER` DDL（或 `--dsn` 补全）；缺失/歧义表及模板占位造成的“不可判定”分支会明确记录在 `coverage` 字段，而非盲目报绿。
+- **方言说明**：Apache Flink SQL 与 Paimon 语法基于 Spark/Hive 方言回退及引擎语法归一化，适合结构、类型与表/列一致性审查；复杂水位线、状态后端及真实分区裁剪效果请配合 `--explain` 或引擎自身验证。
+- **渐进接入**：存量仓库建议先用 `lh-doctor audit ./sql --write-baseline .lh-baseline.json` 生成基线或 `--fail-on none` 报告模式试运行，再在 PR 中启用 `--since origin/main` 增量卡点。Health Score 仅为辅助启发式摘要，不建议用作优化目标。
 
 ---
 
 ## 快速上手
 
-### 方式一：发给你的 AI Agent 自动装好（推荐）
-
-直接复制下面这段话发给 **Claude Code / Codex / WorkBuddy / Qoder / DeepSeek Harness** 等支持 MCP 和 Skills 的编程助手，让它直接从 PyPI 安装、配好 MCP 并跑通首轮体检：
-
-```text
-请帮我把 lakehouse-doctor 接入到当前环境（仓库地址：https://github.com/tolgerx/lakehouse-doctor）：
-1. 直接从 PyPI 安装（`pip install lakehouse-doctor`，如需 `--dsn` 只读连 FE 则装 `pip install "lakehouse-doctor[online]"`；也可使用 `uvx lakehouse-doctor` 免安装运行）；
-2. 将 `lh-doctor mcp`（或 `uvx lakehouse-doctor mcp`）配进我的 MCP Server 配置，如需使用内置 `skills/*` 可从仓库拉取并关联到 Skills 目录；
-3. 完成后调用 `lh-doctor audit`（或 MCP 工具 `audit_sql`）对我当前项目的 SQL 目录做一次检查并汇报结果。
-```
-
-### 方式二：命令行安装
+### 方式一：命令行安装与常用工作流
 
 ```bash
-# 推荐直接从 PyPI 安装
 pip install lakehouse-doctor
 # 如需启用只读 FE 建表补全与在线 EXPLAIN（--dsn / --explain）
 pip install "lakehouse-doctor[online]"
 
-# 或使用 uvx 免安装运行（MCP 可直接配 command: "uvx", args: ["lakehouse-doctor", "mcp"]）
+# 或使用 uvx 免安装运行
 uvx lakehouse-doctor --help
 ```
 
-如需运行仓库内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
+常用审计与排查命令：
+
+```bash
+# 仅审计本次 PR 变更 SQL（仍基于全仓 DDL 构建 Catalog），并同时导出 SARIF 与 JSON
+lh-doctor audit ./sql --since origin/main --format json --sarif-out lh-audit.sarif
+
+# 存量仓库生成基线并只拦截新增问题
+lh-doctor audit ./sql --write-baseline .lh-baseline.json
+lh-doctor audit ./sql --baseline .lh-baseline.json
+
+# Profile 压缩摘要（单份或 Diff）
+lh-doctor profile slow_profile.txt --format ai-json
+lh-doctor profile before.txt --diff after.txt --format ai-json
+```
+
+运行仓库内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
@@ -70,6 +73,21 @@ lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.ht
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/doris_skewed_broadcast_join_tuned.txt
 lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
+```
+
+### 方式二：在 AI 编程助手中接入 MCP（可选）
+
+可将 `lh-doctor mcp`（或 `uvx lakehouse-doctor mcp`）注册进支持 stdio MCP 的编程助手配置（参考 [`examples/mcp_config.json`](examples/mcp_config.json)），搭配 [`skills/`](skills) 作为只读 SQL/Profile 取证工具使用：
+
+```json
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "uvx",
+      "args": ["lakehouse-doctor", "mcp"]
+    }
+  }
+}
 ```
 
 ---

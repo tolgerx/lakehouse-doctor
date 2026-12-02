@@ -1,5 +1,6 @@
 # Copy this workflow into `.github/workflows/sql-guard.yml` in your data warehouse repo
-# to run automatic SQL audits and downstream impact checks on every Pull Request.
+# to run incremental SQL audits (against PR changed `.sql` files with full repo DDL context)
+# and update a single PR summary comment in place.
 name: Lakehouse SQL Guard
 
 on:
@@ -16,8 +17,10 @@ jobs:
   sql-audit:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
+      - name: Checkout code (full history for --since diff)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -27,11 +30,14 @@ jobs:
       - name: Install lakehouse-doctor
         run: pip install lakehouse-doctor
 
-      - name: Run SQL audit (JSON + SARIF)
+      - name: Run incremental SQL audit (JSON + SARIF in single pass)
         id: audit
         run: |
           set +e
-          lh-doctor audit ./sql --format json > lh-audit.json
+          lh-doctor audit ./sql \
+            --since "origin/${{ github.base_ref }}" \
+            --format json \
+            --sarif-out lh-audit.sarif > lh-audit.json
           rc=$?
           set -e
           if [ "$rc" -eq 1 ]; then
@@ -40,31 +46,32 @@ jobs:
             echo "lh-doctor audit aborted with configuration/runtime error (exit $rc)" >&2
             exit "$rc"
           fi
-          lh-doctor audit ./sql --format sarif --fail-on none > lh-audit.sarif
 
       - name: Upload SARIF report to GitHub Code Scanning
-        if: always()
+        if: always() && hashFiles('lh-audit.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
           sarif_file: lh-audit.sarif
 
-      - name: Post PR summary comment
-        if: always()
+      - name: Update PR summary comment in place
+        if: always() && hashFiles('lh-audit.json') != ''
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
-            if (!fs.existsSync('lh-audit.json')) return;
+            const marker = '<!-- lakehouse-doctor-guard -->';
             const report = JSON.parse(fs.readFileSync('lh-audit.json', 'utf8'));
             const s = report.summary;
             const c = report.coverage;
-            const sc = s.scorecard ? ` | **Health Score**: ${s.scorecard.score}/100 (Grade ${s.scorecard.grade})` : '';
             const lines = [
-              `### 🩺 Lakehouse Doctor SQL Guard`,
-              `- **CRITICAL**: ${s.critical} | **WARNING**: ${s.warning} | **INFO**: ${s.info}${sc}`,
+              marker,
+              `### Lakehouse Doctor SQL Guard`,
+              `- **CRITICAL**: ${s.critical} | **WARNING**: ${s.warning} | **INFO**: ${s.info}`,
             ];
             if (c) {
-              lines.push(`- **Coverage**: complete=${c.complete} | parse_errors=${c.parse_errors} | missing_tables=${c.missing_tables.length} | ambiguous=${c.ambiguous_tables.length} | suppressed=${c.suppressed_count}`);
+              lines.push(
+                `- **Coverage**: complete=${c.complete} | clean=${c.parsed_clean} | normalized=${c.parsed_normalized} | parse_errors=${c.parse_errors} | missing_tables=${c.missing_tables.length} | ambiguous=${c.ambiguous_tables.length} | indeterminate=${(c.indeterminate_checks || []).length} | suppressed=${c.suppressed_count}`
+              );
             }
             lines.push('');
             for (const d of report.diagnostics.slice(0, 15)) {
@@ -73,13 +80,29 @@ jobs:
             if (report.diagnostics.length > 15) {
               lines.push(`\n_...and ${report.diagnostics.length - 15} more findings._`);
             }
-            await github.rest.issues.createComment({
+            const body = lines.join('\n');
+            const comments = await github.paginate(github.rest.issues.listComments, {
               owner: context.repo.owner,
               repo: context.repo.repo,
               issue_number: context.issue.number,
-              body: lines.join('\n')
             });
+            const existing = comments.find((item) => item.body && item.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
 
-      - name: Fail job on critical SQL issues
+      - name: Fail job on gating SQL issues
         if: steps.audit.outputs.has_findings == 'true'
         run: exit 1

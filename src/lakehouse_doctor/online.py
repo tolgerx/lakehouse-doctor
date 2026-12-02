@@ -11,11 +11,17 @@ from urllib.parse import unquote, urlparse
 from sqlglot import exp
 
 from .catalog import parse_table_ddl
-from .models import Catalog, Diagnostic, ParsedStatement, Severity
+from .models import Catalog, Diagnostic, ParsedStatement, Severity, format_table_ref
 from .parser import parse_sql_text
+from .sql_scanner import has_unquoted_semicolon
 from .template_preprocessor import preprocess_sql_templates
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_$.-]+$")
+_UNQUOTED_TMPL_IDENT_RE = re.compile(r"(?<!['\"`])\b__lh_var__\b(?!['\"`])")
+_STANDALONE_TMPL_COND_RE = re.compile(
+    r"\b(?:WHERE|AND|OR)\s+'__lh_var__'(?=\s*(?:AND|OR|GROUP|HAVING|ORDER|LIMIT|UNION|;|$))",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,9 +114,14 @@ def fetch_online_catalog(
                         target_tables.append(str(row[0]))
 
             for tbl in target_tables:
-                quoted = _quote_table_ref(tbl)
-                cursor.execute(f"SHOW CREATE TABLE {quoted}")
-                res = cursor.fetchone()
+                try:
+                    quoted = _quote_table_ref(tbl)
+                    cursor.execute(f"SHOW CREATE TABLE {quoted}")
+                    res = cursor.fetchone()
+                except Exception:
+                    if tables is not None:
+                        continue
+                    raise
                 if not res or len(res) < 2 or not res[1]:
                     continue
                 ddl_sql = str(res[1])
@@ -123,8 +134,11 @@ def fetch_online_catalog(
                 for stmt in stmts:
                     schema = parse_table_ddl(stmt)
                     if schema is not None:
+                        parts = [p.strip("`\" ") for p in tbl.split(".") if p.strip("`\" ")]
+                        if not schema.catalog_name and len(parts) >= 3:
+                            schema.catalog_name = parts[-3]
                         if not schema.database:
-                            schema.database = info.database
+                            schema.database = parts[-2] if len(parts) >= 2 else info.database
                         catalog.add(schema)
     finally:
         conn.close()
@@ -132,103 +146,75 @@ def fetch_online_catalog(
     return catalog
 
 
+def collect_missing_table_refs(
+    statements: list[ParsedStatement],
+    catalog: Catalog,
+) -> list[str]:
+    """Return sorted unique table references referenced in `statements` that are missing from `catalog`."""
+    missing: set[str] = set()
+    for stmt in statements:
+        if stmt.expression is None or parse_table_ddl(stmt) is not None:
+            continue
+        skip_nodes: set[int] = set()
+        if isinstance(stmt.expression, (exp.Create, exp.Drop)):
+            target = stmt.expression.this
+            if isinstance(target, exp.Schema):
+                target = target.this
+            if isinstance(target, exp.Table):
+                skip_nodes.add(id(target))
+
+        cte_names = {
+            cte.alias_or_name.lower()
+            for cte in stmt.expression.find_all(exp.CTE)
+            if cte.alias_or_name
+        }
+        for tbl in stmt.expression.find_all(exp.Table):
+            if id(tbl) in skip_nodes or not tbl.name:
+                continue
+            if not tbl.db and not tbl.catalog and tbl.name.lower() in cte_names:
+                continue
+            ref = format_table_ref(tbl)
+            if "__lh_var__" in ref:
+                continue
+            _, status, _ = catalog.resolve_in_context(
+                ref,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
+            if status == "missing":
+                if "." not in ref and stmt.default_database:
+                    missing.add(f"{stmt.default_database}.{ref}")
+                else:
+                    missing.add(ref)
+    return sorted(missing)
+
+
 def merge_catalogs(local_catalog: Catalog, online_catalog: Catalog) -> Catalog:
-    """Merge online FE catalog with local DDL catalog (local DDL takes precedence)."""
+    """Merge online FE catalog with local DDL catalog (local DDL takes precedence per qualified scope)."""
     merged = Catalog()
     for schema in online_catalog.all_tables():
         merged.add(schema)
     for schema in local_catalog.all_tables():
-        # Remove any online entry sharing the same bare table name if local omits db
-        bare = schema.name.lower()
-        to_drop = [
-            key
-            for key, existing in merged.tables.items()
-            if existing.name.lower() == bare and existing.source_file.startswith("online://")
-        ]
-        for key in to_drop:
-            del merged.tables[key]
+        local_key = schema.full_name.lower()
+        if local_key in merged.tables:
+            del merged.tables[local_key]
+        elif not schema.database and not schema.catalog_name:
+            # Unscoped local DDL overrides unique online table sharing the bare name
+            bare = schema.name.lower()
+            matches = [
+                key
+                for key, existing in merged.tables.items()
+                if existing.name.lower() == bare and existing.source_file.startswith("online://")
+            ]
+            if len(matches) == 1:
+                del merged.tables[matches[0]]
         merged.add(schema)
     return merged
 
 
 def _has_unquoted_semicolon(sql: str) -> bool:
     """Return True if `sql` contains `;` outside string literals, quoted identifiers, and comments."""
-    in_single = False
-    in_double = False
-    in_backtick = False
-    in_line_comment = False
-    in_block_comment = False
-    i = 0
-    n = len(sql)
-
-    while i < n:
-        ch = sql[i]
-        nxt = sql[i + 1] if i + 1 < n else ""
-
-        if in_line_comment:
-            if ch == "\n":
-                in_line_comment = False
-            i += 1
-            continue
-        if in_block_comment:
-            if ch == "*" and nxt == "/":
-                in_block_comment = False
-                i += 2
-                continue
-            i += 1
-            continue
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"' and nxt == '"':
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if in_backtick:
-            if ch == "`":
-                in_backtick = False
-            i += 1
-            continue
-
-        if ch == "-" and nxt == "-":
-            in_line_comment = True
-            i += 2
-            continue
-        if ch == "/" and nxt == "*":
-            in_block_comment = True
-            i += 2
-            continue
-        if ch == "'":
-            in_single = True
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            i += 1
-            continue
-        if ch == "`":
-            in_backtick = True
-            i += 1
-            continue
-        if ch == ";":
-            return True
-        i += 1
-    return False
+    return has_unquoted_semicolon(sql)
 
 
 def _prepare_explain_sql(raw_sql: str) -> str:
@@ -253,7 +239,9 @@ def _is_explainable_readonly(stmt: ParsedStatement) -> bool:
         return False
 
     body = _prepare_explain_sql(stmt.sql)
-    return bool(body) and not _has_unquoted_semicolon(body)
+    if not body or _has_unquoted_semicolon(body):
+        return False
+    return not (_UNQUOTED_TMPL_IDENT_RE.search(body) or _STANDALONE_TMPL_COND_RE.search(body))
 
 
 def explain_statements_online(

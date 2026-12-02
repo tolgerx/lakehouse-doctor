@@ -17,47 +17,50 @@
 
 ## Features
 
-- **`catalog`**: Builds an offline metadata catalog from Doris, StarRocks, Paimon, and Flink `CREATE TABLE` and `ALTER TABLE` statements, with optional read-only `--dsn` FE backfill.
-- **`audit`**: Handles scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`) and GBK/UTF-8 files; checks syntax, DDL, and schema-aware DML rules (`LH001`, `LH101`–`LH212`) with inline suppressions, normalized Health Score, and Text/JSON/SARIF output (plus optional read-only `--explain` check `LE001`).
-- **`lineage` / `impact`**: Traces table and column lineage across views, CTEs, `SELECT *`, and `UNION ALL` (`DIRECT`/`DERIVED`/`FILTER` edges), with `--upstream` tracing and Mermaid, JSON, or HTML export.
-- **`profile`**: Diagnoses Doris (2.x–4.x & legacy nodes) and StarRocks Query Profiles (`LP001`–`LP009`) for skew, stalls, inverted joins, and memory/spill, with `--diff` comparison, `--format ai-json`, and HTML output.
+- **`catalog`**: Builds an order-independent offline metadata catalog from `CREATE TABLE`, CTAS, and `ALTER TABLE` statements (preserving 3-part `catalog.db.table` namespaces and `USE` / `USE CATALOG` session context), with selective `--dsn` backfill for missing tables.
+- **`audit`**: Preprocesses scheduler templates (`${biz_date}`, `#{dt}`, `{{ ds }}`, `{{ ref(...) }}`, `{% if %}`) at file scope before splitting while preserving line numbers, supports GB18030/UTF-8 and `#` comments, checks `LH001` & `LH101`–`LH212`, surfaces an explicit `coverage` contract (missing/ambiguous tables, normalized fallbacks, indeterminate template predicates, and suppression reasons), and supports incremental `--since` / `--changed-files`, `--baseline`, Text/`json`/`ai-json`/SARIF (`--sarif-out`), plus optional `--explain` (`LE001`).
+- **`lineage` / `impact`**: Traces table and column lineage across views, CTEs, `LATERAL VIEW`, `SELECT *` (halting positional shifts on unknown `*`), and `UNION ALL`; `impact` fails loudly with candidates on ambiguous table names instead of returning 0 matches silently.
+- **`profile`**: Diagnoses Doris (2.x–4.x & legacy nodes) and StarRocks 3.x Query Profiles (including real memory counters such as `HashTableMemoryUsage`, `LP001`–`LP009`), returning non-zero exit codes on unparseable input, checking `--diff` comparability, and enforcing strict output budgets for `--format ai-json`.
 - **`dqc`**: Generates runnable SQL assertions for freshness, key uniqueness, null-rate, non-negative metrics, and lineage reconciliation.
-- **`mcp` & `skills/`**: Exposes all capabilities via a stdlib stdio MCP server (`lh-doctor mcp`) and open-standard Agent Skills.
+- **`mcp` & `skills/`**: Stdlib stdio MCP server (`lh-doctor mcp`) with resident project cache, `-32700` parse-error resilience, `structuredContent`, tool `annotations`, and a `rules/catalog` resource.
 
 ### Scope & Limitations
 
-- **Offline DDL prerequisites**: Type checks (`LH203`/`LH211`), unknown-column checks (`LH210`), and partition checks (`LH202`) depend on project DDLs (or read-only `--dsn` backfill); unresolved or ambiguous table references are reported explicitly under `coverage.missing_tables` / `ambiguous_tables`.
-- **Approximate syntax & template normalization**: Scheduler template placeholders, first-branch Jinja conditionals, and engine syntax fallbacks are static approximations (tracked via `coverage.parsed_normalized`). Validate complex Flink watermarks/window semantics or real partition pruning with `--explain` or your engine.
-- **Gradual rollout**: Start in report-only mode (`lh-doctor audit ./sql --fail-on none`) before enforcing PR blocking gates.
+- **Offline DDL scope**: Type checks (`LH203`/`LH211`), unknown-column checks (`LH210`), and partition checks (`LH202`) depend on project DDLs (or `--dsn` backfill); unresolved/ambiguous tables and dynamic template predicates are recorded explicitly under `coverage` instead of silently passing or misfiring.
+- **Dialect approximations**: Flink SQL and Paimon statements rely on Spark/Hive dialect fallbacks plus engine syntax normalization. Validate complex watermarks, runtime state, and actual partition pruning with `--explain` or your target engine.
+- **Gradual adoption**: Generate an initial baseline (`lh-doctor audit ./sql --write-baseline .lh-baseline.json`) or run `--fail-on none` before enabling PR blocking with `--since origin/main`. The scorecard is a heuristic summary only, not an optimization target.
 
 ---
 
 ## Quick Start
 
-### Option 1: Let Your AI Agent Install It (Recommended)
-
-Send this prompt directly to **Claude Code, Codex, WorkBuddy, Qoder, DeepSeek Harness**, or any MCP/Skills-capable coding agent:
-
-```text
-Please install and configure lakehouse-doctor for me (repo: https://github.com/tolgerx/lakehouse-doctor):
-1. Install directly from PyPI (`pip install lakehouse-doctor`, or `pip install "lakehouse-doctor[online]"` if I need `--dsn` / `--explain`, or run zero-install via `uvx lakehouse-doctor`);
-2. Register `lh-doctor mcp` (or `uvx lakehouse-doctor mcp`) in my MCP Server config, and optionally link `skills/*` from the repo into my Skills directory;
-3. Run `lh-doctor audit` (or call `audit_sql`) on my current SQL directory and summarize any findings.
-```
-
-### Option 2: CLI Installation
+### Option 1: CLI Installation & Core Workflows
 
 ```bash
-# Install from PyPI
 pip install lakehouse-doctor
 # Optional: enable read-only live FE backfill & EXPLAIN (--dsn / --explain)
 pip install "lakehouse-doctor[online]"
 
-# Or run with uvx without installing (MCP command: `uvx lakehouse-doctor mcp`)
+# Or run with uvx without installing
 uvx lakehouse-doctor --help
 ```
 
-To try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) and sample Query Profiles (`examples/profiles`):
+Common workflows:
+
+```bash
+# Audit only SQL files changed in a PR (while resolving full repo DDLs), writing JSON + SARIF in one pass
+lh-doctor audit ./sql --since origin/main --format json --sarif-out lh-audit.sarif
+
+# Baseline legacy repos and report only new issues
+lh-doctor audit ./sql --write-baseline .lh-baseline.json
+lh-doctor audit ./sql --baseline .lh-baseline.json
+
+# Budgeted AI JSON profile summaries
+lh-doctor profile slow_profile.txt --format ai-json
+lh-doctor profile before.txt --diff after.txt --format ai-json
+```
+
+Try the included 4-layer Paimon + Doris demo (`examples/ecommerce_lakehouse`) and sample Query Profiles (`examples/profiles`):
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
@@ -70,6 +73,21 @@ lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.ht
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/doris_skewed_broadcast_join_tuned.txt
 lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
+```
+
+### Option 2: Connect via MCP in Coding Agents (Optional)
+
+Register `lh-doctor mcp` (or `uvx lakehouse-doctor mcp`) as a read-only stdio evidence tool (see [`examples/mcp_config.json`](examples/mcp_config.json) and [`skills/`](skills)):
+
+```json
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "uvx",
+      "args": ["lakehouse-doctor", "mcp"]
+    }
+  }
+}
 ```
 
 ---

@@ -192,6 +192,58 @@ def _extract_paren_tags(tags: list[str]) -> tuple[str, str, str]:
     return op_id, distribution, table_name
 
 
+def _merge_mem_stats(target: MetricStats, new_stats: MetricStats) -> None:
+    """Retain the dominant memory footprint across multiple operator memory counters."""
+    cur_peak = target.max_val or target.avg_val or target.sum_val or 0.0
+    new_peak = new_stats.max_val or new_stats.avg_val or new_stats.sum_val or 0.0
+    if new_peak >= cur_peak:
+        target.sum_val = new_stats.sum_val if new_stats.sum_val is not None else target.sum_val
+        target.avg_val = new_stats.avg_val if new_stats.avg_val is not None else target.avg_val
+        target.max_val = new_stats.max_val if new_stats.max_val is not None else target.max_val
+        target.min_val = new_stats.min_val if new_stats.min_val is not None else target.min_val
+
+
+_MEM_METRIC_KEYS = {
+    "peakmemoryusage",
+    "operatorpeakmemoryusage",
+    "memoryusage",
+    "hashtablememoryusage",
+    "aggmemoryusage",
+    "joinbuildmemoryusage",
+    "sortmemoryusage",
+    "peakrevokablememorybytes",
+    "peakmemorybytes",
+    "memorybytes",
+    "peakbuffermemoryusage",
+    "bufferpoolmemoryusage",
+    "peakallocatedmemorybytes",
+    "memusage",
+    "maxmemoryusage",
+}
+
+_KNOWN_AUX_METRIC_KEYS = {
+    "operatorcputime",
+    "cputime",
+    "networktime",
+    "scanbytes",
+    "compressedbytesread",
+    "uncompressedbytesread",
+    "bytesread",
+    "outputbytes",
+    "inputbytes",
+    "bytessent",
+    "bytesreceived",
+    "bytespass",
+    "pushchunknum",
+    "pullchunknum",
+    "hashtablecapacity",
+    "hashtablebuckets",
+    "predicatefilteredrows",
+    "chunkread",
+    "chunkreturned",
+}
+
+
 def _is_operator_header(name: str, tags: list[str]) -> bool:
     upper = name.upper()
     if "OPERATOR" in upper:
@@ -366,12 +418,16 @@ def parse_profile(text: str) -> ProfileReport:
                 cur_op.rows_returned.min_val = parsed
 
         # Memory & spill counters
-        elif low_key in {"peakmemoryusage", "operatorpeakmemoryusage", "memoryusage"}:
-            cur_op.peak_mem_bytes = parse_metric_stats(val, parse_bytes)
-        elif low_key in {"__max_of_operatorpeakmemoryusage", "__max_of_peakmemoryusage"}:
+        elif low_key in _MEM_METRIC_KEYS:
+            _merge_mem_stats(cur_op.peak_mem_bytes, parse_metric_stats(val, parse_bytes))
+        elif low_key.startswith("__max_of_") and ("memory" in low_key or "mem" in low_key):
             parsed = parse_bytes(val)
             if parsed is not None:
                 cur_op.peak_mem_bytes.max_val = max(cur_op.peak_mem_bytes.max_val or 0.0, parsed)
+        elif low_key.startswith("__min_of_") and ("memory" in low_key or "mem" in low_key):
+            parsed = parse_bytes(val)
+            if parsed is not None:
+                cur_op.peak_mem_bytes.min_val = parsed
         elif "spill" in low_key and "bytes" in low_key:
             sp = parse_bytes(val)
             if sp:
@@ -384,6 +440,13 @@ def parse_profile(text: str) -> ProfileReport:
             cnt = parse_count(val)
             if cnt is not None:
                 cur_op.tablets_num = int(cnt)
+
+        # Auxiliary StarRocks 3.x / Doris runtime counters (tracked for metric coverage ratio)
+        elif (
+            low_key in _KNOWN_AUX_METRIC_KEYS
+            or low_key.startswith(("__max_of_", "__min_of_", "runtimefilter", "waitfor"))
+        ):
+            pass
 
         # Metadata enrichment from UniqueMetrics / CustomCounters
         elif low_key in {"table", "tablename", "table_name"} and not cur_op.table_name:

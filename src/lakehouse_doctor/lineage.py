@@ -26,10 +26,30 @@ _ProjectedCol = tuple[str, list[_SourceRef], str]
 _UNRESOLVED_STAR = "<unresolved_star>"
 
 
-def _canonical_table_name(tbl: exp.Table, catalog: Catalog) -> str:
+def _canonical_table_name(
+    tbl: exp.Table,
+    catalog: Catalog,
+    default_catalog: str | None = None,
+    default_database: str | None = None,
+) -> str:
     raw = format_table_ref(tbl)
-    schema = catalog.get(raw)
+    schema, _, _ = catalog.resolve_in_context(
+        raw,
+        default_catalog=default_catalog,
+        default_database=default_database,
+    )
     return schema.full_name if schema else raw
+
+
+class AmbiguousTableError(ValueError):
+    """Raised when an unqualified table name matches multiple tables in lineage impact analysis."""
+
+    def __init__(self, table_name: str, candidates: list[str]) -> None:
+        self.table_name = table_name
+        self.candidates = candidates
+        super().__init__(
+            f"Ambiguous table reference '{table_name}'; qualify one of: {', '.join(candidates)}"
+        )
 
 
 def _is_view_or_temp_target(expr: exp.Expression) -> bool:
@@ -48,13 +68,18 @@ def _is_view_or_temp_target(expr: exp.Expression) -> bool:
     return False
 
 
-def _collect_physical_tables(scope: Scope, catalog: Catalog) -> set[str]:
+def _collect_physical_tables(
+    scope: Scope,
+    catalog: Catalog,
+    default_catalog: str | None = None,
+    default_database: str | None = None,
+) -> set[str]:
     """Collect all physical table names referenced in a Scope tree."""
     tables: set[str] = set()
     for node in scope.traverse():
         for src in node.sources.values():
             if isinstance(src, exp.Table) and src.name:
-                tables.add(_canonical_table_name(src, catalog))
+                tables.add(_canonical_table_name(src, catalog, default_catalog, default_database))
     return tables
 
 
@@ -105,6 +130,64 @@ def _lookup_virtual_column(
     return None
 
 
+def _extract_lateral_bindings(
+    select: exp.Select,
+    scope: Scope,
+    sub_lookup: dict[str, dict[str, list[_SourceRef]]],
+    table_sources: dict[str, str],
+    catalog: Catalog,
+    virtual_columns: dict[str, list[str]] | None,
+) -> dict[str, list[_SourceRef]]:
+    """Bind `LATERAL VIEW` table/column aliases to their underlying physical column sources."""
+    bare_cols: dict[str, list[_SourceRef]] = {}
+    laterals: list[exp.Lateral] = list(select.args.get("laterals") or [])
+    for join in select.args.get("joins") or []:
+        if isinstance(join.this, exp.Lateral):
+            laterals.append(join.this)
+
+    for lat in laterals:
+        if not isinstance(lat, exp.Lateral):
+            continue
+        gen_expr = lat.this
+        if gen_expr is None:
+            continue
+        gen_refs: list[_SourceRef] = []
+        for col in _collect_columns_without_subqueries(gen_expr):
+            for ref in _resolve_column_in_scope(
+                col,
+                scope,
+                sub_lookup,
+                table_sources,
+                catalog,
+                virtual_columns,
+                "DERIVED",
+                lateral_bare=bare_cols,
+            ):
+                _merge_source_ref(gen_refs, ref)
+        if not gen_refs:
+            continue
+
+        ta = lat.args.get("alias")
+        if not isinstance(ta, exp.TableAlias):
+            continue
+        tbl_alias = ta.this.name.lower() if (ta.this and getattr(ta.this, "name", "")) else ""
+        col_nodes = ta.expressions or ta.args.get("columns") or []
+        for c in col_nodes:
+            cname = getattr(c, "name", "")
+            if not cname:
+                continue
+            clow = cname.lower()
+            bare_target = bare_cols.setdefault(clow, [])
+            for ref in gen_refs:
+                _merge_source_ref(bare_target, ref)
+            if tbl_alias:
+                tbl_bucket = sub_lookup.setdefault(tbl_alias, {})
+                tbl_target = tbl_bucket.setdefault(clow, [])
+                for ref in gen_refs:
+                    _merge_source_ref(tbl_target, ref)
+    return bare_cols
+
+
 def _resolve_column_in_scope(
     col: exp.Column,
     scope: Scope,
@@ -113,8 +196,9 @@ def _resolve_column_in_scope(
     catalog: Catalog,
     virtual_columns: dict[str, list[str]] | None,
     proj_type: str,
+    lateral_bare: dict[str, list[_SourceRef]] | None = None,
 ) -> list[_SourceRef]:
-    """Resolve a single `exp.Column` against CTE/subquery and table sources."""
+    """Resolve a single `exp.Column` against CTE/subquery, lateral views, and table sources."""
     col_name = col.name
     if not col_name:
         return []
@@ -128,6 +212,12 @@ def _resolve_column_in_scope(
                 _merge_source_ref(resolved, (src_tbl, src_col, combined))
         elif qual in table_sources:
             _merge_source_ref(resolved, (table_sources[qual], col_name, proj_type))
+        return resolved
+
+    if lateral_bare and col_name.lower() in lateral_bare:
+        for src_tbl, src_col, sub_type in lateral_bare[col_name.lower()]:
+            combined = "DERIVED" if (proj_type == "DERIVED" or sub_type == "DERIVED") else "DIRECT"
+            _merge_source_ref(resolved, (src_tbl, src_col, combined))
         return resolved
 
     matched = False
@@ -166,6 +256,8 @@ def _resolve_scope_outputs(
     scope: Scope,
     catalog: Catalog,
     virtual_columns: dict[str, list[str]] | None = None,
+    default_catalog: str | None = None,
+    default_database: str | None = None,
 ) -> list[_ProjectedCol]:
     """Recursively resolve ordered output columns and their physical sources for a Scope."""
     if isinstance(scope.expression, exp.Union):
@@ -175,12 +267,24 @@ def _resolve_scope_outputs(
             or []
         )
         left_cols = (
-            _resolve_scope_outputs(union_branches[0], catalog, virtual_columns)
+            _resolve_scope_outputs(
+                union_branches[0],
+                catalog,
+                virtual_columns,
+                default_catalog,
+                default_database,
+            )
             if union_branches
             else []
         )
         right_cols = (
-            _resolve_scope_outputs(union_branches[1], catalog, virtual_columns)
+            _resolve_scope_outputs(
+                union_branches[1],
+                catalog,
+                virtual_columns,
+                default_catalog,
+                default_database,
+            )
             if len(union_branches) > 1
             else []
         )
@@ -203,11 +307,24 @@ def _resolve_scope_outputs(
     for src_alias, src_obj in scope.sources.items():
         key = src_alias.lower()
         if isinstance(src_obj, Scope):
-            outs = _resolve_scope_outputs(src_obj, catalog, virtual_columns)
+            outs = _resolve_scope_outputs(
+                src_obj, catalog, virtual_columns, default_catalog, default_database
+            )
             sub_outputs[key] = outs
             sub_lookup[key] = {col_name.lower(): srcs for col_name, srcs, _ in outs}
         elif isinstance(src_obj, exp.Table) and src_obj.name:
-            table_sources[key] = _canonical_table_name(src_obj, catalog)
+            table_sources[key] = _canonical_table_name(
+                src_obj, catalog, default_catalog, default_database
+            )
+
+    lateral_bare = _extract_lateral_bindings(
+        scope.expression,
+        scope,
+        sub_lookup,
+        table_sources,
+        catalog,
+        virtual_columns,
+    )
 
     results: list[_ProjectedCol] = []
 
@@ -283,6 +400,7 @@ def _resolve_scope_outputs(
                 catalog,
                 virtual_columns,
                 proj_type,
+                lateral_bare=lateral_bare,
             ):
                 _merge_source_ref(resolved_srcs, ref)
 
@@ -295,6 +413,8 @@ def _collect_filter_columns(
     root_scope: Scope,
     catalog: Catalog,
     virtual_columns: dict[str, list[str]] | None = None,
+    default_catalog: str | None = None,
+    default_database: str | None = None,
 ) -> set[tuple[str, str]]:
     """Collect physical `(table, column)` pairs referenced in WHERE, JOIN ON, or HAVING."""
     filter_refs: set[tuple[str, str]] = set()
@@ -307,10 +427,23 @@ def _collect_filter_columns(
         for src_alias, src_obj in node.sources.items():
             key = src_alias.lower()
             if isinstance(src_obj, Scope):
-                outs = _resolve_scope_outputs(src_obj, catalog, virtual_columns)
+                outs = _resolve_scope_outputs(
+                    src_obj, catalog, virtual_columns, default_catalog, default_database
+                )
                 sub_lookup[key] = {col_name.lower(): srcs for col_name, srcs, _ in outs}
             elif isinstance(src_obj, exp.Table) and src_obj.name:
-                table_sources[key] = _canonical_table_name(src_obj, catalog)
+                table_sources[key] = _canonical_table_name(
+                    src_obj, catalog, default_catalog, default_database
+                )
+
+        lateral_bare = _extract_lateral_bindings(
+            node.expression,
+            node,
+            sub_lookup,
+            table_sources,
+            catalog,
+            virtual_columns,
+        )
 
         pred_exprs: list[exp.Expression] = []
         for clause_key in ("where", "having"):
@@ -331,6 +464,7 @@ def _collect_filter_columns(
                         catalog,
                         virtual_columns,
                         "DIRECT",
+                        lateral_bare=lateral_bare,
                     ):
                         filter_refs.add((src_tbl, src_col))
 
@@ -344,6 +478,7 @@ def _collect_filter_columns(
                     catalog,
                     virtual_columns,
                     "DIRECT",
+                    lateral_bare=lateral_bare,
                 ):
                     filter_refs.add((src_tbl, src_col))
 
@@ -353,6 +488,8 @@ def _collect_filter_columns(
 def _extract_target_and_query(
     expr: exp.Expression,
     catalog: Catalog,
+    default_catalog: str | None = None,
+    default_database: str | None = None,
 ) -> tuple[str, list[str] | None, exp.Expression] | None:
     """Extract `(target_table, explicit_columns, query_expr)` from INSERT/CTAS/CREATE VIEW."""
     if isinstance(expr, exp.Insert):
@@ -367,7 +504,7 @@ def _extract_target_and_query(
 
         if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
             return None
-        target_name = _canonical_table_name(tbl_node, catalog)
+        target_name = _canonical_table_name(tbl_node, catalog, default_catalog, default_database)
         if not target_cols:
             schema = catalog.get(target_name)
             if schema:
@@ -383,7 +520,7 @@ def _extract_target_and_query(
         tbl_node = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
         if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
             return None
-        target_name = _canonical_table_name(tbl_node, catalog)
+        target_name = _canonical_table_name(tbl_node, catalog, default_catalog, default_database)
         target_cols = None
         if isinstance(expr.this, exp.Schema):
             target_cols = [c.name for c in expr.this.expressions if hasattr(c, "name") and c.name]
@@ -403,7 +540,12 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
     for stmt in statements:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             continue
-        extracted = _extract_target_and_query(stmt.expression, catalog)
+        extracted = _extract_target_and_query(
+            stmt.expression,
+            catalog,
+            default_catalog=stmt.default_catalog,
+            default_database=stmt.default_database,
+        )
         if extracted is None:
             continue
         target_table, target_cols, query_expr = extracted
@@ -418,13 +560,19 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
     max_passes = max(len(extracted_stmts) + 1, 16)
     for _ in range(max_passes):
         changed = False
-        for _, target_table, target_cols, query_expr in extracted_stmts:
+        for stmt, target_table, target_cols, query_expr in extracted_stmts:
             if catalog.get(target_table) is not None:
                 continue
             root_scope = build_scope(query_expr)
             if root_scope is None:
                 continue
-            projected = _resolve_scope_outputs(root_scope, catalog, virtual_columns)
+            projected = _resolve_scope_outputs(
+                root_scope,
+                catalog,
+                virtual_columns,
+                stmt.default_catalog,
+                stmt.default_database,
+            )
             if not projected:
                 continue
             cols: list[str] = []
@@ -452,7 +600,12 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
             continue
 
         table_set.add(target_table)
-        src_tables = _collect_physical_tables(root_scope, catalog)
+        src_tables = _collect_physical_tables(
+            root_scope,
+            catalog,
+            stmt.default_catalog,
+            stmt.default_database,
+        )
         for src_tbl in sorted(src_tables):
             if src_tbl != target_table:
                 table_set.add(src_tbl)
@@ -460,7 +613,13 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                     TableEdge(source=src_tbl, target=target_table, file_path=stmt.file_path)
                 )
 
-        projected = _resolve_scope_outputs(root_scope, catalog, virtual_columns)
+        projected = _resolve_scope_outputs(
+            root_scope,
+            catalog,
+            virtual_columns,
+            stmt.default_catalog,
+            stmt.default_database,
+        )
         projected_source_keys: set[tuple[str, str]] = set()
         for idx, (out_name, srcs, tx_sql) in enumerate(projected):
             if tx_sql == _UNRESOLVED_STAR:
@@ -485,7 +644,15 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                     )
                 )
 
-        for src_tbl, src_col in sorted(_collect_filter_columns(root_scope, catalog, virtual_columns)):
+        for src_tbl, src_col in sorted(
+            _collect_filter_columns(
+                root_scope,
+                catalog,
+                virtual_columns,
+                stmt.default_catalog,
+                stmt.default_database,
+            )
+        ):
             if src_tbl == target_table:
                 continue
             if (src_tbl.lower(), src_col.lower()) in projected_source_keys:
@@ -536,6 +703,8 @@ def analyze_impact(
         ]
         if len(bare_matches) == 1:
             resolved_table = bare_matches[0]
+        elif len(bare_matches) > 1:
+            raise AmbiguousTableError(target_table, sorted(bare_matches))
 
     if target_column:
         return _analyze_column_impact(graph, resolved_table, target_column, direction)

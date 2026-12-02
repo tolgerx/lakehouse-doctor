@@ -1,0 +1,229 @@
+"""Canonical SQL lexical scanner shared across splitting, templates, comments, catalog, and online guards."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+
+_SCAN_START_RE = re.compile(r"--|#(?!\{)|/\*|\$\$|'|\"|`")
+_SINGLE_QUOTE_TOKEN_RE = re.compile(r"\\.|''|'")
+_DOUBLE_QUOTE_TOKEN_RE = re.compile(r'\\.|""|"')
+
+
+def iter_sql_segments(text: str) -> Iterator[tuple[str, int, int]]:
+    """Yield `(kind, start, end)` segments covering `text` contiguously.
+
+    Kinds:
+      - `'code'`: normal SQL tokens outside quotes and comments
+      - `'single'`: single-quoted string `'...'`
+      - `'double'`: double-quoted string/identifier `"..."`
+      - `'backtick'`: backtick-quoted identifier `` `...` ``
+      - `'dollar'`: dollar-quoted literal `$$...$$`
+      - `'line_comment'`: `-- ...` or MySQL `# ...` (excluding `#{var}` placeholders)
+      - `'block_comment'`: `/* ... */` (non-hint block comment)
+      - `'hint'`: `/*+ ... */` (optimizer hint block comment)
+    """
+    n = len(text)
+    i = 0
+    code_start = 0
+
+    while i < n:
+        match = _SCAN_START_RE.search(text, i)
+        if match is None:
+            if code_start < n:
+                yield ("code", code_start, n)
+            break
+
+        i = match.start()
+        if i > code_start:
+            yield ("code", code_start, i)
+
+        tok = match.group(0)
+        if tok == "--":
+            nl = text.find("\n", i + 2)
+            end = n if nl == -1 else nl
+            yield ("line_comment", i, end)
+        elif tok == "#":
+            nl = text.find("\n", i + 1)
+            end = n if nl == -1 else nl
+            yield ("line_comment", i, end)
+        elif tok == "/*":
+            close = text.find("*/", i + 2)
+            end = n if close == -1 else close + 2
+            kind = "hint" if (i + 2 < n and text[i + 2] == "+") else "block_comment"
+            yield (kind, i, end)
+        elif tok == "$$":
+            close = text.find("$$", i + 2)
+            end = n if close == -1 else close + 2
+            yield ("dollar", i, end)
+        elif tok == "'":
+            j = i + 1
+            end = n
+            while j < n:
+                qm = _SINGLE_QUOTE_TOKEN_RE.search(text, j)
+                if qm is None:
+                    break
+                if qm.group(0) == "'":
+                    end = qm.end()
+                    break
+                j = qm.end()
+            yield ("single", i, end)
+        elif tok == '"':
+            j = i + 1
+            end = n
+            while j < n:
+                qm = _DOUBLE_QUOTE_TOKEN_RE.search(text, j)
+                if qm is None:
+                    break
+                if qm.group(0) == '"':
+                    end = qm.end()
+                    break
+                j = qm.end()
+            yield ("double", i, end)
+        else:  # backtick
+            close = text.find("`", i + 1)
+            end = n if close == -1 else close + 1
+            yield ("backtick", i, end)
+
+        i = end
+        code_start = i
+
+
+def blank_sql_comments(text: str, keep_hints: bool = False) -> str:
+    """Replace SQL comments with spaces of identical length while preserving newlines."""
+    if "--" not in text and "/*" not in text and "#" not in text:
+        return text
+    parts: list[str] = []
+    for kind, start, end in iter_sql_segments(text):
+        seg = text[start:end]
+        if kind in {"line_comment", "block_comment"} or (kind == "hint" and not keep_hints):
+            parts.append("".join("\n" if c == "\n" else " " for c in seg))
+        else:
+            parts.append(seg)
+    return "".join(parts)
+
+
+def strip_non_hint_comments_scanned(text: str) -> str:
+    """Strip `--`, `#`, and `/* ... */` comments (preserving `/*+ ... */` hints and newlines)."""
+    if "--" not in text and "/*" not in text and "#" not in text:
+        return text
+    parts: list[str] = []
+    for kind, start, end in iter_sql_segments(text):
+        seg = text[start:end]
+        if kind == "line_comment":
+            continue
+        if kind == "block_comment":
+            nl = seg.count("\n")
+            if nl:
+                parts.append("\n" * nl)
+            continue
+        parts.append(seg)
+    return "".join(parts)
+
+
+def has_unquoted_semicolon(text: str) -> bool:
+    """Return True if `text` contains `;` in an active SQL code segment."""
+    return any(";" in text[start:end] for kind, start, end in iter_sql_segments(text) if kind == "code")
+
+
+def extract_balanced_parens_checked(text: str, open_idx: int) -> tuple[str, int, bool]:
+    """Extract content inside `(...)` starting at `open_idx`; return `(inner, close_idx, closed_ok)`."""
+    depth = 0
+    for kind, start, end in iter_sql_segments(text[open_idx:]):
+        if kind != "code":
+            continue
+        seg_start = open_idx + start
+        seg_end = open_idx + end
+        for idx in range(seg_start, seg_end):
+            ch = text[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return text[open_idx + 1 : idx], idx, True
+    return text[open_idx + 1 :], max(open_idx, len(text) - 1), False
+
+
+def has_balanced_parens(text: str) -> bool:
+    """Return True if parentheses in `text` (outside quotes and comments) are balanced."""
+    depth = 0
+    for kind, start, end in iter_sql_segments(text):
+        if kind != "code":
+            continue
+        for ch in text[start:end]:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth < 0:
+                    return False
+    return depth == 0
+
+
+def _strip_leading_comments_and_ws(text: str, base_line: int) -> tuple[str, int]:
+    """Strip leading whitespace and SQL comments while advancing the 1-based line number."""
+    n = len(text)
+    i = 0
+    line = base_line
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            if ch == "\n":
+                line += 1
+            i += 1
+            continue
+        if text.startswith("--", i) or (ch == "#" and (i + 1 >= n or text[i + 1] != "{")):
+            nl = text.find("\n", i)
+            if nl == -1:
+                return "", line
+            line += 1
+            i = nl + 1
+            continue
+        if text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return "", line
+            line += text[i : end + 2].count("\n")
+            i = end + 2
+            continue
+        break
+
+    return text[i:].rstrip(), line
+
+
+def split_sql_statements(content: str) -> list[tuple[str, int, int]]:
+    """Split SQL text into `(statement_sql, start_line, end_line)` ignoring strings/comments."""
+    statements: list[tuple[str, int, int]] = []
+    stmt_start_idx = 0
+    stmt_start_line = 1
+    cur_line = 1
+
+    for kind, start, end in iter_sql_segments(content):
+        if kind != "code":
+            cur_line += content[start:end].count("\n")
+            continue
+        for idx in range(start, end):
+            ch = content[idx]
+            if ch == ";":
+                raw_chunk = content[stmt_start_idx:idx]
+                cleaned, code_start_line = _strip_leading_comments_and_ws(
+                    raw_chunk, stmt_start_line
+                )
+                if cleaned:
+                    end_line = code_start_line + cleaned.count("\n")
+                    statements.append((cleaned, code_start_line, end_line))
+                stmt_start_idx = idx + 1
+                stmt_start_line = cur_line
+            elif ch == "\n":
+                cur_line += 1
+
+    if stmt_start_idx < len(content):
+        raw_chunk = content[stmt_start_idx:]
+        cleaned, code_start_line = _strip_leading_comments_and_ws(raw_chunk, stmt_start_line)
+        if cleaned:
+            end_line = code_start_line + cleaned.count("\n")
+            statements.append((cleaned, code_start_line, end_line))
+
+    return statements

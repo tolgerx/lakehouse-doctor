@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Set as AbstractSet
 from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp
@@ -107,7 +108,9 @@ def _collect_cte_names(root: exp.Expression) -> set[str]:
 def _resolve_select_tables(
     select: exp.Select,
     catalog: Catalog,
-    cte_names: set[str],
+    cte_names: AbstractSet[str],
+    default_catalog: str | None = None,
+    default_database: str | None = None,
 ) -> tuple[dict[str, TableSchema], list[tuple[str, TableSchema]]]:
     """Map local table aliases/names in a SELECT to Catalog `TableSchema` objects."""
     alias_map: dict[str, TableSchema] = {}
@@ -128,7 +131,11 @@ def _resolve_select_tables(
         if not tbl.db and not tbl.catalog and raw_name.lower() in cte_names:
             continue
         full_ref = format_table_ref(tbl)
-        schema = catalog.get(full_ref)
+        schema, _, _ = catalog.resolve_in_context(
+            full_ref,
+            default_catalog=default_catalog,
+            default_database=default_database,
+        )
         if schema is None:
             continue
 
@@ -251,13 +258,20 @@ class PartitionPruningDisabledRule(AuditRule):
             if config is not None
             else _COMMON_PARTITION_COLS
         )
-        cte_names = _collect_cte_names(stmt.expression)
+        ast_idx = stmt.get_ast_index()
+        cte_names = ast_idx.cte_names
         diagnostics: list[Diagnostic] = []
         seen: set[tuple[int, str]] = set()
         arith_types = (exp.Add, exp.Sub, exp.Mul, exp.Div)
 
-        for select in stmt.expression.find_all(exp.Select):
-            alias_map, _ = _resolve_select_tables(select, catalog, cte_names)
+        for select in ast_idx.selects:
+            alias_map, _ = _resolve_select_tables(
+                select,
+                catalog,
+                cte_names,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
             for pred in _predicate_roots(select):
                 pred_anchor = r"\bWHERE\b" if isinstance(pred, exp.Where) else r"\bON\b"
                 pred_min_line = find_line_in_statement(stmt, re.compile(pred_anchor, re.IGNORECASE))
@@ -481,7 +495,7 @@ def _collect_conjunctive_eq_pairs(
 
 def _cte_pushed_partition_cols(
     select: exp.Select,
-    stmt_root: exp.Expression,
+    all_selects: tuple[exp.Select, ...] | list[exp.Select],
     part_set: set[str],
 ) -> bool:
     """True if an outer SELECT referencing this CTE applies a partition predicate pushed into it."""
@@ -507,7 +521,7 @@ def _cte_pushed_partition_cols(
             c.name.lower() for c in proj.find_all(exp.Column) if c.name
         )
 
-    for outer_select in stmt_root.find_all(exp.Select):
+    for outer_select in all_selects:
         if outer_select is select:
             continue
         outer_from = _get_from_clause(outer_select)
@@ -548,6 +562,180 @@ def _cte_pushed_partition_cols(
     return False
 
 
+def _collect_constrained_refs(
+    expr: exp.Expression | None,
+    resolve_ref: Any,
+) -> set[tuple[str, str]]:
+    """Single-pass boolean-algebra extraction of directly constrained `(alias, col)` pairs."""
+    node = _unwrap_bool_expr(expr)
+    if node is None or isinstance(node, (exp.Is, exp.Not)):
+        return set()
+    if isinstance(node, exp.And):
+        return _collect_constrained_refs(node.this, resolve_ref) | _collect_constrained_refs(
+            node.expression, resolve_ref
+        )
+    if isinstance(node, exp.Or):
+        return _collect_constrained_refs(node.this, resolve_ref) & _collect_constrained_refs(
+            node.expression, resolve_ref
+        )
+    direct_cols, _ = _leaf_direct_bound_cols(node)
+    out: set[tuple[str, str]] = set()
+    for col in direct_cols:
+        resolved = resolve_ref(col)
+        if resolved is not None:
+            out.add(resolved)
+    return out
+
+
+def _has_dynamic_where_placeholder(preds: list[exp.Expression]) -> bool:
+    """True if a predicate contains a standalone template placeholder (e.g. `WHERE ${where_cond}`)."""
+    for pred in preds:
+        for node in pred.walk(
+            prune=lambda n, root=pred: n is not root
+            and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+        ):
+            if isinstance(node, exp.Literal) and node.this == "__lh_var__":
+                parent = node.parent
+                while isinstance(parent, exp.Paren):
+                    parent = parent.parent
+                if isinstance(parent, (exp.Where, exp.And, exp.Or, exp.Join)):
+                    return True
+    return False
+
+
+def _analyze_missing_partition_filters(
+    stmt: ParsedStatement,
+    catalog: Catalog,
+) -> tuple[list[Diagnostic], list[dict[str, Any]]]:
+    """Analyze partition filters on `stmt`; return `(diagnostics, indeterminate_checks)`."""
+    if stmt.expression is None or parse_table_ddl(stmt) is not None:
+        return [], []
+
+    ast_idx = stmt.get_ast_index()
+    cte_names = ast_idx.cte_names
+    diagnostics: list[Diagnostic] = []
+    indeterminate: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    seen_indet: set[str] = set()
+
+    for select in ast_idx.selects:
+        alias_map, referenced = _resolve_select_tables(
+            select,
+            catalog,
+            cte_names,
+            default_catalog=stmt.default_catalog,
+            default_database=stmt.default_database,
+        )
+        if not referenced:
+            continue
+        partition_selected = _partition_selected_aliases(select)
+        preds = _predicate_roots(select)
+
+        def _resolve_in_select(
+            col: exp.Column,
+            amap: dict[str, TableSchema] = alias_map,
+            refs: list[tuple[str, TableSchema]] = referenced,
+        ) -> tuple[str, str] | None:
+            return _col_ref_key(col, amap, refs)
+
+        constrained_refs: set[tuple[str, str]] = set()
+        for pred in preds:
+            constrained_refs.update(_collect_constrained_refs(pred, _resolve_in_select))
+
+        eq_pairs: list[tuple[exp.Column, exp.Column]] = []
+        for pred in preds:
+            _collect_conjunctive_eq_pairs(pred, eq_pairs)
+
+        eq_key_pairs: list[tuple[tuple[str, str], tuple[str, str]]] = []
+        for c1, c2 in eq_pairs:
+            k1 = _resolve_in_select(c1)
+            k2 = _resolve_in_select(c2)
+            if k1 is not None and k2 is not None and k1 != k2:
+                eq_key_pairs.append((k1, k2))
+
+        while eq_key_pairs:
+            added = False
+            for k1, k2 in eq_key_pairs:
+                if k1 in constrained_refs and k2 not in constrained_refs:
+                    constrained_refs.add(k2)
+                    added = True
+                elif k2 in constrained_refs and k1 not in constrained_refs:
+                    constrained_refs.add(k1)
+                    added = True
+            if not added:
+                break
+
+        has_dynamic_pred = _has_dynamic_where_placeholder(preds)
+
+        for alias, schema in referenced:
+            if not schema.partition_columns:
+                continue
+            part_set = {p.lower() for p in schema.partition_columns}
+
+            has_filter = alias in partition_selected or schema.name.lower() in partition_selected
+            if not has_filter:
+                has_filter = any((alias, pcol) in constrained_refs for pcol in part_set)
+
+            if not has_filter and _cte_pushed_partition_cols(select, ast_idx.selects, part_set):
+                has_filter = True
+
+            if has_filter:
+                continue
+
+            dedup_key = schema.full_name.lower()
+            line = find_line_in_statement(
+                stmt,
+                re.compile(rf"\b(?:FROM|JOIN)\s+[`\w.]*{re.escape(schema.name)}\b", re.IGNORECASE),
+            )
+            if line == stmt.start_line:
+                line = find_line_in_statement(stmt, schema.name)
+
+            if has_dynamic_pred:
+                if dedup_key not in seen_indet:
+                    seen_indet.add(dedup_key)
+                    indeterminate.append(
+                        {
+                            "rule_id": "LH202",
+                            "table": schema.full_name,
+                            "file_path": stmt.file_path,
+                            "line": line,
+                            "reason": "Dynamic template predicate placeholder prevents static partition-filter verification.",
+                        }
+                    )
+                continue
+
+            if dedup_key not in seen:
+                seen.add(dedup_key)
+                parts_str = ", ".join(schema.partition_columns)
+                diagnostics.append(
+                    make_diagnostic(
+                        MissingPartitionFilterRule.spec,
+                        stmt,
+                        line,
+                        f"Partitioned table `{schema.full_name}` (partitioned by `{parts_str}`) is scanned without a partition predicate.",
+                        f"Add a filter on `{parts_str}` in `WHERE` (or `JOIN ... ON` for outer-joined tables).",
+                    )
+                )
+    return diagnostics, indeterminate
+
+
+def detect_indeterminate_lh202(
+    stmt: ParsedStatement,
+    catalog: Catalog,
+) -> list[dict[str, Any]]:
+    """Return dynamic-template indeterminate partition check records for `stmt`."""
+    _, indet = _analyze_missing_partition_filters(stmt, catalog)
+    return indet
+
+
+def analyze_missing_partition_filters(
+    stmt: ParsedStatement,
+    catalog: Catalog,
+) -> tuple[list[Diagnostic], list[dict[str, Any]]]:
+    """Public single-pass LH202 analysis returning `(diagnostics, indeterminate_checks)`."""
+    return _analyze_missing_partition_filters(stmt, catalog)
+
+
 class MissingPartitionFilterRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH202",
@@ -562,121 +750,7 @@ class MissingPartitionFilterRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        if stmt.expression is None or parse_table_ddl(stmt) is not None:
-            return []
-
-        cte_names = _collect_cte_names(stmt.expression)
-        diagnostics: list[Diagnostic] = []
-        seen: set[str] = set()
-
-        for select in stmt.expression.find_all(exp.Select):
-            alias_map, referenced = _resolve_select_tables(select, catalog, cte_names)
-            if not referenced:
-                continue
-            partition_selected = _partition_selected_aliases(select)
-            preds = _predicate_roots(select)
-
-            # Seed directly constant/parameter-constrained column refs across conjunctive & OR-balanced predicates,
-            # then propagate equivalence across conjunctive col_a = col_b predicates.
-            constrained_refs: set[tuple[str, str]] = set()
-            all_ref_keys: set[tuple[str, str]] = set()
-            for alias, schema in referenced:
-                for pcol in schema.partition_columns:
-                    all_ref_keys.add((alias, pcol.lower()))
-                for cname in schema.columns:
-                    all_ref_keys.add((alias, cname.lower()))
-
-            for key in all_ref_keys:
-                def _match_exact_ref(
-                    col: exp.Column,
-                    target: tuple[str, str] = key,
-                    amap: dict[str, TableSchema] = alias_map,
-                    refs: list[tuple[str, TableSchema]] = referenced,
-                ) -> bool:
-                    return _col_ref_key(col, amap, refs) == target
-
-                if any(_predicate_constrains_target(p, _match_exact_ref) for p in preds):
-                    constrained_refs.add(key)
-
-            eq_pairs: list[tuple[exp.Column, exp.Column]] = []
-            for pred in preds:
-                _collect_conjunctive_eq_pairs(pred, eq_pairs)
-
-            eq_key_pairs: list[tuple[tuple[str, str], tuple[str, str]]] = []
-            for c1, c2 in eq_pairs:
-                k1 = _col_ref_key(c1, alias_map, referenced)
-                k2 = _col_ref_key(c2, alias_map, referenced)
-                if k1 is not None and k2 is not None and k1 != k2:
-                    eq_key_pairs.append((k1, k2))
-
-            while eq_key_pairs:
-                added = False
-                for k1, k2 in eq_key_pairs:
-                    if k1 in constrained_refs and k2 not in constrained_refs:
-                        constrained_refs.add(k2)
-                        added = True
-                    elif k2 in constrained_refs and k1 not in constrained_refs:
-                        constrained_refs.add(k1)
-                        added = True
-                if not added:
-                    break
-
-            def _resolve_in_select(
-                col: exp.Column,
-                amap: dict[str, TableSchema] = alias_map,
-                refs: list[tuple[str, TableSchema]] = referenced,
-            ) -> tuple[str, str] | None:
-                return _col_ref_key(col, amap, refs)
-
-            for alias, schema in referenced:
-                if not schema.partition_columns:
-                    continue
-                part_set = {p.lower() for p in schema.partition_columns}
-
-                has_filter = alias in partition_selected or schema.name.lower() in partition_selected
-                if not has_filter:
-                    def _matches_table_part(
-                        col: exp.Column,
-                        t_alias: str = alias,
-                        t_parts: set[str] = part_set,
-                        amap: dict[str, TableSchema] = alias_map,
-                        refs: list[tuple[str, TableSchema]] = referenced,
-                    ) -> bool:
-                        resolved = _col_ref_key(col, amap, refs)
-                        return resolved is not None and resolved[0] == t_alias and resolved[1] in t_parts
-
-                    has_filter = any(
-                        _predicate_constrains_target(
-                            pred,
-                            _matches_table_part,
-                            constrained_refs=constrained_refs,
-                            resolve_ref=_resolve_in_select,
-                        )
-                        for pred in preds
-                    )
-
-                if not has_filter and _cte_pushed_partition_cols(select, stmt.expression, part_set):
-                    has_filter = True
-
-                dedup_key = schema.full_name.lower()
-                if not has_filter and dedup_key not in seen:
-                    seen.add(dedup_key)
-                    line = find_line_in_statement(
-                        stmt,
-                        re.compile(rf"\b(?:FROM|JOIN)\s+[`\w.]*{re.escape(schema.name)}\b", re.IGNORECASE),
-                    )
-                    if line == stmt.start_line:
-                        line = find_line_in_statement(stmt, schema.name)
-                    parts_str = ", ".join(schema.partition_columns)
-                    diagnostics.append(
-                        make_diagnostic(
-                            self.spec,
-                            stmt,
-                            line,
-                            f"Partitioned table `{schema.full_name}` (partitioned by `{parts_str}`) is scanned without a partition predicate.",
-                            f"Add a filter on `{parts_str}` in `WHERE` (or `JOIN ... ON` for outer-joined tables).",
-                        )
-                    )
+        diagnostics, _ = _analyze_missing_partition_filters(stmt, catalog)
         return diagnostics
 
 
@@ -697,12 +771,19 @@ class ImplicitTypeCastRule(AuditRule):
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
-        cte_names = _collect_cte_names(stmt.expression)
+        ast_idx = stmt.get_ast_index()
+        cte_names = ast_idx.cte_names
         diagnostics: list[Diagnostic] = []
         seen: set[tuple[int, str]] = set()
 
-        for select in stmt.expression.find_all(exp.Select):
-            alias_map, _ = _resolve_select_tables(select, catalog, cte_names)
+        for select in ast_idx.selects:
+            alias_map, _ = _resolve_select_tables(
+                select,
+                catalog,
+                cte_names,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
             if not alias_map:
                 continue
 
@@ -760,7 +841,14 @@ class SelectStarRule(AuditRule):
 
         diagnostics: list[Diagnostic] = []
         seen_lines: set[int] = set()
-        for select in stmt.expression.find_all(exp.Select):
+        skip_cte_star = config is not None and config.audit.allow_cte_select_star
+        for select in stmt.get_ast_index().selects:
+            if skip_cte_star:
+                parent = select.parent
+                if isinstance(parent, exp.Union):
+                    parent = parent.parent
+                if isinstance(parent, exp.CTE):
+                    continue
             for proj in select.expressions:
                 if isinstance(proj, exp.Star) or (
                     isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star)
@@ -814,11 +902,12 @@ class InsertWithoutColumnListRule(AuditRule):
                 return []
             target_name = header.group(1)
 
+        line = find_line_in_statement(stmt, re.compile(r"\bINSERT\b", re.IGNORECASE))
         return [
             make_diagnostic(
                 self.spec,
                 stmt,
-                stmt.start_line,
+                line,
                 f"INSERT into `{target_name}` omits explicit target column list.",
                 f"Specify target columns explicitly: `INSERT ... {target_name} (col1, col2, ...) SELECT ...`.",
             )
@@ -890,7 +979,7 @@ class UnconstrainedJoinRule(AuditRule):
             return []
 
         diagnostics: list[Diagnostic] = []
-        for select in stmt.expression.find_all(exp.Select):
+        for select in stmt.get_ast_index().selects:
             for join in select.args.get("joins") or []:
                 on_expr = join.args.get("on")
                 using_expr = join.args.get("using")
@@ -974,8 +1063,12 @@ class MultipleCountDistinctRule(AuditRule):
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
+        ast_idx = stmt.get_ast_index()
+        if not ast_idx.has_distinct_count:
+            return []
+
         diagnostics: list[Diagnostic] = []
-        for select in stmt.expression.find_all(exp.Select):
+        for select in ast_idx.selects:
             distinct_counts = 0
             for proj in select.expressions:
                 for cnt in proj.find_all(exp.Count):
@@ -1013,7 +1106,7 @@ class LeadingWildcardLikeRule(AuditRule):
             return []
 
         diagnostics: list[Diagnostic] = []
-        for like_node in stmt.expression.find_all((exp.Like, exp.ILike)):
+        for like_node in stmt.get_ast_index().likes:
             rhs = like_node.expression
             if isinstance(rhs, exp.Literal) and rhs.is_string and str(rhs.this).startswith("%"):
                 line = find_line_in_statement(stmt, like_node.sql())
@@ -1085,7 +1178,9 @@ class SqlParseErrorRule(AuditRule):
 def _has_unknown_source(
     select: exp.Select,
     catalog: Catalog,
-    cte_names: set[str],
+    cte_names: AbstractSet[str],
+    default_catalog: str | None = None,
+    default_database: str | None = None,
 ) -> bool:
     sources: list[exp.Expression] = []
     from_clause = _get_from_clause(select)
@@ -1103,7 +1198,11 @@ def _has_unknown_source(
         if not src.db and not src.catalog and src.name.lower() in cte_names:
             return True
         full_ref = format_table_ref(src)
-        schema = catalog.get(full_ref)
+        schema, _, _ = catalog.resolve_in_context(
+            full_ref,
+            default_catalog=default_catalog,
+            default_database=default_database,
+        )
         if schema is None or not schema.columns:
             return True
     return False
@@ -1173,26 +1272,34 @@ class UnknownColumnRule(AuditRule):
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             return []
 
-        cte_names = _collect_cte_names(stmt.expression)
+        ast_idx = stmt.get_ast_index()
+        cte_names = ast_idx.cte_names
         is_flink_tvf = bool(_FLINK_TVF_SQL_RE.search(stmt.sql))
         diagnostics: list[Diagnostic] = []
         seen: set[tuple[int, str]] = set()
 
-        for select in stmt.expression.find_all(exp.Select):
-            alias_map, _ = _resolve_select_tables(select, catalog, cte_names)
+        for select in ast_idx.selects:
+            alias_map, _ = _resolve_select_tables(
+                select,
+                catalog,
+                cte_names,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
             if not alias_map:
                 continue
 
-            unknown_src = _has_unknown_source(select, catalog, cte_names)
+            unknown_src = _has_unknown_source(
+                select,
+                catalog,
+                cte_names,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
             output_aliases = {proj.alias.lower() for proj in select.expressions if proj.alias}
             lat_tables, lat_cols = _collect_lateral_aliases(select)
 
-            for node in select.walk(
-                prune=lambda n, cur_sel=select: n is not cur_sel
-                and isinstance(n, (exp.Subquery, exp.Select, exp.Union, exp.CTE))
-            ):
-                if not isinstance(node, exp.Column):
-                    continue
+            for node in ast_idx.columns_by_select.get(id(select), ()):
                 if isinstance(node.this, exp.Star) or not node.name:
                     continue
                 if node.name.lower().startswith(_SYSTEM_COLUMN_PREFIXES):
@@ -1337,7 +1444,11 @@ class InsertColumnMismatchRule(AuditRule):
             return []
 
         full_ref = format_table_ref(tbl_node)
-        target_schema = catalog.get(full_ref)
+        target_schema, _, _ = catalog.resolve_in_context(
+            full_ref,
+            default_catalog=stmt.default_catalog,
+            default_database=stmt.default_database,
+        )
         diagnostics: list[Diagnostic] = []
 
         if target_schema is not None and target_schema.columns and explicit_cols:
@@ -1397,8 +1508,14 @@ class InsertColumnMismatchRule(AuditRule):
         if target_schema is None or not target_schema.columns:
             return diagnostics
 
-        cte_names = _collect_cte_names(stmt.expression)
-        alias_map, _ = _resolve_select_tables(src_select, catalog, cte_names)
+        cte_names = stmt.get_ast_index().cte_names
+        alias_map, _ = _resolve_select_tables(
+            src_select,
+            catalog,
+            cte_names,
+            default_catalog=stmt.default_catalog,
+            default_database=stmt.default_database,
+        )
         for idx, (tgt_name, proj) in enumerate(zip(expected_cols, src_select.expressions, strict=True), start=1):
             tgt_col = target_schema.get_column(tgt_name)
             if tgt_col is None or tgt_col.normalized_type == "UNKNOWN":
@@ -1462,7 +1579,11 @@ class UnpartitionedInsertOverwriteRule(AuditRule):
         if not target_name or has_partition_clause:
             return []
 
-        schema = catalog.get(target_name)
+        schema, _, _ = catalog.resolve_in_context(
+            target_name,
+            default_catalog=stmt.default_catalog,
+            default_database=stmt.default_database,
+        )
         if schema is None or not schema.partition_columns:
             return []
 

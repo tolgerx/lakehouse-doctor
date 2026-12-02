@@ -14,13 +14,63 @@ from .config import DoctorConfig, load_config
 from .dqc import generate_dqc
 from .formatters import compute_audit_scorecard
 from .lineage import analyze_impact, build_lineage
-from .models import SEVERITY_ORDER, Severity
-from .online import explain_statements_online, fetch_online_catalog, merge_catalogs
+from .models import SEVERITY_ORDER, Catalog, Severity
+from .online import (
+    collect_missing_table_refs,
+    explain_statements_online,
+    fetch_online_catalog,
+    merge_catalogs,
+    parse_dsn,
+)
 from .parser import discover_sql_files, parse_sql_files, parse_sql_text
 from .profile_analyzer import analyze_profile, diff_profiles
-from .rules import finalize_diagnostics, run_audit_with_report
+from .rules import RULE_SPECS, finalize_diagnostics, run_audit_with_report
 
 _SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
+_RULES_RESOURCE_URI = "lakehouse-doctor://rules/catalog"
+
+_RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "uri": _RULES_RESOURCE_URI,
+        "name": "Lakehouse Doctor Rules Reference",
+        "description": "Catalog of LH001-LH212 static SQL audit rules, LP001-LP009 profile rules, and LE001.",
+        "mimeType": "text/markdown",
+    }
+]
+
+
+def _render_rules_markdown() -> str:
+    lines = [
+        "# Lakehouse Doctor Rules Catalog",
+        "",
+        "## SQL & DDL Static Rules",
+        "",
+        "| Rule ID | Severity | Title | Description |",
+        "| :--- | :--- | :--- | :--- |",
+    ]
+    for spec in sorted(RULE_SPECS.values(), key=lambda r: r.rule_id):
+        lines.append(
+            f"| `{spec.rule_id}` | `{spec.severity.value}` | {spec.title} | {spec.description} |"
+        )
+    lines.extend(
+        [
+            "",
+            "## Query Profile Rules (`LP001`–`LP009`)",
+            "- `LP001`: Instance time/row skew (`>= 3x`)",
+            "- `LP002`: Dominant bottleneck operator time share",
+            "- `LP003`: Low scan selectivity (`< 20%` on heavy scans)",
+            "- `LP004`: Large BROADCAST join memory / probe fan-out",
+            "- `LP005`: High operator peak memory or disk spill",
+            "- `LP006`: Heavy EXCHANGE shuffle volume or time share",
+            "- `LP007`: Pipeline dependency / Runtime Filter wait stall",
+            "- `LP008`: Inverted Hash Join build/probe row ratio",
+            "- `LP009`: Low pre-aggregation reduction ratio",
+            "",
+            "## Online Validation (`LE001`)",
+            "- `LE001`: Read-only Doris/StarRocks FE `EXPLAIN` error (`explain=True` + DSN)",
+        ]
+    )
+    return "\n".join(lines)
 
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -79,11 +129,22 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Serialize compact JSON without extra indentation whitespace (default: `true`).",
                     "default": True,
                 },
+                "changed_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional relative file paths to audit while using the full project catalog.",
+                },
                 "config_path": {
                     "type": "string",
                     "description": "Optional path to `.lh-doctor.toml`.",
                 },
             },
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
         },
     },
     {
@@ -125,6 +186,12 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
             },
         },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
     },
     {
         "name": "trace_impact",
@@ -158,6 +225,12 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "required": ["path"],
         },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
     },
     {
         "name": "analyze_profile",
@@ -188,6 +261,12 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "description": "Optional path to `.lh-doctor.toml`.",
                 },
             },
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
         },
     },
     {
@@ -226,6 +305,12 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
             },
         },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
     },
     {
         "name": "generate_dqc",
@@ -256,12 +341,24 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "required": ["path"],
         },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
     },
 ]
 
 
 class LakehouseMcpServer:
-    """In-process JSON-RPC 2.0 handler implementing the MCP server toolset."""
+    """In-process JSON-RPC 2.0 handler implementing the MCP server toolset with resident caching."""
+
+    def __init__(self) -> None:
+        self._project_cache: dict[
+            tuple[str, str, tuple[str, ...]],
+            tuple[tuple[tuple[str, int, int], ...], list[Any], Catalog, int],
+        ] = {}
 
     def handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Process a single JSON-RPC 2.0 request or notification."""
@@ -281,7 +378,7 @@ class LakehouseMcpServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": protocol_version,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": {
                         "name": "lakehouse-doctor",
                         "version": __version__,
@@ -297,6 +394,38 @@ class LakehouseMcpServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {"tools": _TOOL_DEFINITIONS},
+            }
+
+        if method == "resources/list":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"resources": _RESOURCE_DEFINITIONS},
+            }
+
+        if method == "resources/read":
+            uri = params.get("uri", "")
+            if uri == _RULES_RESOURCE_URI:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [
+                            {
+                                "uri": uri,
+                                "mimeType": "text/markdown",
+                                "text": _render_rules_markdown(),
+                            }
+                        ]
+                    },
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": f"Unknown resource URI: {uri}",
+                },
             }
 
         if method == "tools/call":
@@ -320,6 +449,7 @@ class LakehouseMcpServer:
                                 "text": serialized,
                             }
                         ],
+                        "structuredContent": payload,
                         "isError": False,
                     },
                 }
@@ -357,44 +487,93 @@ class LakehouseMcpServer:
             return self._tool_generate_dqc(args)
         raise ValueError(f"Unknown tool: {name}")
 
-    def _load_statements(
+    def _load_project_bundle(
+        self,
+        path_arg: str,
+        config: DoctorConfig | None = None,
+        dialect_override: str | None = None,
+    ) -> tuple[list[Any], Catalog, int]:
+        dialect = dialect_override or (config.dialect if config is not None else "auto")
+        excludes = tuple(config.audit.exclude) if config is not None else ()
+        files = discover_sql_files(path_arg, exclude_patterns=list(excludes))
+        if not files:
+            raise FileNotFoundError(f"No .sql files found under '{path_arg}'")
+
+        resolved_root = str(Path(path_arg).resolve())
+        cache_key = (resolved_root, dialect, excludes)
+        fingerprint: list[tuple[str, int, int]] = []
+        for f in files:
+            st = f.stat()
+            fingerprint.append((f.as_posix(), st.st_mtime_ns, st.st_size))
+        fp_tuple = tuple(fingerprint)
+
+        cached = self._project_cache.get(cache_key)
+        if cached is not None and cached[0] == fp_tuple:
+            return cached[1], cached[2], cached[3]
+
+        statements = parse_sql_files(
+            path_arg, dialect=dialect, exclude_patterns=list(excludes)
+        )
+        catalog = build_catalog(statements)
+        self._project_cache[cache_key] = (fp_tuple, statements, catalog, len(files))
+        return statements, catalog, len(files)
+
+    def _load_statements_and_catalog(
         self,
         args: dict[str, Any],
         config: DoctorConfig | None = None,
-    ) -> tuple[list[Any], int]:
-        dialect = args.get("dialect") or (config.dialect if config is not None else "auto")
-        excludes = config.audit.exclude if config is not None else None
+    ) -> tuple[list[Any], Catalog, int]:
         if args.get("path"):
-            files = discover_sql_files(args["path"], exclude_patterns=excludes)
-            if not files:
-                raise FileNotFoundError(f"No .sql files found under '{args['path']}'")
-            return (
-                parse_sql_files(args["path"], dialect=dialect, exclude_patterns=excludes),
-                len(files),
+            return self._load_project_bundle(
+                str(args["path"]),
+                config=config,
+                dialect_override=args.get("dialect"),
             )
 
         sql = args.get("sql")
         if not sql:
             raise ValueError("Either `path` or `sql` must be provided.")
+        dialect = args.get("dialect") or (config.dialect if config is not None else "auto")
         ddl_context = args.get("ddl_context") or ""
         combined = f"{ddl_context}\n{sql}".strip() if ddl_context else sql
-        return parse_sql_text(combined, file_path="<inline>", dialect=dialect), 1
+        stmts = parse_sql_text(combined, file_path="<inline>", dialect=dialect)
+        return stmts, build_catalog(stmts), 1
 
     def _tool_audit_sql(self, args: dict[str, Any]) -> dict[str, Any]:
         config = load_config(target=args.get("path"), config_path=args.get("config_path"))
-        statements, file_count = self._load_statements(args, config)
-        catalog = build_catalog(statements)
+        statements, catalog, file_count = self._load_statements_and_catalog(args, config)
         dsn = args.get("dsn") or os.environ.get("LH_DOCTOR_DSN")
         explain = bool(args.get("explain", False))
         if explain and not dsn:
             raise ValueError("`explain=True` requires `LH_DOCTOR_DSN` or `dsn`.")
         if dsn:
-            catalog = merge_catalogs(catalog, fetch_online_catalog(str(dsn)))
+            parse_dsn(str(dsn))
+            missing_refs = collect_missing_table_refs(statements, catalog)
+            if missing_refs:
+                catalog = merge_catalogs(
+                    catalog, fetch_online_catalog(str(dsn), tables=missing_refs)
+                )
+
+        changed_raw = args.get("changed_files")
+        target_files: set[str] | None = None
+        if changed_raw:
+            target_files = {str(p).replace("\\", "/").lstrip("./") for p in changed_raw if str(p).strip()}
+            file_count = len(target_files)
+
         diagnostics, coverage = run_audit_with_report(
-            statements, catalog, config=config, file_count=file_count
+            statements,
+            catalog,
+            config=config,
+            file_count=file_count,
+            target_files=target_files,
         )
         if explain and dsn:
-            explain_diags = explain_statements_online(str(dsn), statements)
+            explain_targets = (
+                [s for s in statements if s.file_path in target_files]
+                if target_files is not None
+                else statements
+            )
+            explain_diags = explain_statements_online(str(dsn), explain_targets)
             diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
 
         min_sev_raw = str(args.get("min_severity", "INFO")).strip().upper()
@@ -417,8 +596,8 @@ class LakehouseMcpServer:
 
         return {
             "summary": {
-                "files_scanned": file_count,
-                "statements_scanned": len(statements),
+                "files_scanned": coverage.files_scanned,
+                "statements_scanned": coverage.statements_total,
                 "catalog_tables": len(catalog.tables),
                 "total": len(diagnostics),
                 "returned_count": len(returned),
@@ -427,7 +606,7 @@ class LakehouseMcpServer:
                 "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
                 "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
                 "scorecard": compute_audit_scorecard(
-                    diagnostics, statement_count=len(statements)
+                    diagnostics, statement_count=coverage.statements_total
                 ),
             },
             "coverage": coverage.to_dict(),
@@ -436,8 +615,7 @@ class LakehouseMcpServer:
 
     def _tool_inspect_catalog(self, args: dict[str, Any]) -> dict[str, Any]:
         config = load_config(target=args.get("path"), config_path=args.get("config_path"))
-        statements, _ = self._load_statements(args, config)
-        catalog = build_catalog(statements)
+        statements, catalog, _ = self._load_statements_and_catalog(args, config)
         dsn = args.get("dsn") or os.environ.get("LH_DOCTOR_DSN")
         if dsn:
             catalog = merge_catalogs(catalog, fetch_online_catalog(str(dsn)))
@@ -448,12 +626,7 @@ class LakehouseMcpServer:
         if not path:
             raise ValueError("`path` is required.")
         config = load_config(target=path, config_path=args.get("config_path"))
-        statements = parse_sql_files(
-            path,
-            dialect=config.dialect,
-            exclude_patterns=config.audit.exclude,
-        )
-        catalog = build_catalog(statements)
+        statements, catalog, _ = self._load_project_bundle(str(path), config=config)
         graph = build_lineage(statements, catalog)
         direction = args.get("direction", "downstream")
 
@@ -524,12 +697,7 @@ class LakehouseMcpServer:
         if not path:
             raise ValueError("`path` is required.")
         config = load_config(target=path, config_path=args.get("config_path"))
-        statements = parse_sql_files(
-            path,
-            dialect=config.dialect,
-            exclude_patterns=config.audit.exclude,
-        )
-        catalog = build_catalog(statements)
+        statements, catalog, _ = self._load_project_bundle(str(path), config=config)
         graph = build_lineage(statements, catalog)
         suite = generate_dqc(
             catalog,
@@ -542,7 +710,7 @@ class LakehouseMcpServer:
         return payload
 
 
-def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
+def _read_message(stream: BinaryIO) -> tuple[Any | None, str]:
     """Read one JSON-RPC message (supporting both newline-delimited and Content-Length framing)."""
     while True:
         line = stream.readline()
@@ -554,15 +722,18 @@ def _read_message(stream: BinaryIO) -> tuple[dict[str, Any] | None, str]:
 
         low = stripped.lower()
         if low.startswith(b"content-length:"):
-            length = int(stripped.split(b":", 1)[1].strip())
+            raw_len = stripped.split(b":", 1)[1].strip()
+            length = int(raw_len)
+            if length < 0:
+                raise ValueError(f"Negative Content-Length: {length}")
             # Consume remaining headers until empty line
             while True:
                 hdr = stream.readline()
                 if not hdr or not hdr.strip():
                     break
             body = stream.read(length)
-            if not body:
-                return None, "lsp"
+            if not body or len(body) < length:
+                raise ValueError("Truncated Content-Length frame body")
             return json.loads(body.decode("utf-8")), "lsp"
 
         return json.loads(stripped.decode("utf-8")), "ndjson"
@@ -582,15 +753,39 @@ def serve_stdio(
     in_stream: BinaryIO | None = None,
     out_stream: BinaryIO | None = None,
 ) -> None:
-    """Run the MCP JSON-RPC 2.0 server over stdin/stdout until EOF."""
+    """Run the MCP JSON-RPC 2.0 server over stdin/stdout until EOF without crashing on malformed input."""
     stdin_bin = in_stream or getattr(sys.stdin, "buffer", sys.stdin)
     stdout_bin = out_stream or getattr(sys.stdout, "buffer", sys.stdout)
     server = LakehouseMcpServer()
 
     while True:
-        msg, framing = _read_message(stdin_bin)
+        framing = "ndjson"
+        try:
+            msg, framing = _read_message(stdin_bin)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            _write_message(
+                stdout_bin,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                },
+                framing,
+            )
+            continue
         if msg is None:
             break
+        if not isinstance(msg, dict):
+            _write_message(
+                stdout_bin,
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request: expected JSON object"},
+                },
+                framing,
+            )
+            continue
         response = server.handle_message(msg)
         if response is not None:
             _write_message(stdout_bin, response, framing)

@@ -11,7 +11,13 @@ from .models import (
     ColumnInfo,
     ParsedStatement,
     TableSchema,
+    format_table_ref,
     normalize_type_family,
+)
+from .sql_scanner import (
+    blank_sql_comments,
+    extract_balanced_parens_checked,
+    has_balanced_parens,
 )
 
 _CREATE_TABLE_RE = re.compile(
@@ -63,68 +69,8 @@ def _split_dotted_name(raw: str) -> list[str]:
 
 
 def _blank_sql_comments(text: str) -> str:
-    """Replace `--` line comments and `/* */` block comments with spaces, preserving length.
-
-    String literals and quoted identifiers are untouched, so column lists containing comments such as
-    `change_type STRING, -- INSERT, UPDATE, DELETE` can be split on commas safely.
-    """
-    out = list(text)
-    n = len(text)
-    i = 0
-    in_single = in_double = in_backtick = False
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"' and nxt == '"':
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if in_backtick:
-            if ch == "`":
-                in_backtick = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "`":
-            in_backtick = True
-        elif ch == "-" and nxt == "-":
-            end = text.find("\n", i)
-            end = n if end == -1 else end
-            for k in range(i, end):
-                out[k] = " "
-            i = end
-            continue
-        elif ch == "/" and nxt == "*":
-            close = text.find("*/", i + 2)
-            end = n if close == -1 else close + 2
-            for k in range(i, end):
-                if text[k] != "\n":
-                    out[k] = " "
-            i = end
-            continue
-        i += 1
-    return "".join(out)
+    """Replace `--`, `#`, and `/* */` comments with spaces, preserving length and newlines."""
+    return blank_sql_comments(text, keep_hints=False)
 
 
 def _first_bare_identifier(args_text: str) -> str | None:
@@ -185,102 +131,18 @@ def _partition_spec(text: str) -> list[tuple[str, str | None]]:
 
 def _extract_balanced_parens_checked(text: str, open_idx: int) -> tuple[str, int, bool]:
     """Extract content inside `(...)` starting at `open_idx`; return `(inner, close_idx, closed_ok)`."""
-    depth = 0
-    in_single = False
-    in_double = False
-    in_backtick = False
-    n = len(text)
-    i = open_idx
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
-            continue
-        if in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if in_backtick:
-            if ch == "`":
-                in_backtick = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "`":
-            in_backtick = True
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return text[open_idx + 1 : i], i, True
-        i += 1
-    return text[open_idx + 1 :], n - 1, False
+    return extract_balanced_parens_checked(text, open_idx)
 
 
 def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
     """Extract content inside balanced `(...)` starting at `open_idx`."""
-    inner, close_idx, _ = _extract_balanced_parens_checked(text, open_idx)
+    inner, close_idx, _ = extract_balanced_parens_checked(text, open_idx)
     return inner, close_idx
 
 
 def _has_balanced_parens(text: str) -> bool:
-    """Return True if all parentheses in `text` (outside quotes) are balanced."""
-    depth = 0
-    in_single = in_double = in_backtick = False
-    n = len(text)
-    i = 0
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-        elif in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-        elif in_backtick:
-            if ch == "`":
-                in_backtick = False
-        elif ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "`":
-            in_backtick = True
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
-                return False
-        i += 1
-    return depth == 0
+    """Return True if all parentheses in `text` (outside quotes and comments) are balanced."""
+    return has_balanced_parens(text)
 
 
 def _split_top_level_commas(text: str) -> list[str]:
@@ -540,8 +402,8 @@ def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
         return None
 
     parts = _split_dotted_name(header_match.group(1))
-    catalog_name = parts[-3] if len(parts) >= 3 else None
-    database = parts[-2] if len(parts) >= 2 else None
+    catalog_name = parts[-3] if len(parts) >= 3 else stmt.default_catalog
+    database = parts[-2] if len(parts) >= 2 else stmt.default_database
     table_name = parts[-1]
     if not _IDENT_RE.fullmatch(table_name):
         # `${var}`-only names carry no schema information; never register a placeholder table
@@ -728,14 +590,20 @@ def _sync_metadata_col_lists(schema: TableSchema, old_col: str, new_col: str | N
 
 def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
     """Apply `ALTER TABLE ADD/DROP/RENAME/MODIFY COLUMN` mutations to an existing `Catalog` table."""
-    clean = _blank_sql_comments(stmt.sql)
+    clean = _blank_sql_comments(stmt.sql).rstrip()
+    if clean.endswith(";"):
+        clean = clean[:-1].rstrip()
     match = _ALTER_TABLE_RE.match(clean)
     if not match:
         return False
 
     parts = _split_dotted_name(match.group(1))
     full_ref = ".".join(parts)
-    schema = catalog.get(full_ref)
+    schema, _, _ = catalog.resolve_in_context(
+        full_ref,
+        default_catalog=stmt.default_catalog,
+        default_database=stmt.default_database,
+    )
     if schema is None:
         return False
 
@@ -803,16 +671,136 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
                     schema.columns[col_name] = col_info
                     changed = True
 
+    if changed:
+        schema._col_index = None
     return changed
 
 
+def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema | None:
+    """Infer a `TableSchema` for `CREATE TABLE tgt AS SELECT ...` when `tgt` is not yet registered."""
+    expr = stmt.expression
+    if not isinstance(expr, exp.Create) or (expr.kind or "").upper() != "TABLE":
+        return None
+    query = expr.expression
+    while isinstance(query, (exp.Subquery, exp.Union)):
+        query = query.this if isinstance(query, exp.Subquery) else query.left
+    if not isinstance(query, exp.Select):
+        return None
+
+    tbl_node = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
+    if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
+        return None
+
+    full_ref = format_table_ref(tbl_node)
+    if catalog.resolve_in_context(
+        full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database
+    )[1] != "missing":
+        return None
+
+    src_tables: dict[str, TableSchema] = {}
+    from_clause = query.args.get("from_") or query.args.get("from")
+    tbl_nodes: list[exp.Table] = []
+    if from_clause is not None and isinstance(from_clause.this, exp.Table):
+        tbl_nodes.append(from_clause.this)
+    for join in query.args.get("joins") or []:
+        if isinstance(join.this, exp.Table):
+            tbl_nodes.append(join.this)
+    for t in tbl_nodes:
+        if not t.name:
+            continue
+        s, _, _ = catalog.resolve_in_context(
+            format_table_ref(t),
+            default_catalog=stmt.default_catalog,
+            default_database=stmt.default_database,
+        )
+        if s is not None:
+            alias = (t.alias or t.name).lower()
+            src_tables[alias] = s
+            src_tables.setdefault(t.name.lower(), s)
+
+    columns: dict[str, ColumnInfo] = {}
+    for proj in query.expressions:
+        if isinstance(proj, exp.Star):
+            for s in src_tables.values():
+                for cname, cinfo in s.columns.items():
+                    columns.setdefault(cname, cinfo)
+            continue
+        if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+            qual = proj.table.lower() if proj.table else ""
+            s = src_tables.get(qual)
+            if s is not None:
+                for cname, cinfo in s.columns.items():
+                    columns.setdefault(cname, cinfo)
+            continue
+
+        col_name = proj.alias or (proj.name if isinstance(proj, exp.Column) else proj.alias_or_name)
+        if not col_name:
+            continue
+        inner = proj.this if isinstance(proj, exp.Alias) else proj
+        inferred_type = "UNKNOWN"
+        if isinstance(inner, exp.Column) and inner.name:
+            qual = inner.table.lower() if inner.table else ""
+            target_s = src_tables.get(qual) if qual else (next(iter(src_tables.values())) if len(src_tables) == 1 else None)
+            if target_s is not None:
+                cinfo = target_s.get_column(inner.name)
+                if cinfo is not None:
+                    inferred_type = cinfo.data_type
+        elif isinstance(inner, exp.Cast) and inner.to is not None:
+            inferred_type = inner.to.sql()
+        elif isinstance(inner, exp.Count):
+            inferred_type = "BIGINT"
+
+        columns[col_name] = ColumnInfo(
+            name=col_name,
+            data_type=inferred_type,
+            normalized_type=normalize_type_family(inferred_type),
+        )
+
+    if not columns:
+        return None
+
+    return TableSchema(
+        name=tbl_node.name,
+        catalog_name=tbl_node.catalog or stmt.default_catalog,
+        database=tbl_node.db or stmt.default_database,
+        engine=stmt.dialect or "generic",
+        table_model="UNKNOWN",
+        columns=columns,
+        source_file=stmt.file_path,
+        start_line=stmt.start_line,
+        raw_sql=stmt.sql,
+    )
+
+
 def build_catalog(statements: list[ParsedStatement]) -> Catalog:
-    """Build an in-memory `Catalog` from parsed project statements."""
+    """Build an in-memory `Catalog` cleanly (`CREATE` -> `ALTER` -> `CTAS` -> deferred `ALTER`)."""
     catalog = Catalog()
+    non_create_stmts: list[ParsedStatement] = []
+
     for stmt in statements:
         schema = parse_table_ddl(stmt)
         if schema is not None:
-            catalog.add(schema)
+            catalog.add(schema.clone())
         else:
-            apply_alter_table(stmt, catalog)
+            non_create_stmts.append(stmt)
+
+    deferred_alters: list[ParsedStatement] = []
+    for stmt in non_create_stmts:
+        if not apply_alter_table(stmt, catalog):
+            deferred_alters.append(stmt)
+
+    # Infer CTAS table schemas to fixpoint so chained CTAS see upstream & altered columns
+    for _ in range(max(len(deferred_alters) + 1, 8)):
+        added_any = False
+        for stmt in deferred_alters:
+            ctas_schema = _infer_ctas_schema(stmt, catalog)
+            if ctas_schema is not None:
+                catalog.add(ctas_schema)
+                added_any = True
+        if not added_any:
+            break
+
+    for stmt in deferred_alters:
+        apply_alter_table(stmt, catalog)
+
     return catalog

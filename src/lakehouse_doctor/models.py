@@ -73,7 +73,7 @@ def format_table_ref(tbl: exp.Table) -> str:
 
 
 def infer_layer(table_name: str) -> str:
-    """Infer warehouse layer (ODS/DWD/DIM/DWS/ADS/OTHER) from table name or database prefix."""
+    """Infer warehouse layer (ODS/DWD/DIM/DWS/ADS/OTHER) from database prefix or table name."""
     layers = (
         ("ods", "ODS"),
         ("dwd", "DWD"),
@@ -82,15 +82,15 @@ def infer_layer(table_name: str) -> str:
         ("ads", "ADS"),
     )
     parts = [p.strip("`\" ").lower() for p in table_name.split(".") if p.strip("`\" ")]
-    bare = parts[-1] if parts else ""
-    for tag, layer in layers:
-        if bare.startswith(f"{tag}_"):
-            return layer
     if len(parts) >= 2:
         db = parts[-2]
         for tag, layer in layers:
             if db == tag or db.startswith(f"{tag}_") or db.endswith(f"_{tag}"):
                 return layer
+    bare = parts[-1] if parts else ""
+    for tag, layer in layers:
+        if bare.startswith(f"{tag}_"):
+            return layer
     return "OTHER"
 
 
@@ -133,6 +133,7 @@ class TableSchema:
     start_line: int = 1
     raw_sql: str = ""
     catalog_name: str | None = None
+    _col_index: dict[str, ColumnInfo] | None = field(default=None, repr=False, compare=False)
 
     @property
     def full_name(self) -> str:
@@ -143,11 +144,40 @@ class TableSchema:
         return infer_layer(self.full_name)
 
     def get_column(self, col_name: str) -> ColumnInfo | None:
-        key = col_name.strip("`\" ").lower()
-        for existing_name, info in self.columns.items():
-            if existing_name.lower() == key:
-                return info
-        return None
+        idx = self._col_index
+        if idx is None or len(idx) != len(self.columns):
+            idx = {k.lower(): v for k, v in self.columns.items()}
+            self._col_index = idx
+        return idx.get(col_name.strip("`\" ").lower())
+
+    def clone(self) -> TableSchema:
+        """Return an independent copy so ALTER TABLE mutations never leak across caches."""
+        return TableSchema(
+            name=self.name,
+            database=self.database,
+            engine=self.engine,
+            table_model=self.table_model,
+            columns={
+                k: ColumnInfo(
+                    name=v.name,
+                    data_type=v.data_type,
+                    normalized_type=v.normalized_type,
+                    comment=v.comment,
+                    nullable=v.nullable,
+                )
+                for k, v in self.columns.items()
+            },
+            key_columns=list(self.key_columns),
+            partition_columns=list(self.partition_columns),
+            bucket_columns=list(self.bucket_columns),
+            bucket_count=self.bucket_count,
+            properties=dict(self.properties),
+            comment=self.comment,
+            source_file=self.source_file,
+            start_line=self.start_line,
+            raw_sql=self.raw_sql,
+            catalog_name=self.catalog_name,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -236,6 +266,69 @@ class Catalog:
             return None, "ambiguous", sorted(m.full_name for m in matches)
         return None, "missing", []
 
+    def resolve_in_context(
+        self,
+        table_name: str,
+        default_catalog: str | None = None,
+        default_database: str | None = None,
+    ) -> tuple[TableSchema | None, str, list[str]]:
+        """Resolve `table_name` respecting active `USE` / `USE CATALOG` session defaults."""
+        parts = [p.strip("`\"' ").lower() for p in table_name.split(".") if p.strip("`\"' ")]
+        if not parts:
+            return None, "missing", []
+
+        real_parts = [p for p in parts if p != "__lh_var__"]
+        if len(real_parts) >= 3 or (not default_catalog and not default_database):
+            return self.resolve(table_name)
+
+        if len(real_parts) == 2:
+            if default_catalog and "__lh_var__" not in parts:
+                schema, status, cands = self.resolve(f"{default_catalog}.{'.'.join(real_parts)}")
+                if status != "missing":
+                    return schema, status, cands
+                db_p, tbl_p = real_parts
+                unscoped = [
+                    s
+                    for s in self.tables.values()
+                    if not s.catalog_name
+                    and s.database
+                    and s.database.lower() == db_p
+                    and s.name.lower() == tbl_p
+                ]
+                if len(unscoped) == 1:
+                    return unscoped[0], "exact", [unscoped[0].full_name]
+                if len(unscoped) > 1:
+                    return None, "ambiguous", sorted(m.full_name for m in unscoped)
+                return None, "missing", []
+            return self.resolve(table_name)
+
+        tbl_part = real_parts[0]
+        if default_catalog and default_database:
+            ctx_res = self.resolve(f"{default_catalog}.{default_database}.{tbl_part}")
+            if ctx_res[1] != "missing":
+                return ctx_res
+            return None, "missing", []
+        if default_database:
+            ctx_res = self.resolve(f"{default_database}.{tbl_part}")
+            if ctx_res[1] != "missing":
+                return ctx_res
+            return None, "missing", []
+
+        if default_catalog:
+            cat_low = default_catalog.lower()
+            matches = [
+                s
+                for s in self.tables.values()
+                if s.catalog_name and s.catalog_name.lower() == cat_low and s.name.lower() == tbl_part
+            ]
+            if len(matches) == 1:
+                return matches[0], "exact", [matches[0].full_name]
+            if len(matches) > 1:
+                return None, "ambiguous", sorted(m.full_name for m in matches)
+            return None, "missing", []
+
+        return self.resolve(table_name)
+
     def get(self, table_name: str) -> TableSchema | None:
         schema, _, _ = self.resolve(table_name)
         return schema
@@ -248,6 +341,28 @@ class Catalog:
             "table_count": len(self.tables),
             "tables": [t.to_dict() for t in self.all_tables()],
         }
+
+
+@dataclass(slots=True)
+class StatementAstIndex:
+    """Single-pass AST index cached on `ParsedStatement` for audit rules."""
+
+    cte_names: frozenset[str]
+    selects: tuple[exp.Select, ...]
+    tables: tuple[exp.Table, ...]
+    likes: tuple[exp.Expression, ...]
+    has_distinct_count: bool
+    columns_by_select: dict[int, tuple[exp.Column, ...]]
+
+
+_EMPTY_AST_INDEX = StatementAstIndex(
+    cte_names=frozenset(),
+    selects=(),
+    tables=(),
+    likes=(),
+    has_distinct_count=False,
+    columns_by_select={},
+)
 
 
 @dataclass(slots=True)
@@ -266,6 +381,93 @@ class ParsedStatement:
     _ddl_cache_val: Any = None
     used_template_preprocessing: bool = False
     used_syntax_normalization: bool = False
+    sanitized_sql: str = ""
+    default_catalog: str | None = None
+    default_database: str | None = None
+    _ast_index: StatementAstIndex | None = field(default=None, repr=False, compare=False)
+
+    def get_ast_index(self) -> StatementAstIndex:
+        """Build or return a cached single-pass AST index over `self.expression`."""
+        cached = self._ast_index
+        if cached is not None:
+            return cached
+        expr = self.expression
+        if expr is None:
+            self._ast_index = _EMPTY_AST_INDEX
+            return _EMPTY_AST_INDEX
+
+        cte_names: set[str] = set()
+        selects: list[exp.Select] = []
+        tables: list[exp.Table] = []
+        likes: list[exp.Expression] = []
+        has_distinct_count = False
+        cols_by_sel: dict[int, list[exp.Column]] = {}
+
+        CTE = exp.CTE
+        Select = exp.Select
+        Subquery = exp.Subquery
+        Union = exp.Union
+        Table = exp.Table
+        Column = exp.Column
+        Like = exp.Like
+        ILike = exp.ILike
+        Count = exp.Count
+        Distinct = exp.Distinct
+        Literal = exp.Literal
+        Identifier = exp.Identifier
+        DataType = exp.DataType
+        Expr = exp.Expression
+
+        stack: list[tuple[exp.Expression, int | None]] = [(expr, None)]
+        while stack:
+            node, cur_sel_id = stack.pop()
+            cls = type(node)
+            if cls is CTE:
+                alias = node.alias_or_name
+                if alias:
+                    cte_names.add(alias.lower())
+                child_sel_id: int | None = None
+            elif cls is Select:
+                selects.append(node)
+                child_sel_id = id(node)
+                cols_by_sel[child_sel_id] = []
+            elif cls is Subquery or cls is Union:
+                child_sel_id = None
+            else:
+                child_sel_id = cur_sel_id
+                if cls is Table:
+                    tables.append(node)
+                elif cls is Column:
+                    if cur_sel_id is not None:
+                        cols_by_sel[cur_sel_id].append(node)
+                    continue
+                elif cls is Like or cls is ILike:
+                    likes.append(node)
+                elif cls is Count:
+                    if type(node.this) is Distinct:
+                        has_distinct_count = True
+                elif cls is Literal or cls is Identifier or cls is DataType:
+                    continue
+
+            for v in node.args.values():
+                tv = type(v)
+                if tv is list:
+                    for item in reversed(v):
+                        if isinstance(item, Expr):
+                            stack.append((item, child_sel_id))
+                elif isinstance(v, Expr):
+                    stack.append((v, child_sel_id))
+
+        idx = StatementAstIndex(
+            cte_names=frozenset(cte_names),
+            selects=tuple(selects),
+            tables=tuple(tables),
+            likes=tuple(likes),
+            has_distinct_count=has_distinct_count,
+            columns_by_select={sid: tuple(cols) for sid, cols in cols_by_sel.items()},
+        )
+        self._ast_index = idx
+        return idx
 
 
 @dataclass(slots=True)
@@ -284,6 +486,9 @@ class AuditCoverage:
     suppressed_count: int = 0
     suppressed_by_rule: dict[str, int] = field(default_factory=dict)
     suppressed_findings: list[dict[str, Any]] = field(default_factory=list)
+    suppressed_without_reason: int = 0
+    indeterminate_checks: list[dict[str, Any]] = field(default_factory=list)
+    baseline_filtered_count: int = 0
 
     @property
     def complete(self) -> bool:
@@ -293,6 +498,7 @@ class AuditCoverage:
             and not self.missing_tables
             and not self.ambiguous_tables
             and self.suppressed_count == 0
+            and not self.indeterminate_checks
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -310,6 +516,9 @@ class AuditCoverage:
             "suppressed_count": self.suppressed_count,
             "suppressed_by_rule": self.suppressed_by_rule,
             "suppressed_findings": self.suppressed_findings,
+            "suppressed_without_reason": self.suppressed_without_reason,
+            "indeterminate_checks": self.indeterminate_checks,
+            "baseline_filtered_count": self.baseline_filtered_count,
         }
 
 

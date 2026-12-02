@@ -119,11 +119,14 @@ def format_audit_text(
         cov_line = (
             f"Coverage: clean={coverage.parsed_clean}, normalized={coverage.parsed_normalized}, "
             f"parse_errors={coverage.parse_errors}, missing_tables={len(coverage.missing_tables)}, "
-            f"ambiguous={len(coverage.ambiguous_tables)}, suppressed={coverage.suppressed_count}"
+            f"ambiguous={len(coverage.ambiguous_tables)}, suppressed={coverage.suppressed_count}, "
+            f"indeterminate={len(coverage.indeterminate_checks)}"
         )
+        if coverage.baseline_filtered_count:
+            cov_line += f", baseline_filtered={coverage.baseline_filtered_count}"
         console.print(cov_line)
     console.print(
-        f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']})\n"
+        f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']}) [heuristic summary]\n"
     )
 
     if not diagnostics:
@@ -174,6 +177,58 @@ def format_audit_json(
     if coverage is not None:
         payload["coverage"] = coverage.to_dict()
     return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _trim_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..." if limit > 3 else text[:limit]
+
+
+def format_audit_ai_json(
+    diagnostics: list[Diagnostic],
+    file_count: int,
+    table_count: int,
+    statement_count: int = 0,
+    coverage: AuditCoverage | None = None,
+    max_findings: int = 50,
+) -> str:
+    """Format audit diagnostics as compact budgeted JSON tailored for coding agents."""
+    returned = diagnostics[:max_findings] if max_findings > 0 else diagnostics
+    by_rule: dict[str, int] = {}
+    for d in diagnostics:
+        by_rule[d.rule_id] = by_rule.get(d.rule_id, 0) + 1
+
+    payload: dict[str, Any] = {
+        "version": __version__,
+        "summary": {
+            "files_scanned": file_count,
+            "statements_scanned": statement_count,
+            "catalog_tables": table_count,
+            "total": len(diagnostics),
+            "returned": len(returned),
+            "truncated": len(diagnostics) > len(returned),
+            "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
+            "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
+            "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
+            "by_rule": by_rule,
+        },
+        "diagnostics": [
+            {
+                "rule_id": d.rule_id,
+                "severity": d.severity.value,
+                "file_path": d.file_path,
+                "line": d.line,
+                "message": _trim_text(d.message, 140),
+                "suggestion": _trim_text(d.suggestion, 120),
+                "sql_snippet": _trim_text(d.sql_snippet, 90),
+            }
+            for d in returned
+        ],
+    }
+    if coverage is not None:
+        payload["coverage"] = coverage.to_dict()
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
 def format_audit_sarif(
