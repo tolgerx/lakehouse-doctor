@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lakehouse-doctor"
 version = "0.9.1"
-description = "Zero-cluster offline SQL static auditor, column-level lineage analyzer, and AI Agent toolkit for Apache Doris, StarRocks, Apache Paimon, and Flink SQL."
+description = "Offline schema-aware SQL auditor, column impact analyzer, and Query Profile profiler for Apache Doris & StarRocks (with Paimon DDL checks)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -32,7 +32,6 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Programming Language :: Python :: 3.14",
     "Topic :: Database",
     "Topic :: Software Development :: Quality Assurance",
 ]

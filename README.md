@@ -7,87 +7,72 @@
 
 **简体中文** | [English](README_EN.md)
 
-**面向 Apache Doris、StarRocks、Apache Paimon 与 Flink SQL 的离线 SQL 静态审计、字段级血缘分析、Query Profile 诊断、DQC 生成工具与 MCP 服务。**
+**面向 Apache Doris / StarRocks 的离线 SQL 静态审计、字段影响分析与 Query Profile 诊断 CLI（兼顾 Paimon DDL 建模检查）。**
 
-`lakehouse-doctor` 无需连接真实数据库集群，通过解析项目中的 `CREATE TABLE` 建表语句构建内存元数据目录（Catalog），在此基础上执行 Schema-Aware AST 静态检查、跨文件字段血缘影响面追踪与执行计划剖析。
+无需连接生产集群即可工作：既适合日常在网页调度平台 / 本地写 SQL 时的离线自查与导出 Profile 排障（零前置依赖），也可用于 Git PR 的增量建议评论。
 
 ![Lakehouse Doctor Demo](assets/demo-overview.svg)
 
 ---
 
-## 核心功能
+## 核心能力（聚焦最实用的 3 件事）
 
-- **`catalog`**：从 `CREATE TABLE`、CTAS 与乱序 `ALTER TABLE` 语句构建离线目录（支持三段式 `catalog.db.table` 命名空间与 `USE` / `USE CATALOG` 会话上下文），可选 `--dsn` 按缺失表只读补全 FE 元数据。
-- **`audit`**：文件级预处理调度模板（`${biz_date}`、`#{dt}`、`{{ ds }}`、`{{ ref(...) }}`、`{% if %}`）并保持精确行号，兼容 GB18030/UTF-8 与 `#` 注释；执行语法/DDL/DML 规则（`LH001`、`LH101`–`LH212`），输出显式 `coverage` 审计覆盖率契约（含缺失/歧义表、降级解析、不可判定模板谓词及带原因的行内豁免记录）；支持 `--since` / `--changed-files` 增量审计、`--baseline` 基线过滤、Text/`json`/`ai-json`/SARIF（及 `--sarif-out` 单遍双出）与可选 `--explain`（`LE001`）。
-- **`lineage` / `impact`**：穿透视图、CTE、`LATERAL VIEW`、`SELECT *`（遇未知 `*` 立即止步防错位）与 `UNION ALL` 构建表/字段级血缘，`impact` 遇歧义裸表名直接报错提示而非静默返回空结果。
-- **`profile`**：诊断 Doris（2.x/3.x/4.x 与传统节点）及 StarRocks 3.x Query Profile（含 `HashTableMemoryUsage` 等真实内存指标，`LP001`–`LP009`），支持覆盖率校验、不可解析输入非 0 退出码、`--diff` 可比性判定与硬输出预算 `--format ai-json`。
-- **`dqc`**：结合主键约束与血缘依赖生成新鲜度、主键唯一性、非空、非负指标及上下游行数对账 SQL。
-- **`mcp` & `skills/`**：内置标准库 stdio MCP Server（`lh-doctor mcp`，含常驻缓存、畸形 JSON `-32700` 容错、`structuredContent`、`annotations` 与 `rules/catalog` resource）与 Agent Skills。
+1. **Query Profile 离线诊断与 Diff 压缩（`profile`）**
+   - 无需 Git 仓库、无需 DDL、无需集群权限：直接读取从 Doris（2.x/3.x/4.x）或 StarRocks 3.x Web UI 导出的 Profile 文本，识别算子倾斜（`LP001`）、耗时瓶颈（`LP002`）、大表低过滤率（`LP003`）、Broadcast 内存膨胀（`LP004`）、峰值内存与 Spill（`LP005`、`HashTableMemoryUsage` 等）及等待阻塞（`LP007`）。
+   - 支持调优前后 `--diff` 对比（跨引擎/无重叠算子时主动禁用误导性加速倍率），以及面向 AI 排障的预算控制 `--format ai-json`。
+2. **Schema-Aware 离线 SQL 审计与字段影响面（`audit` / `catalog` / `impact` / `lineage`）**
+   - 解析项目内 `CREATE TABLE`、CTAS、乱序 `ALTER TABLE` 与 `USE CATALOG / USE db` 会话上下文构建离线目录（若 DDL 不在仓库中，可通过可选 `--dsn` 按缺失表只读拉取 FE `SHOW CREATE TABLE` 补全）。
+   - 捕捉纯语法 Linter 抓不到的湖仓缺陷：跨表字段隐式转换（`LH203`）、分区函数裁剪失效（`LH201`）、漏分区过滤（`LH202`）、`SELECT *` 溢出与 `UNION ALL` 分支列数错位（`LH211`）、未知列名（`LH210`）以及 Doris/StarRocks/Paimon 建模规范（`LH101`–`LH106`）。
+   - 支持跨视图、CTE、`LATERAL VIEW`、`SELECT *`（已知表展开、未知表止步）与多分支 `UNION ALL` 的字段级影响面追踪。
+3. **显式覆盖率契约（`coverage`）**
+   - 遇到缺失表、歧义表、降级归一化语句、动态模板谓词、被丢弃的 Jinja `{% elif / else %}` 分支或行内豁免时，均会显式记录在 `coverage`（`complete = false`），而不是在漏检后返回“干净通过”。
 
-### 适用边界与工程定位
+### 适用边界
 
-- **核心定位**：离线静态检查依赖仓库内的 `CREATE TABLE`/CTAS/`ALTER` DDL（或 `--dsn` 补全）；缺失/歧义表及模板占位造成的“不可判定”分支会明确记录在 `coverage` 字段，而非盲目报绿。
-- **方言说明**：Apache Flink SQL 与 Paimon 语法基于 Spark/Hive 方言回退及引擎语法归一化，适合结构、类型与表/列一致性审查；复杂水位线、状态后端及真实分区裁剪效果请配合 `--explain` 或引擎自身验证。
-- **渐进接入**：存量仓库建议先用 `lh-doctor audit ./sql --write-baseline .lh-baseline.json` 生成基线或 `--fail-on none` 报告模式试运行，再在 PR 中启用 `--since origin/main` 增量卡点。Health Score 仅为辅助启发式摘要，不建议用作优化目标。
+- **推荐用法**：建议用于**本地开发自查、导出 Profile 初诊、以及 PR 评论模式（`--fail-on none`）**；不建议在未建立历史基线或未校准规则前直接作为强制合并阻断门禁。
+- **元数据来源**：DDL 不在仓库里时，请配合只读测试库 `--dsn` 自动按需补齐，否则无法判别未知列与跨表类型。
+- **Flink SQL / Paimon 说明**：基于 Spark/Hive 方言回退与语法归一化，可做结构、表列与基础规范检查，但不替代真实引擎的水位线、状态后端与物理计划验证（如需 FE 优化器校验可配合 `--dsn --explain`）。
+- **增量审计**：默认基于 `--since` / `--changed-files`；检测到 DDL 变更时会自动扩展重审引用了被改表的下游 SQL，支持基线多重集计数过滤（`--write-baseline` / `--baseline`）。
 
 ---
 
 ## 快速上手
 
-### 方式一：命令行安装与常用工作流
-
 ```bash
 pip install lakehouse-doctor
-# 如需启用只读 FE 建表补全与在线 EXPLAIN（--dsn / --explain）
+# 可选：启用只读 FE 元数据补全与 EXPLAIN 校验（--dsn / --explain）
 pip install "lakehouse-doctor[online]"
 
-# 或使用 uvx 免安装运行
+# 或使用 uvx 免安装直接运行
 uvx lakehouse-doctor --help
 ```
 
-常用审计与排查命令：
+### 常用工作流
 
 ```bash
-# 仅审计本次 PR 变更 SQL（仍基于全仓 DDL 构建 Catalog），并同时导出 SARIF 与 JSON
-lh-doctor audit ./sql --since origin/main --format json --sarif-out lh-audit.sarif
-
-# 存量仓库生成基线并只拦截新增问题
-lh-doctor audit ./sql --write-baseline .lh-baseline.json
-lh-doctor audit ./sql --baseline .lh-baseline.json
-
-# Profile 压缩摘要（单份或 Diff）
+# 1. 零前置依赖：直接诊断导出的 Doris / StarRocks Profile（或调优前后 Diff）
+lh-doctor profile slow_profile.txt
 lh-doctor profile slow_profile.txt --format ai-json
-lh-doctor profile before.txt --diff after.txt --format ai-json
+lh-doctor profile before.txt --diff after.txt
+
+# 2. 本地自查单文件或目录
+lh-doctor audit ./sql --fail-on none
+
+# 3. 存量仓库先建基线，PR 只看本次增量与下游影响（同步导出 SARIF）
+lh-doctor audit ./sql --write-baseline .lh-baseline.json
+lh-doctor audit ./sql --since origin/main --baseline .lh-baseline.json --format json --sarif-out lh-audit.sarif
 ```
 
-运行仓库内置的 4 层 Paimon + Doris 示例项目（`examples/ecommerce_lakehouse`）与示例 Profile（`examples/profiles`）：
+运行仓库内置的 4 层 Paimon + Doris 示例与示例 Profile：
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
-lh-doctor catalog examples/ecommerce_lakehouse
-lh-doctor audit examples/ecommerce_lakehouse
+lh-doctor audit examples/ecommerce_lakehouse --fail-on none
 lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
-lh-doctor impact examples/ecommerce_lakehouse --column ads_gmv_dashboard.total_gmv --upstream
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt
 lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examples/profiles/doris_skewed_broadcast_join_tuned.txt
-lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
-```
-
-### 方式二：在 AI 编程助手中接入 MCP（可选）
-
-可将 `lh-doctor mcp`（或 `uvx lakehouse-doctor mcp`）注册进支持 stdio MCP 的编程助手配置（参考 [`examples/mcp_config.json`](examples/mcp_config.json)），搭配 [`skills/`](skills) 作为只读 SQL/Profile 取证工具使用：
-
-```json
-{
-  "mcpServers": {
-    "lakehouse-doctor": {
-      "command": "uvx",
-      "args": ["lakehouse-doctor", "mcp"]
-    }
-  }
-}
 ```
 
 ---
@@ -99,7 +84,7 @@ lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
-Health Score: 8/100 (Grade F)
+Coverage: clean=8, normalized=0, parse_errors=0, missing_tables=0, ambiguous=0, suppressed=0, indeterminate=0
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id
@@ -144,17 +129,6 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
   Why: BROADCAST join `HASH_JOIN_OPERATOR (id=4)` reached 2.85 GB peak memory and processed 84.5M probe/read rows.
 ```
 
-### `lh-doctor dqc examples/ecommerce_lakehouse --table dwd_order_detail`
-
-```sql
-SELECT
-    'DQC_PK_UNIQUE_DWD_ORDER_DETAIL' AS check_id,
-    'dwd_order_detail' AS table_name,
-    COUNT(*) - COUNT(DISTINCT CONCAT_WS('#', order_id, dt)) AS metric_value,
-    CASE WHEN COUNT(*) = COUNT(DISTINCT CONCAT_WS('#', order_id, dt)) THEN 'PASS' ELSE 'FAIL' END AS status
-FROM dwd_order_detail WHERE dt = '${biz_date}';
-```
-
 ---
 
 ## 规则清单
@@ -193,12 +167,12 @@ FROM dwd_order_detail WHERE dt = '${biz_date}';
 
 ---
 
-## CI 与扩展能力
+## 可选扩展与 CI 集成
 
-- **GitHub PR 自动门禁**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 扫描结果并自动评论违规 SQL。
-- **项目级配置与行内豁免**：运行 `lh-doctor init` 生成 `.lh-doctor.toml`（示例见 [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)），可自定义规则开关 `ignore`、严重级别覆盖、`max_buckets`、分区列名与目录排除 `exclude`；同时支持 SQL 行内豁免注释（`-- lh-doctor: disable=LH203`、`disable-file`、`disable-next-line`、`-- noqa`）。
-- **内置 Agent Skills (`skills/`) 与斜杠命令 (`.claude/commands/`)**：包含 [`doris-starrocks-modeling`](skills/doris-starrocks-modeling/SKILL.md)、[`paimon-flink-lakehouse`](skills/paimon-flink-lakehouse/SKILL.md)、[`lakehouse-sql-and-profile-tuning`](skills/lakehouse-sql-and-profile-tuning/SKILL.md)、[`lakehouse-lineage-and-dqc`](skills/lakehouse-lineage-and-dqc/SKILL.md) 及 `/lh-audit`、`/lh-profile`、`/lh-impact`。
-- **MCP 工具清单 (`lh-doctor mcp`)**：参考 [`examples/mcp_config.json`](examples/mcp_config.json)，暴露 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles`、`generate_dqc`。
+- **GitHub PR 建议评论工作流**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 并自动更新评论。
+- **项目配置与行内豁免**：`lh-doctor init` 生成 `.lh-doctor.toml`（示例见 [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)）；支持行内豁免注释（`-- lh-doctor: disable=LH203 -- reason: ...`、`-- noqa`）。
+- **只读 stdio MCP（可选）**：`lh-doctor mcp`（或 `uvx lakehouse-doctor mcp`，配置示例 [`examples/mcp_config.json`](examples/mcp_config.json)）作为 AI 编程助手的只读取证工具；附带 [`skills/`](skills) 与 [`.claude/commands/`](.claude/commands)。
+- **基础 DQC SQL 模板（可选）**：`lh-doctor dqc <path> --table <table>` 可按主键与血缘生成基础断言 SQL 起步模板。
 
 ---
 
