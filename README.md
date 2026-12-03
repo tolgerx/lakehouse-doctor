@@ -18,7 +18,7 @@
 ## 核心能力
 
 1. **为 Coding Agent 设计的只读取证接口（`mcp` + `skills/` + `ai-json`）**
-   - 一条命令启动零重依赖 stdio MCP Server（`uvx lakehouse-doctor mcp`），内置 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles` 与 `rules/catalog` resource，返回 `structuredContent` 与工具 `annotations`，并自带 `-32700` 畸形帧容错与常驻项目缓存。
+   - 一条命令启动零重依赖 stdio MCP Server（`uvx lakehouse-doctor mcp`），内置 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles` 与 `rules/catalog` resource，支持工具 `annotations`、`-32700` 畸形帧容错与常驻项目缓存。工具结果按协商的协议版本返回，`2025-06-18` 使用 `structuredContent`，早期版本使用文本 JSON。
    - `--format ai-json` 带硬字符预算裁剪（单份 Profile、Diff 与审计通用），避免几万行 Profile 把上下文窗口打爆；配套 4 套领域 [`skills/`](skills) 与 [`.claude/commands/`](.claude/commands) 引导 Agent 按“查证 → 改 SQL → 复审”闭环工作。
    - **防幻觉 `coverage` 契约**：缺失表、歧义表、降级解析、动态模板谓词或被丢弃的 Jinja `{% elif / else %}` 分支均会显式标出 `complete = false`，防止 Agent 把“没扫全”误判成“已通过”。
 2. **Query Profile 离线诊断与对比（`profile`）**
@@ -179,6 +179,8 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LP009` | `CRITICAL`/`WARNING` | Profile | 预聚合裁剪率过低（`AGG` 输入 `>= 1M` 行且输出保留率 `>= 80%`） |
 | `LE001` | `CRITICAL` | 在线 EXPLAIN | 启用 `--dsn --explain` 时未通过 FE 只读 `EXPLAIN` 优化器校验 |
 
+在线 `EXPLAIN` 按语句的 Catalog 和数据库上下文运行。带未渲染变量或未绑定参数的语句会列入跳过记录。JSON 报告中的 `coverage.online_explain` 包含计划文本和跳过原因。
+
 ---
 
 ## 可选扩展与 CI 集成
@@ -186,7 +188,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 - **GitHub PR 建议评论工作流**：复制 [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) 即可在 PR 中上传 SARIF 并自动更新评论。
 - **项目配置与行内豁免**：`lh-doctor init` 生成 `.lh-doctor.toml`（示例见 [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)）；支持行内豁免注释（`-- lh-doctor: disable=LH203 -- reason: ...`、`-- noqa`）。
 - **只读 stdio MCP（可选）**：`lh-doctor mcp`（或 `uvx lakehouse-doctor mcp`，配置示例 [`examples/mcp_config.json`](examples/mcp_config.json)）作为 AI 编程助手的只读取证工具；附带 [`skills/`](skills) 与 [`.claude/commands/`](.claude/commands)。
-- **基础 DQC SQL 模板（可选）**：`lh-doctor dqc <path> --table <table>` 可按主键与血缘生成基础断言 SQL 起步模板。
+- **基础 DQC SQL 模板（可选）**：`lh-doctor dqc <path> --table <table>` 按表结构生成基础断言。源表与目标表的粒度和分区映射明确，且目标由单源全量覆盖写入时，才生成等行数对账。
 
 ---
 

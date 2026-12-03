@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import groupby
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -14,16 +15,9 @@ from .catalog import parse_table_ddl
 from .models import Catalog, Diagnostic, ParsedStatement, Severity, format_table_ref
 from .parser import parse_sql_text
 from .sql_scanner import has_unquoted_semicolon
-from .template_preprocessor import preprocess_sql_templates
+from .template_preprocessor import is_template_value
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_$.-]+$")
-_UNQUOTED_TMPL_IDENT_RE = re.compile(r"(?<!['\"`])\b__lh_var__\b(?!['\"`])")
-_STANDALONE_TMPL_COND_RE = re.compile(
-    r"\b(?:WHERE|AND|OR)\s+'__lh_var__'(?=\s*(?:AND|OR|GROUP|HAVING|ORDER|LIMIT|UNION|;|$))",
-    re.IGNORECASE,
-)
-
-
 @dataclass(frozen=True, slots=True)
 class ParsedDsn:
     """Parsed MySQL-compatible Doris/StarRocks FE connection details."""
@@ -245,49 +239,96 @@ def merge_catalogs(local_catalog: Catalog, online_catalog: Catalog) -> Catalog:
     return merged
 
 
-def _has_unquoted_semicolon(sql: str) -> bool:
-    """Return True if `sql` contains `;` outside string literals, quoted identifiers, and comments."""
-    return has_unquoted_semicolon(sql)
+@dataclass(slots=True)
+class OnlineExplainReport:
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+    plans: list[dict[str, Any]] = field(default_factory=list)
+    skipped: list[dict[str, Any]] = field(default_factory=list)
 
-
-def _prepare_explain_sql(raw_sql: str) -> str:
-    sanitized, _ = preprocess_sql_templates(raw_sql)
-    cleaned = sanitized.strip()
-    if cleaned.endswith(";"):
-        cleaned = cleaned[:-1].rstrip()
-    return cleaned
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "succeeded": len(self.plans),
+            "failed": len(self.diagnostics),
+            "skipped": self.skipped,
+            "plans": self.plans,
+        }
 
 
 def _is_explainable_readonly(stmt: ParsedStatement) -> bool:
-    """Return True if `stmt` is a safe single SELECT/UNION/Subquery/INSERT-SELECT for EXPLAIN."""
-    if stmt.expression is None or stmt.parse_error is not None or parse_table_ddl(stmt) is not None:
-        return False
-
     expr = stmt.expression
-    is_query = isinstance(expr, (exp.Select, exp.Union, exp.Subquery))
-    is_insert_select = isinstance(expr, exp.Insert) and isinstance(
-        expr.expression, (exp.Select, exp.Union, exp.Subquery)
-    )
-    if not (is_query or is_insert_select):
+    if expr is None or stmt.parse_error is not None or parse_table_ddl(stmt) is not None:
         return False
-
-    body = _prepare_explain_sql(stmt.sql)
-    if not body or _has_unquoted_semicolon(body):
-        return False
-    return not (_UNQUOTED_TMPL_IDENT_RE.search(body) or _STANDALONE_TMPL_COND_RE.search(body))
+    query = expr.expression if isinstance(expr, exp.Insert) else expr
+    return isinstance(query, (exp.Select, exp.SetOperation, exp.Subquery))
 
 
-def explain_statements_online(
+def _explain_skip_reason(stmt: ParsedStatement, body: str) -> str | None:
+    if not body or has_unquoted_semicolon(body) or has_unquoted_semicolon(stmt.sql.strip().removesuffix(";")):
+        return "Expected a single SQL statement."
+    assert stmt.expression is not None
+    if stmt.dropped_template_branch_lines or any(
+        isinstance(node, (exp.Placeholder, exp.Parameter))
+        or (isinstance(node, exp.Identifier) and is_template_value(node.this.lower()))
+        or (isinstance(node, exp.Literal) and node.is_string and is_template_value(node.this))
+        for node in stmt.expression.walk()
+    ):
+        return "Render template variables or bind parameters before requesting an online plan."
+    if stmt.default_catalog and not stmt.default_database:
+        ast = stmt.get_ast_index()
+        if any(not table.db and table.name.lower() not in ast.cte_names for table in ast.tables if table.name):
+            return "Select a database in the active catalog or qualify the table names."
+    return None
+
+
+def _select_explain_namespace(
+    cursor: Any, dsn_scheme: str, connection_database: str,
+    catalog: str | None, database: str | None,
+) -> None:
+    if database:
+        dsn_catalog, _, _ = connection_database.rpartition(".")
+        namespace = ".".join(part for part in (catalog or dsn_catalog, database) if part)
+        if namespace != connection_database:
+            cursor.execute(f"USE {_quote_table_ref(namespace)}")
+    elif catalog:
+        ident = _quote_table_ref(catalog)
+        if dsn_scheme == "starrocks":
+            cursor.execute(f"SET CATALOG {ident}")
+        elif dsn_scheme == "doris":
+            cursor.execute(f"SWITCH {ident}")
+        else:
+            try:
+                cursor.execute(f"SWITCH {ident}")
+            except Exception:
+                cursor.execute(f"SET CATALOG {ident}")
+
+
+def explain_statements_with_report(
     dsn: str,
     statements: list[ParsedStatement],
     connection_factory: Callable[..., Any] | None = None,
-) -> list[Diagnostic]:
-    """Run read-only FE `EXPLAIN` checks on eligible SELECT / INSERT-SELECT statements."""
-    explainable = [stmt for stmt in statements if _is_explainable_readonly(stmt)]
-    if not explainable:
-        return []
+) -> OnlineExplainReport:
+    """Return read-only FE validation errors, successful plans, and skipped SQL."""
+    report = OnlineExplainReport()
+    pending: list[tuple[ParsedStatement, str]] = []
+    for stmt in statements:
+        if not _is_explainable_readonly(stmt):
+            continue
+        body = (stmt.sanitized_sql or stmt.sql).strip().removesuffix(";").rstrip()
+        reason = _explain_skip_reason(stmt, body)
+        if stmt.suppressions is not None and stmt.suppressions.is_suppressed(
+            "LE001", stmt.start_line, stmt.start_line, stmt.end_line
+        ):
+            reason = "Suppressed by an LE001 directive."
+        if reason:
+            report.skipped.append({"file_path": stmt.file_path, "line": stmt.start_line, "reason": reason})
+        else:
+            pending.append((stmt, body))
+
+    if not pending:
+        return report
 
     info = parse_dsn(dsn)
+    dsn_scheme = urlparse(dsn).scheme.lower()
     if connection_factory is None:
         try:
             import pymysql  # type: ignore[import-not-found]
@@ -297,45 +338,67 @@ def explain_statements_online(
             ) from exc
         connection_factory = pymysql.connect
 
-    conn = connection_factory(
-        host=info.host,
-        port=info.port,
-        user=info.user,
-        password=info.password,
-        database=info.database,
-        connect_timeout=5,
-        read_timeout=15,
-    )
-    diagnostics: list[Diagnostic] = []
-    try:
-        with conn.cursor() as cursor:
-            for stmt in explainable:
-                if stmt.suppressions is not None and stmt.suppressions.is_suppressed(
-                    "LE001", stmt.start_line, stmt.start_line
-                ):
-                    continue
-                body = _prepare_explain_sql(stmt.sql)
+    # Each group starts from the DSN context, including groups with no USE in their source file.
+    for (catalog, database), group in groupby(pending, key=lambda item: (item[0].default_catalog, item[0].default_database)):
+        conn = connection_factory(
+            host=info.host,
+            port=info.port,
+            user=info.user,
+            password=info.password,
+            database=info.database,
+            connect_timeout=5,
+            read_timeout=15,
+        )
+        try:
+            with conn.cursor() as cursor:
+                namespace_error = None
                 try:
-                    cursor.execute(f"EXPLAIN {body}")
-                    cursor.fetchall()
+                    _select_explain_namespace(cursor, dsn_scheme, info.database, catalog, database)
                 except Exception as exc:
-                    snippet = stmt.sql.splitlines()[0][:120] if stmt.sql else ""
-                    diagnostics.append(
-                        Diagnostic(
-                            rule_id="LE001",
-                            severity=Severity.CRITICAL,
-                            title="Online FE EXPLAIN validation failed",
-                            message=str(exc),
-                            suggestion=(
-                                "Fix the SQL or metadata issue reported by the Doris/StarRocks FE optimizer "
-                                "before deploying."
-                            ),
-                            file_path=stmt.file_path,
-                            line=stmt.start_line,
-                            sql_snippet=snippet,
+                    namespace_error = f"Could not select the statement namespace: {exc}"
+                for stmt, body in group:
+                    error = namespace_error
+                    rows = ()
+                    if error is None:
+                        try:
+                            cursor.execute(f"EXPLAIN {body}")
+                            rows = cursor.fetchall()
+                        except Exception as exc:
+                            error = str(exc)
+                    if error is not None:
+                        if info.password:
+                            error = error.replace(info.password, "***")
+                        report.diagnostics.append(
+                            Diagnostic(
+                                rule_id="LE001",
+                                severity=Severity.CRITICAL,
+                                title="Online FE EXPLAIN validation failed",
+                                message=error,
+                                suggestion="Fix the SQL or metadata issue reported by the Doris/StarRocks FE optimizer before deploying.",
+                                file_path=stmt.file_path,
+                                line=stmt.start_line,
+                                sql_snippet=stmt.sql.splitlines()[0][:120],
+                                baseline_context=(catalog or "", database or "", body),
+                            )
                         )
-                    )
-    finally:
-        conn.close()
+                    else:
+                        report.plans.append({
+                            "file_path": stmt.file_path,
+                            "line": stmt.start_line,
+                            "catalog": catalog,
+                            "database": database or (None if catalog else info.database),
+                            "plan": "\n".join("\t".join(str(cell) if cell is not None else "" for cell in row) for row in rows),
+                        })
+        finally:
+            conn.close()
 
-    return diagnostics
+    return report
+
+
+def explain_statements_online(
+    dsn: str,
+    statements: list[ParsedStatement],
+    connection_factory: Callable[..., Any] | None = None,
+) -> list[Diagnostic]:
+    """Return the diagnostics from read-only FE EXPLAIN validation."""
+    return explain_statements_with_report(dsn, statements, connection_factory).diagnostics

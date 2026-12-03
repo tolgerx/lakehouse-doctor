@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
+import lakehouse_doctor.cli as cli
 from lakehouse_doctor.catalog import build_catalog
 from lakehouse_doctor.cli import main
 from lakehouse_doctor.online import (
     explain_statements_online,
+    explain_statements_with_report,
     fetch_online_catalog,
     merge_catalogs,
     parse_dsn,
@@ -151,6 +155,8 @@ class _ExplainFakeCursor:
 
     def execute(self, sql: str) -> None:
         self._executed.append(sql)
+        if sql == "USE `missing_db`":
+            raise RuntimeError("Unknown database")
         if "broken_col" in sql:
             raise RuntimeError("Unknown column 'broken_col' in 'field list'")
 
@@ -199,8 +205,6 @@ def test_explain_statements_online_and_cli_guard(tmp_path, capsys) -> None:
     assert diags[0].rule_id == "LE001"
     assert "broken_col" in diags[0].message
 
-    import json
-
     from lakehouse_doctor.formatters import format_audit_sarif
 
     sarif = json.loads(format_audit_sarif(diags))
@@ -235,6 +239,68 @@ def test_explain_statements_online_and_cli_guard(tmp_path, capsys) -> None:
     assert main(["audit", str(f), "--dsn", "mysql://ro:top_secret_pw@127.0.0.1:1/db"]) == 2
     err_unreach = capsys.readouterr().err
     assert "top_secret_pw" not in err_unreach
+
+
+def test_explain_uses_statement_namespace_and_keeps_plans() -> None:
+    statements = [
+        *parse_sql_text(
+            "USE CATALOG hive; USE sales; SELECT id FROM orders; "
+            "SELECT id FROM orders WHERE id = ${id}; "
+            "SELECT id FROM orders WHERE dt = '$[yyyyMMdd-1]'; "
+            "SELECT id FROM orders LIMIT ${limit_rows}; "
+            "SELECT id FROM `orders_${suffix}`; "
+            "SELECT id FROM orders WHERE id = ?;",
+            file_path="sales.sql",
+        ),
+        *parse_sql_text("SELECT 2;", file_path="default.sql"),
+        *parse_sql_text("SET CATALOG lakes; SELECT id FROM db.orders; SELECT id FROM orders;", file_path="lake.sql"),
+        *parse_sql_text("USE missing_db; SELECT 3;", file_path="missing.sql"),
+    ]
+    connections = []
+
+    def connect(**kwargs):
+        assert kwargs["database"] == "home"
+        conn = _ExplainFakeConnection()
+        connections.append(conn)
+        return conn
+
+    report = explain_statements_with_report(
+        "starrocks://ro:pwd@127.0.0.1:9030/home", statements, connection_factory=connect,
+    )
+
+    assert [conn.executed for conn in connections] == [
+        ["USE `hive`.`sales`", "EXPLAIN SELECT id FROM orders"],
+        ["EXPLAIN SELECT 2"],
+        ["SET CATALOG `lakes`", "EXPLAIN SELECT id FROM db.orders"],
+        ["USE `missing_db`"],
+    ]
+    assert all(conn.closed for conn in connections)
+    assert [plan["plan"] for plan in report.plans] == ["PLAN FRAGMENT 0"] * 3
+    assert [plan["database"] for plan in report.plans] == ["sales", "home", None]
+    assert len(report.skipped) == 6
+    assert report.skipped[-1]["reason"].startswith("Select a database")
+    assert len(report.diagnostics) == 1 and "Unknown database" in report.diagnostics[0].message
+
+
+def test_cli_explain_exposes_the_plan_and_skips_in_json(tmp_path, capsys, monkeypatch) -> None:
+    path = tmp_path / "explain.sql"
+    path.write_text("SELECT 1; SELECT ${dynamic};", encoding="utf-8")
+    conn = _ExplainFakeConnection()
+    monkeypatch.setattr(cli, "verify_online_connection", lambda _: None)
+    monkeypatch.setattr(
+        cli, "explain_statements_with_report",
+        lambda dsn, statements: explain_statements_with_report(dsn, statements, connection_factory=lambda **_: conn),
+    )
+    assert main([
+        "audit", str(path), "--explain", "--format", "json", "--dsn", "mysql://ro@127.0.0.1/home",
+        "--strict-coverage",
+    ]) == 1
+    coverage = json.loads(capsys.readouterr().out)["coverage"]
+    assert coverage["complete"] is False
+    payload = coverage["online_explain"]
+    assert payload["succeeded"] == 1 and payload["failed"] == 0
+    assert payload["plans"][0]["plan"] == "PLAN FRAGMENT 0"
+    assert len(payload["skipped"]) == 1
 
     from lakehouse_doctor.online import verify_online_connection
 

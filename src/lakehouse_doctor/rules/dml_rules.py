@@ -46,6 +46,7 @@ _ALLOWED_ADMIN_COMMANDS = {
     "SHOW",
     "USE",
     "SET",
+    "SWITCH",
     "DESC",
     "DESCRIBE",
     "EXPLAIN",

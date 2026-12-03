@@ -18,7 +18,7 @@ Lets both engineers and AI Coding Agents (Cursor / Claude Code / Codex) run sche
 ## Core Capabilities
 
 1. **Agent-Native Read-Only Evidence Interface (`mcp` + `skills/` + `ai-json`)**
-   - Launch a dependency-light stdio MCP server in one command (`uvx lakehouse-doctor mcp`) exposing `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and `rules/catalog` resource, with `structuredContent`, tool `annotations`, `-32700` malformed-frame resilience, and a resident project cache.
+   - Launch a dependency-light stdio MCP server in one command (`uvx lakehouse-doctor mcp`). It exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and the `rules/catalog` resource, with tool `annotations`, `-32700` malformed-frame resilience, and a resident project cache. Tool results use `structuredContent` with protocol `2025-06-18` and text JSON with earlier versions.
    - Budgeted `--format ai-json` compaction keeps 50k-line profiles within strict character limits; paired with 4 domain [`skills/`](skills) and [`.claude/commands/`](.claude/commands) for a "verify -> edit -> re-check" workflow.
    - **Anti-hallucination `coverage` contract**: missing/ambiguous tables, fallback parsing, dynamic template predicates, and dropped Jinja `{% elif / else %}` branches explicitly mark `coverage.complete = false` so Agents never confuse partial scans with a clean pass.
 2. **Offline Query Profile Triage & Honest Diffs (`profile`)**
@@ -179,6 +179,8 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LP009` | `CRITICAL`/`WARNING` | Profile | Low pre-aggregation reduction ratio (`>= 1M` input rows and `>= 80%` pass-through) |
 | `LE001` | `CRITICAL` | Online EXPLAIN | SQL/metadata error reported by Doris/StarRocks FE under read-only `--dsn --explain` |
 
+Online `EXPLAIN` uses the catalog and database context of each statement. Unrendered templates and unbound parameters are reported as skips. JSON reports include plans and skip reasons in `coverage.online_explain`.
+
 ---
 
 ## Optional Extensions & CI
@@ -186,7 +188,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 - **GitHub PR Advisory Workflow**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to upload SARIF findings and update PR comments in place.
 - **Project Config & Inline Suppressions**: Run `lh-doctor init` to create `.lh-doctor.toml` (see [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)); suppress individual lines with `-- lh-doctor: disable=LH203 -- reason: ...` or `-- noqa`.
 - **Read-only stdio MCP Server (Optional)**: Register `lh-doctor mcp` (or `uvx lakehouse-doctor mcp`, see [`examples/mcp_config.json`](examples/mcp_config.json)) as a read-only evidence tool for coding agents, paired with [`skills/`](skills) and [`.claude/commands/`](.claude/commands).
-- **Starter DQC SQL Templates (Optional)**: `lh-doctor dqc <path> --table <table>` generates starter SQL assertions from discovered keys and lineage.
+- **Starter DQC SQL Templates (Optional)**. `lh-doctor dqc <path> --table <table>` generates SQL assertions from discovered schemas. Row-count reconciliation requires a full overwrite from a single source with matching key grain and partition mapping.
 
 ---
 

@@ -495,6 +495,7 @@ class AuditCoverage:
     suppressed_without_reason: int = 0
     indeterminate_checks: list[dict[str, Any]] = field(default_factory=list)
     baseline_filtered_count: int = 0
+    online_explain: dict[str, Any] | None = None
 
     @property
     def complete(self) -> bool:
@@ -505,6 +506,7 @@ class AuditCoverage:
             and not self.ambiguous_tables
             and self.suppressed_count == 0
             and not self.indeterminate_checks
+            and not (self.online_explain and self.online_explain["skipped"])
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -525,6 +527,7 @@ class AuditCoverage:
             "suppressed_without_reason": self.suppressed_without_reason,
             "indeterminate_checks": self.indeterminate_checks,
             "baseline_filtered_count": self.baseline_filtered_count,
+            **({"online_explain": self.online_explain} if self.online_explain is not None else {}),
         }
 
 
@@ -605,6 +608,7 @@ class LineageGraph:
     catalog: Catalog = field(default_factory=Catalog)
     views: list[str] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
+    row_preserving_overwrites: dict[str, str] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         view_set = set(self.views)

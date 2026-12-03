@@ -66,6 +66,11 @@ def test_mcp_tool_annotations_structured_content_and_resident_cache(monkeypatch,
     )
 
     server = LakehouseMcpServer()
+    init = server.handle_message({
+        "jsonrpc": "2.0", "id": 0, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18"},
+    })
+    assert init["result"]["protocolVersion"] == "2025-06-18"
     tools = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     for tool in tools:
         assert "annotations" in tool
@@ -92,6 +97,7 @@ def test_mcp_tool_annotations_structured_content_and_resident_cache(monkeypatch,
         }
     )
     assert r1["result"]["structuredContent"]["coverage"]["complete"] is True
+    assert r1["result"]["content"] == []
     r2 = server.handle_message(
         {
             "jsonrpc": "2.0",

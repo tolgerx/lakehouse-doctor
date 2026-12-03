@@ -37,7 +37,7 @@ from .mcp_server import serve_stdio
 from .models import Catalog, ParsedStatement, Severity, format_table_ref
 from .online import (
     collect_missing_table_refs,
-    explain_statements_online,
+    explain_statements_with_report,
     fetch_online_catalog,
     merge_catalogs,
     parse_dsn,
@@ -623,14 +623,15 @@ def main(argv: list[str] | None = None) -> int:
                 else statements
             )
             try:
-                explain_diags = explain_statements_online(dsn, explain_targets)
+                explain_report = explain_statements_with_report(dsn, explain_targets)
             except Exception as exc:
                 print(
                     f"Error running online EXPLAIN validation ({sanitize_dsn(dsn)}): {exc}",
                     file=sys.stderr,
                 )
                 return 2
-            diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
+            diagnostics = finalize_diagnostics([*diagnostics, *explain_report.diagnostics], config)
+            coverage.online_explain = explain_report.to_dict()
 
         if args.baseline:
             try:

@@ -125,6 +125,17 @@ def format_audit_text(
         if coverage.baseline_filtered_count:
             cov_line += f", baseline_filtered={coverage.baseline_filtered_count}"
         console.print(cov_line)
+        if coverage.online_explain is not None:
+            report = coverage.online_explain
+            console.print(
+                f"Online EXPLAIN: {report['succeeded']} planned, {report['failed']} failed, "
+                f"{len(report['skipped'])} skipped"
+            )
+            for skip in report["skipped"]:
+                console.print(f"  {skip['file_path']}:{skip['line']} {skip['reason']}", markup=False)
+            for plan in report["plans"]:
+                console.print(f"  {plan['file_path']}:{plan['line']}", markup=False)
+                console.print(plan["plan"], markup=False, soft_wrap=True)
     console.print(
         f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']}) - heuristic summary\n"
     )

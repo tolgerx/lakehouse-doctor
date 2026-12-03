@@ -45,7 +45,9 @@ def is_template_value(value: str) -> bool:
     return value == "__lh_var__" or bool(_QUOTED_VAR_SCAN_RE.search(value))
 
 
-def preprocess_sql_templates_detailed(content: str) -> tuple[str, list[str], list[int]]:
+def preprocess_sql_templates_detailed(
+    content: str, *, limit_placeholder: str = "100",
+) -> tuple[str, list[str], list[int]]:
     """Sanitize scheduler and Jinja macros, selecting the first conditional branch."""
     if not any(token in content for token in ("$", "{{", "{%", "{#", "#{")):
         return content, [], []
@@ -89,7 +91,7 @@ def preprocess_sql_templates_detailed(content: str) -> tuple[str, list[str], lis
                 context = "".join(part[-64:] for part in out[-12:])[-64:]
                 next_char = content[end:].lstrip()[:1]
                 if _LIMIT_KW_BEFORE_RE.search(context):
-                    replacement = "100"
+                    replacement = limit_placeholder
                 elif _TABLE_KW_BEFORE_RE.search(context) or context.endswith(".") or next_char == ".":
                     replacement = "__lh_var__"
                 else:

@@ -17,7 +17,7 @@ from .lineage import analyze_impact, build_lineage
 from .models import SEVERITY_ORDER, Catalog, Severity
 from .online import (
     collect_missing_table_refs,
-    explain_statements_online,
+    explain_statements_with_report,
     fetch_online_catalog,
     merge_catalogs,
     parse_dsn,
@@ -357,6 +357,7 @@ class LakehouseMcpServer:
     """In-process JSON-RPC 2.0 handler implementing the MCP server toolset with resident caching."""
 
     def __init__(self) -> None:
+        self._protocol_version = "2025-03-26"
         self._project_cache: dict[
             tuple[str, str, tuple[str, ...]],
             tuple[tuple[tuple[str, int, int], ...], list[Any], Catalog, int],
@@ -375,6 +376,7 @@ class LakehouseMcpServer:
         if method == "initialize":
             req_ver = params.get("protocolVersion")
             protocol_version = req_ver if req_ver in _SUPPORTED_PROTOCOL_VERSIONS else "2025-03-26"
+            self._protocol_version = protocol_version
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -436,24 +438,20 @@ class LakehouseMcpServer:
             compact = bool(arguments.get("compact", True))
             try:
                 payload = self._dispatch_tool(tool_name, arguments)
-                serialized = (
-                    json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                    if compact
-                    else json.dumps(payload, indent=2, ensure_ascii=False)
-                )
+                result: dict[str, Any] = {"content": [], "isError": False}
+                if self._protocol_version >= "2025-06-18":
+                    result["structuredContent"] = payload
+                else:
+                    serialized = (
+                        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                        if compact
+                        else json.dumps(payload, indent=2, ensure_ascii=False)
+                    )
+                    result["content"].append({"type": "text", "text": serialized})
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": serialized,
-                            }
-                        ],
-                        "structuredContent": payload,
-                        "isError": False,
-                    },
+                    "result": result,
                 }
             except Exception as exc:
                 return {
@@ -582,8 +580,9 @@ class LakehouseMcpServer:
                 if target_files is not None
                 else statements
             )
-            explain_diags = explain_statements_online(str(dsn), explain_targets)
-            diagnostics = finalize_diagnostics([*diagnostics, *explain_diags], config)
+            explain_report = explain_statements_with_report(str(dsn), explain_targets)
+            diagnostics = finalize_diagnostics([*diagnostics, *explain_report.diagnostics], config)
+            coverage.online_explain = explain_report.to_dict()
 
         min_sev_raw = str(args.get("min_severity", "INFO")).strip().upper()
         try:

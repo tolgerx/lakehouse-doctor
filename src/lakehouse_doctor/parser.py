@@ -40,7 +40,7 @@ _DORIS_SR_HINT = re.compile(
 )
 _TMPL_TOKEN_RE = re.compile(r"\$\{[^}]+\}|\$\[[^\]]+\]|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*")
 _USE_CATALOG_RE = re.compile(
-    r"^\s*USE\s+CATALOG\s+[`\"']?([A-Za-z_]\w*)[`\"']?\s*;?\s*$",
+    r"^\s*(?:(?:USE|SET)\s+CATALOG|SWITCH)\s+[`\"']?([A-Za-z_]\w*)[`\"']?\s*;?\s*$",
     re.IGNORECASE,
 )
 _USE_DB_RE = re.compile(
@@ -261,7 +261,7 @@ def parse_statement(
             or bool(branch_lines)
         )
     else:
-        sanitized_sql, tmpl_hits, dropped = preprocess_sql_templates_detailed(sql)
+        sanitized_sql, tmpl_hits, dropped = preprocess_sql_templates_detailed(sql, limit_placeholder="?")
         branch_lines = tuple(start_line + ln - 1 for ln in dropped)
         has_tmpl = bool(tmpl_hits or branch_lines)
 
@@ -330,7 +330,9 @@ def _parse_variant_statements(
     force_templated: bool,
     seen_spans: set[tuple[str, int, int, str | None, str | None]],
 ) -> list[ParsedStatement]:
-    sanitized_content, _, pre_dropped = preprocess_sql_templates_detailed(variant_content)
+    sanitized_content, _, pre_dropped = preprocess_sql_templates_detailed(
+        variant_content, limit_placeholder="?",
+    )
     all_indet = sorted(set(indeterminate_lines) | set(pre_dropped))
     san_spans = split_statements(sanitized_content)
     if all_indet and not san_spans:

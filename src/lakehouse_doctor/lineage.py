@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from typing import Any
 
 from sqlglot import exp
@@ -570,17 +570,51 @@ def _extract_target_and_query(
     return None
 
 
+def _is_single_source_overwrite(stmt: ParsedStatement, query: exp.Expression) -> bool:
+    """Recognize full overwrites whose SELECT cannot change source cardinality."""
+    expr = stmt.expression
+    if not isinstance(expr, exp.Insert) or not expr.args.get("overwrite"):
+        return False
+    if any(value for key, value in expr.args.items() if key not in {"this", "expression", "overwrite"}):
+        return False
+    target = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
+    if not isinstance(target, exp.Table) or target.args.get("partition"):
+        return False
+    if not isinstance(query, exp.Select) or any(
+        value for key, value in query.args.items() if key not in {"expressions", "from_", "from"}
+    ):
+        return False
+    from_clause = query.args.get("from_") or query.args.get("from")
+    source = from_clause.this if isinstance(from_clause, exp.From) else None
+    return (
+        isinstance(source, exp.Table)
+        and isinstance(source.this, exp.Identifier)
+        and not any(value for key, value in source.args.items() if key not in {"this", "db", "catalog", "alias"})
+        and all(isinstance(proj.unalias(), (exp.Column, exp.Star)) for proj in query.expressions)
+        and not any(any(star.args.values()) for star in query.find_all(exp.Star))
+    )
+
+
 def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> LineageGraph:
     """Build project-wide table and column-level lineage from parsed SQL statements."""
     table_set: set[str] = {s.full_name for s in catalog.all_tables()}
     view_set: set[str] = set()
     table_edges_set: set[TableEdge] = set()
     column_edges_set: set[ColumnEdge] = set()
+    row_preserving_overwrites: dict[str, str] = {}
+    writer_counts: Counter[str] = Counter()
 
     extracted_stmts: list[tuple[ParsedStatement, str, list[str] | None, exp.Expression]] = []
     for stmt in statements:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             continue
+        if isinstance(stmt.expression, (exp.Delete, exp.Update, exp.Merge, exp.TruncateTable)):
+            node = stmt.expression.this
+            targets = stmt.expression.expressions if isinstance(stmt.expression, exp.TruncateTable) else [node]
+            for target in targets:
+                if isinstance(target, exp.Table):
+                    name = _canonical_table_name(target, catalog, stmt.default_catalog, stmt.default_database)
+                    writer_counts[name.lower()] += 1
         extracted = _extract_target_and_query(
             stmt.expression,
             catalog,
@@ -590,6 +624,7 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         if extracted is None:
             continue
         target_table, target_cols, query_expr = extracted
+        writer_counts[target_table.lower()] += 1
         if query_expr is None:
             continue
         if _is_view_or_temp_target(stmt.expression):
@@ -677,6 +712,16 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
             and not has_unresolved_star
             and len(projected) != len(target_cols)
         )
+        if (
+            writer_counts[target_table.lower()] == 1
+            and len(src_tables) == 1
+            and not has_unresolved_star
+            and not has_insert_mismatch
+            and _is_single_source_overwrite(stmt, query_expr)
+        ):
+            source_table = next(iter(src_tables))
+            if source_table.lower() != target_table.lower():
+                row_preserving_overwrites[target_table.lower()] = source_table
         if has_insert_mismatch:
             warnings_raw.append(
                 {
@@ -776,6 +821,7 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         catalog=catalog,
         views=sorted(view_set),
         warnings=dedup_warnings,
+        row_preserving_overwrites=row_preserving_overwrites,
     )
 
 

@@ -59,6 +59,52 @@ def _partition_where(schema: TableSchema, date_var: str) -> str:
     return f"WHERE {part_col} = '{date_var}'"
 
 
+def _same_grain_source(
+    target: TableSchema, catalog: Catalog, graph: LineageGraph,
+) -> TableSchema | None:
+    source_name = graph.row_preserving_overwrites.get(target.full_name.lower())
+    source = catalog.get(source_name) if source_name is not None else None
+    unique_models = {"UNIQUE", "PRIMARY"}
+    if (
+        source is None
+        or target.table_model not in unique_models
+        or source.table_model not in unique_models
+        or not target.key_columns
+        or not source.key_columns
+        or len(target.partition_columns) > 1
+        or len(target.partition_columns) != len(source.partition_columns)
+    ):
+        return None
+
+    pair = {source.full_name.lower(), target.full_name.lower()}
+    if any(str(conflict.get("table", "")).lower() in pair for conflict in catalog.schema_conflicts):
+        return None
+
+    direct = {
+        edge.target_column.lower(): edge.source_column.lower()
+        for edge in graph.column_edges
+        if edge.edge_type == "DIRECT"
+        and edge.target_table.lower() == target.full_name.lower()
+        and edge.source_table.lower() == source.full_name.lower()
+    }
+    target_keys = {key.lower() for key in target.key_columns}
+    target_partitions = {p.lower() for p in target.partition_columns}
+    if (
+        {direct.get(key) for key in target_keys} != {key.lower() for key in source.key_columns}
+        or {direct.get(p) for p in target_partitions} != {p.lower() for p in source.partition_columns}
+    ):
+        return None
+    for column in target_keys | target_partitions:
+        dst_col = target.get_column(column)
+        src_col = source.get_column(direct[column])
+        if not dst_col or not src_col or (
+            re.sub(r"\s+", "", dst_col.data_type.upper()) != re.sub(r"\s+", "", src_col.data_type.upper())
+            or dst_col.nullable != src_col.nullable
+        ):
+            return None
+    return source
+
+
 def generate_dqc(
     catalog: Catalog,
     graph: LineageGraph,
@@ -74,13 +120,6 @@ def generate_dqc(
             for t in tables
             if t.full_name.lower() == wanted or t.name.lower() == wanted
         ]
-
-    # Pre-index upstream tables per target from lineage graph
-    upstream_by_target: dict[str, list[str]] = {}
-    for edge in graph.table_edges:
-        upstream_by_target.setdefault(edge.target.lower(), [])
-        if edge.source not in upstream_by_target[edge.target.lower()]:
-            upstream_by_target[edge.target.lower()].append(edge.source)
 
     checks: list[DqcCheck] = []
 
@@ -196,40 +235,29 @@ def generate_dqc(
                 )
             )
 
-        # 5. Upstream-downstream lineage reconciliation
-        is_detail_layer = layer in {"ODS", "DWD", "DIM"}
-        for up_name in upstream_by_target.get(tbl.lower(), []):
-            up_schema = catalog.get(up_name)
-            up_where = _partition_where(up_schema, date_var) if up_schema else ""
+        # Equality is meaningful only for a full overwrite that preserves keys and partitions.
+        up = _same_grain_source(schema, catalog, graph)
+        if up is not None:
+            up_name = up.full_name
+            up_where = _partition_where(up, date_var)
             up_suffix = f" {up_where}" if up_where else ""
-            if is_detail_layer:
-                recon_cond = (
-                    "(src.cnt > 0 AND tgt.cnt = 0) OR "
-                    "(src.cnt > 0 AND ABS(tgt.cnt - src.cnt) / CAST(src.cnt AS DOUBLE) > 0.05)"
-                )
-                recon_desc = (
-                    f"Verify detail table `{tbl}` remains within 5% of upstream `{up_name}` row count on `{date_var}`."
-                )
-            else:
-                recon_cond = "(src.cnt > 0 AND tgt.cnt = 0) OR (src.cnt > 0 AND tgt.cnt > src.cnt)"
-                recon_desc = (
-                    f"Verify aggregated table `{tbl}` is non-empty without JOIN row explosion relative to `{up_name}` on `{date_var}`."
-                )
+            check_id = f"DQC_RECON_{up.name.upper()}_TO_{schema.name.upper()}"
+            partition = f" for partition {date_var!r}" if schema.partition_columns else ""
             checks.append(
                 DqcCheck(
-                    check_id=f"DQC_RECON_{up_name.split('.')[-1].upper()}_TO_{schema.name.upper()}",
+                    check_id=check_id,
                     table=tbl,
                     layer=layer,
                     category="reconciliation",
-                    title=f"Lineage reconciliation: {up_name} -> {tbl}",
+                    title=f"Overwrite row count matches {up_name}",
                     severity=Severity.WARNING,
-                    description=recon_desc,
+                    description=f"Verify equal row counts after the full overwrite of {tbl!r} from {up_name!r}{partition}.",
                     sql=(
                         f"SELECT\n"
-                        f"    'DQC_RECON_{up_name.split('.')[-1].upper()}_TO_{schema.name.upper()}' AS check_id,\n"
+                        f"    '{check_id}' AS check_id,\n"
                         f"    '{tbl}' AS table_name,\n"
                         f"    tgt.cnt - src.cnt AS metric_value,\n"
-                        f"    CASE WHEN {recon_cond} THEN 'FAIL' ELSE 'PASS' END AS status\n"
+                        f"    CASE WHEN tgt.cnt = src.cnt THEN 'PASS' ELSE 'FAIL' END AS status\n"
                         f"FROM (SELECT COUNT(*) AS cnt FROM {tbl}{where_suffix}) tgt\n"
                         f"CROSS JOIN (SELECT COUNT(*) AS cnt FROM {up_name}{up_suffix}) src"
                     ),

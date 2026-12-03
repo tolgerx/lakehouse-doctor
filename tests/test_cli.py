@@ -77,7 +77,7 @@ def test_cli_profile_and_dqc(tmp_path: Path, capsys) -> None:
 
     assert main(["dqc", _examples_dir(), "--table", "dwd_order_detail", "--format", "json"]) == 0
     dqc_payload = json.loads(capsys.readouterr().out)
-    assert dqc_payload["total_checks"] == 6
+    assert dqc_payload["total_checks"] == 4
 
     dqc_sql_out = tmp_path / "dqc.sql"
     assert main(["dqc", _examples_dir(), "--table", "dwd_order_detail", "--output", str(dqc_sql_out)]) == 0

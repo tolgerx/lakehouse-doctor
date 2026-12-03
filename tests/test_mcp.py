@@ -46,6 +46,7 @@ def test_mcp_lifecycle_and_all_tools() -> None:
         }
     )
     assert not r_audit["result"]["isError"]
+    assert "structuredContent" not in r_audit["result"]
     audit_data = json.loads(r_audit["result"]["content"][0]["text"])
     assert audit_data["summary"]["critical"] == 3
     assert "scorecard" in audit_data["summary"]
@@ -138,7 +139,7 @@ def test_mcp_lifecycle_and_all_tools() -> None:
         }
     )
     dqc_data = json.loads(r_dqc["result"]["content"][0]["text"])
-    assert dqc_data["total_checks"] == 6
+    assert dqc_data["total_checks"] == 4
     assert "DQC_PK_UNIQUE_DWD_ORDER_DETAIL" in dqc_data["sql"]
 
     # Error handling & unknown method
