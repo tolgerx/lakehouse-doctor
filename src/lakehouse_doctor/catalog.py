@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from sqlglot import exp
 
@@ -379,20 +380,25 @@ def _extract_table_comment(after_cols_sql: str) -> str | None:
     return match.group(2) if match else None
 
 
+def _ddl_source_sql(stmt: ParsedStatement) -> str:
+    return stmt.sanitized_sql if stmt.sanitized_sql is not None else stmt.sql
+
+
 def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
     """Parse a `CREATE TABLE` (or Spark `REPLACE TABLE`) statement into a `TableSchema`, or return `None`."""
-    if stmt._ddl_cache_sql == stmt.sql:
+    src_sql = _ddl_source_sql(stmt)
+    if stmt._ddl_cache_sql == src_sql:
         return stmt._ddl_cache_val
-    result = _parse_table_ddl_impl(stmt)
-    stmt._ddl_cache_sql = stmt.sql
+    result = _parse_table_ddl_impl(stmt, src_sql)
+    stmt._ddl_cache_sql = src_sql
     stmt._ddl_cache_val = result
     return result
 
 
-def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
+def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | None:
     # Comments are blanked (same length) so `IF NOT EXISTS /* c */ t` and column lists with
     # `-- a, b, c` comments are parsed from their code tokens only.
-    clean = _blank_sql_comments(stmt.sql)
+    clean = _blank_sql_comments(src_sql)
     header_match = _CREATE_TABLE_RE.match(clean)
     if not header_match:
         return None
@@ -405,7 +411,7 @@ def _parse_table_ddl_impl(stmt: ParsedStatement) -> TableSchema | None:
     catalog_name = parts[-3] if len(parts) >= 3 else stmt.default_catalog
     database = parts[-2] if len(parts) >= 2 else stmt.default_database
     table_name = parts[-1]
-    if not _IDENT_RE.fullmatch(table_name):
+    if not _IDENT_RE.fullmatch(table_name) or table_name.lower() == "__lh_var__":
         # `${var}`-only names carry no schema information; never register a placeholder table
         return None
 
@@ -527,7 +533,7 @@ def is_create_table_statement(stmt: ParsedStatement) -> bool:
     Such statements are audited through the regex-based DDL rules, so engine-specific clauses that
     sqlglot cannot parse (e.g. Doris partition-level properties) must not be reported as parse errors.
     """
-    clean = _blank_sql_comments(stmt.sql)
+    clean = _blank_sql_comments(_ddl_source_sql(stmt))
     header_match = _CREATE_TABLE_RE.match(clean)
     if not header_match:
         return False
@@ -590,7 +596,7 @@ def _sync_metadata_col_lists(schema: TableSchema, old_col: str, new_col: str | N
 
 def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
     """Apply `ALTER TABLE ADD/DROP/RENAME/MODIFY COLUMN` mutations to an existing `Catalog` table."""
-    clean = _blank_sql_comments(stmt.sql).rstrip()
+    clean = _blank_sql_comments(_ddl_source_sql(stmt)).rstrip()
     if clean.endswith(";"):
         clean = clean[:-1].rstrip()
     match = _ALTER_TABLE_RE.match(clean)
@@ -772,10 +778,34 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
     )
 
 
+def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
+    return (
+        tuple((k.lower(), v.normalized_type) for k, v in schema.columns.items()),
+        tuple(c.lower() for c in schema.partition_columns),
+        tuple(c.lower() for c in schema.bucket_columns),
+    )
+
+
+def _record_schema_conflict(catalog: Catalog, stmt: ParsedStatement, table_name: str) -> None:
+    catalog.schema_conflicts.append(
+        {
+            "rule_id": "TEMPLATE",
+            "file_path": stmt.file_path,
+            "line": stmt.start_line,
+            "table": table_name,
+            "reason": (
+                f"Conditional Jinja DDL defines divergent schemas for `{table_name}` "
+                "across branches; catalog uses primary branch schema."
+            ),
+        }
+    )
+
+
 def build_catalog(statements: list[ParsedStatement]) -> Catalog:
     """Build an in-memory `Catalog` cleanly (`CREATE` -> `ALTER` -> `CTAS` -> deferred `ALTER`)."""
     catalog = Catalog()
     non_create_stmts: list[ParsedStatement] = []
+    branch_non_create_stmts: list[ParsedStatement] = []
 
     for stmt in statements:
         if stmt.is_branch_variant:
@@ -791,10 +821,15 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
             continue
         schema = parse_table_ddl(stmt)
         if schema is not None:
-            if schema.full_name.lower() not in catalog.tables:
+            key = schema.full_name.lower()
+            if key not in catalog.tables:
                 catalog.add(schema.clone())
+            else:
+                existing = catalog.tables[key]
+                if _schema_signature(schema) != _schema_signature(existing):
+                    _record_schema_conflict(catalog, stmt, existing.full_name)
         else:
-            non_create_stmts.append(stmt)
+            branch_non_create_stmts.append(stmt)
 
     deferred_alters: list[ParsedStatement] = []
     for stmt in non_create_stmts:
@@ -802,9 +837,10 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
             deferred_alters.append(stmt)
 
     # Infer CTAS table schemas to fixpoint so chained CTAS see upstream & altered columns
-    for _ in range(max(len(deferred_alters) + 1, 8)):
+    ctas_candidates = [*deferred_alters, *branch_non_create_stmts]
+    for _ in range(max(len(ctas_candidates) + 1, 8)):
         added_any = False
-        for stmt in deferred_alters:
+        for stmt in ctas_candidates:
             ctas_schema = _infer_ctas_schema(stmt, catalog)
             if ctas_schema is not None:
                 catalog.add(ctas_schema)
@@ -814,5 +850,20 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
 
     for stmt in deferred_alters:
         apply_alter_table(stmt, catalog)
+
+    for stmt in branch_non_create_stmts:
+        clean = _blank_sql_comments(_ddl_source_sql(stmt)).rstrip()
+        if clean.endswith(";"):
+            clean = clean[:-1].rstrip()
+        match = _ALTER_TABLE_RE.match(clean)
+        if match:
+            full_ref = ".".join(_split_dotted_name(match.group(1)))
+            existing, _, _ = catalog.resolve_in_context(
+                full_ref,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
+            if existing is not None:
+                _record_schema_conflict(catalog, stmt, existing.full_name)
 
     return catalog

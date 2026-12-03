@@ -1139,7 +1139,7 @@ class SqlParseErrorRule(AuditRule):
         if parse_table_ddl(stmt) is not None or is_create_table_statement(stmt):
             return []
 
-        kw_m = re.match(r"^\s*([A-Za-z_]+)", stmt.sql)
+        kw_m = re.match(r"^\s*([A-Za-z_]+)", stmt.sanitized_sql or stmt.sql)
         lead_kw = kw_m.group(1).upper() if kw_m else ""
         # Utility statements (`REFRESH MATERIALIZED VIEW ... INCREMENTAL FALLBACK`, `COPY INTO ...`,
         # `ALTER TABLE t COMPACT`, ...) have no audit rules; their engine-specific syntax must not fail CI.

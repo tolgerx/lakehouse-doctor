@@ -129,6 +129,7 @@ def run_audit_with_report(
     )
     primary_count = sum(1 for s in audited_stmts if not s.is_branch_variant) or len(audited_stmts)
     seen_diag_keys: set[tuple[str, str, int, str]] = set()
+    seen_supp_keys: set[tuple[str, str, int, str]] = set()
     seen_indet_keys: set[tuple[Any, ...]] = set()
 
     for stmt in audited_stmts:
@@ -176,8 +177,10 @@ def run_audit_with_report(
                 if stmt.suppressions.is_suppressed(
                     d.rule_id, d.line, stmt.start_line, stmt.end_line
                 ):
-                    if not is_primary:
+                    sk = (d.rule_id, d.file_path, d.line, d.message)
+                    if sk in seen_supp_keys:
                         continue
+                    seen_supp_keys.add(sk)
                     reason = stmt.suppressions.get_reason(
                         d.rule_id, d.line, stmt.start_line, stmt.end_line
                     )
@@ -203,6 +206,19 @@ def run_audit_with_report(
             if dk not in seen_diag_keys:
                 seen_diag_keys.add(dk)
                 diagnostics.append(d)
+
+    for conflict in getattr(catalog, "schema_conflicts", ()):
+        if target_files is not None and conflict.get("file_path") not in target_files:
+            continue
+        ik = (
+            conflict.get("rule_id"),
+            conflict.get("file_path"),
+            conflict.get("line"),
+            conflict.get("table"),
+        )
+        if ik not in seen_indet_keys:
+            seen_indet_keys.add(ik)
+            indeterminate_checks.append(dict(conflict))
 
     coverage = AuditCoverage(
         files_scanned=file_count or len({s.file_path for s in audited_stmts}),

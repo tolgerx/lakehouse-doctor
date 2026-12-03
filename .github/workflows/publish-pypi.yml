@@ -65,3 +65,47 @@ jobs:
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  verify-pypi:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify package installable from PyPI Simple index
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "Verifying PyPI installation for lakehouse-doctor==${VERSION}"
+          INSTALLED=0
+          for i in $(seq 1 24); do
+            rm -rf /tmp/verify-venv
+            python -m venv /tmp/verify-venv
+            if /tmp/verify-venv/bin/pip install --no-cache-dir "lakehouse-doctor==${VERSION}"; then
+              INSTALLED=1
+              break
+            fi
+            echo "Attempt ${i}/24: lakehouse-doctor==${VERSION} not yet installable; retrying in 20s..."
+            sleep 20
+          done
+          if [ "${INSTALLED}" -ne 1 ]; then
+            echo "::error::Failed to pip install lakehouse-doctor==${VERSION} from PyPI within 8 minutes."
+            exit 1
+          fi
+          /tmp/verify-venv/bin/lh-doctor --version | grep -F "${VERSION}"
+          /tmp/verify-venv/bin/lh-doctor audit examples/ecommerce_lakehouse --fail-on none
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}\n' | /tmp/verify-venv/bin/lh-doctor mcp > /tmp/mcp-verify.out
+          /tmp/verify-venv/bin/python -c '
+          import json
+          with open("/tmp/mcp-verify.out", encoding="utf-8") as fh:
+              lines = [json.loads(line) for line in fh if line.strip()]
+          tools = {t["name"] for t in lines[-1]["result"]["tools"]}
+          assert "audit_sql" in tools and len(tools) >= 6, tools
+          print("Verified MCP tools:", sorted(tools))
+          '

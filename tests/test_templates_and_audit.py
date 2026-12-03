@@ -420,3 +420,114 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
     diag_files = {d["file_path"] for d in inc_out["diagnostics"]}
     assert "report.sql" in diag_files
     assert "报表.sql" in diag_files
+
+
+def test_branch_variant_suppression_recorded_and_strict_coverage_fails(tmp_path, capsys):
+    from lakehouse_doctor.catalog import build_catalog
+    from lakehouse_doctor.cli import main
+    from lakehouse_doctor.parser import parse_sql_text
+    from lakehouse_doctor.rules import run_audit_with_report
+
+    # Suppression placed exclusively inside {% else %} branch must NOT be silently dropped
+    else_sql = """
+    CREATE TABLE t_branch_supp (
+        id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+    {% if flag %}
+    SELECT id FROM t_branch_supp WHERE dt = '2026-12-01';
+    {% else %}
+    SELECT id FROM t_branch_supp; -- lh-doctor: disable=LH202
+    {% endif %}
+    """
+    sql_file = tmp_path / "else_supp.sql"
+    sql_file.write_text(else_sql, encoding="utf-8")
+
+    stmts = parse_sql_text(else_sql, file_path=str(sql_file))
+    diags, cov = run_audit_with_report(stmts, build_catalog(stmts))
+    assert diags == []
+    assert cov.suppressed_count == 1
+    assert cov.suppressed_by_rule == {"LH202": 1}
+    assert cov.complete is False
+
+    # Default audit returns 0, while --strict-coverage fails cleanly on suppressed else branch
+    assert main(["audit", str(sql_file), "--fail-on", "none"]) == 0
+    capsys.readouterr()
+    assert main(["audit", str(sql_file), "--strict-coverage", "--fail-on", "none", "--format", "json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["coverage"]["suppressed_count"] == 1
+    assert payload["coverage"]["complete"] is False
+
+    # Shared suppression spanning both primary and branch variant must not double-count
+    shared_sql = """
+    CREATE TABLE t_shared_supp (
+        id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+    -- lh-doctor: disable-next-line=LH202 -- reason: intentional backfill
+    SELECT id FROM t_shared_supp WHERE {% if flag %} 1=1 {% else %} 2=2 {% endif %};
+    """
+    s_stmts = parse_sql_text(shared_sql)
+    s_diags, s_cov = run_audit_with_report(s_stmts, build_catalog(s_stmts))
+    assert s_diags == []
+    assert s_cov.suppressed_count == 1
+    assert s_cov.suppressed_by_rule == {"LH202": 1}
+    assert s_cov.suppressed_without_reason == 0
+
+
+def test_jinja_wrapped_ddl_catalog_and_divergent_branches():
+    from lakehouse_doctor.catalog import build_catalog
+    from lakehouse_doctor.parser import parse_sql_text
+    from lakehouse_doctor.rules import run_audit_with_report
+
+    # 1. Single-line conditional DDL with divergent schemas uses primary schema + flags TEMPLATE conflict
+    divergent_single = """
+    {% if prod %} CREATE TABLE t_div1 (id BIGINT COMMENT 'id', dt DATE COMMENT 'dt', amt DECIMAL(18, 2) COMMENT 'amt') DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4; {% else %} CREATE TABLE t_div1 (id BIGINT COMMENT 'id', dt DATE COMMENT 'dt') DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4; {% endif %}
+    SELECT amt FROM t_div1 WHERE dt = '2026-12-01';
+    """
+    stmts1 = parse_sql_text(divergent_single)
+    cat1 = build_catalog(stmts1)
+    diags1, cov1 = run_audit_with_report(stmts1, cat1)
+    assert cov1.catalog_tables == 1
+    assert "t_div1" in cat1.tables
+    assert set(cat1.tables["t_div1"].columns) == {"id", "dt", "amt"}
+    assert not any(d.rule_id in {"LH001", "LH210"} for d in diags1)
+    assert cov1.complete is False
+    assert any(c.get("rule_id") == "TEMPLATE" and c.get("table") == "t_div1" for c in cov1.indeterminate_checks)
+
+    # 2. Trailing semicolon after {% endif %}; and inline conditional column
+    divergent_inline = """
+    CREATE TABLE t_div2 (
+        id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+        {% if prod %}, amt DECIMAL(18, 2) COMMENT 'amt'{% endif %}
+    ) DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+    SELECT amt FROM t_div2 WHERE dt = '2026-12-01';
+    """
+    stmts2 = parse_sql_text(divergent_inline)
+    cat2 = build_catalog(stmts2)
+    diags2, cov2 = run_audit_with_report(stmts2, cat2)
+    assert cov2.catalog_tables == 1
+    assert set(cat2.tables["t_div2"].columns) == {"id", "dt", "amt"}
+    assert not any(d.rule_id in {"LH001", "LH210"} for d in diags2)
+    assert cov2.complete is False
+    assert any(c.get("rule_id") == "TEMPLATE" and c.get("table") == "t_div2" for c in cov2.indeterminate_checks)
+
+    # 3. Same-schema conditional DDL (only properties differ) stays clean & complete=True
+    same_schema = """
+    {% if prod %}
+    CREATE TABLE t_same (id BIGINT COMMENT 'id', dt DATE COMMENT 'dt') DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES ("replication_num" = "3");
+    {% else %}
+    CREATE TABLE t_same (id BIGINT COMMENT 'id', dt DATE COMMENT 'dt') DUPLICATE KEY(id) COMMENT 't' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4 PROPERTIES ("replication_num" = "1");
+    {% endif %}
+    SELECT id FROM t_same WHERE dt = '2026-12-01';
+    """
+    stmts3 = parse_sql_text(same_schema)
+    cat3 = build_catalog(stmts3)
+    diags3, cov3 = run_audit_with_report(stmts3, cat3)
+    assert diags3 == []
+    assert cov3.catalog_tables == 1
+    assert cov3.complete is True
+    assert cov3.indeterminate_checks == []

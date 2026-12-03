@@ -205,6 +205,7 @@ class Catalog:
     """In-memory offline metadata catalog built from project DDL files."""
 
     tables: dict[str, TableSchema] = field(default_factory=dict)
+    schema_conflicts: list[dict[str, Any]] = field(default_factory=list)
 
     def add(self, schema: TableSchema) -> None:
         self.tables[schema.full_name.lower()] = schema

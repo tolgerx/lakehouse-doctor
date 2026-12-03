@@ -207,7 +207,7 @@ def parse_statement(
     stored_sanitized = sql if stripped_sql == sql else stripped_sql
     candidates = _dialect_candidates(stripped_sql, dialect)
 
-    if _can_fast_parse_ddl(sql):
+    if _can_fast_parse_ddl(stripped_sql):
         used_dialect = (candidates[0] or "generic") if candidates else "generic"
         return ParsedStatement(
             sql=sql,
