@@ -786,19 +786,103 @@ def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
     )
 
 
-def _record_schema_conflict(catalog: Catalog, stmt: ParsedStatement, table_name: str) -> None:
-    catalog.schema_conflicts.append(
-        {
-            "rule_id": "TEMPLATE",
-            "file_path": stmt.file_path,
-            "line": stmt.start_line,
-            "table": table_name,
-            "reason": (
-                f"Conditional Jinja DDL defines divergent schemas for `{table_name}` "
-                "across branches; catalog uses primary branch schema."
-            ),
-        }
+def _format_conflict_reason(
+    table_name: str,
+    branch_only: list[str],
+    primary_only: list[str],
+    type_diffs: dict[str, dict[str, str]],
+) -> str:
+    details: list[str] = []
+    if branch_only:
+        details.append(f"branch-only columns: [{', '.join(branch_only)}]")
+    if primary_only:
+        details.append(f"primary-only columns: [{', '.join(primary_only)}]")
+    if type_diffs:
+        formatted = ", ".join(
+            f"{col} ({diff['primary']} vs {diff['branch']})"
+            for col, diff in sorted(type_diffs.items())
+        )
+        details.append(f"type diffs: {formatted}")
+    if not details:
+        details.append("partition/bucket layout differs")
+    return (
+        f"Conditional Jinja DDL defines divergent schemas for `{table_name}` "
+        f"across branches ({'; '.join(details)}); catalog uses primary branch schema."
     )
+
+
+def _record_schema_conflict(
+    catalog: Catalog,
+    stmt: ParsedStatement,
+    primary_schema: TableSchema,
+    branch_schema: TableSchema | None = None,
+) -> None:
+    table_name = primary_schema.full_name
+    if branch_schema is None:
+        for existing in catalog.schema_conflicts:
+            if (
+                existing.get("file_path") == stmt.file_path
+                and str(existing.get("table", "")).lower() == table_name.lower()
+            ):
+                return
+        catalog.schema_conflicts.append(
+            {
+                "rule_id": "TEMPLATE",
+                "file_path": stmt.file_path,
+                "line": stmt.start_line,
+                "table": table_name,
+                "branch_only_columns": [],
+                "primary_only_columns": [],
+                "reason": (
+                    f"Conditional Jinja ALTER TABLE mutates `{table_name}` inside a non-primary branch; "
+                    "catalog uses primary branch schema."
+                ),
+            }
+        )
+        return
+
+    primary_cols = {k.lower(): (k, v) for k, v in primary_schema.columns.items()}
+    branch_cols = {k.lower(): (k, v) for k, v in branch_schema.columns.items()}
+    branch_only = sorted(branch_cols[k][0] for k in branch_cols if k not in primary_cols)
+    primary_only = sorted(primary_cols[k][0] for k in primary_cols if k not in branch_cols)
+    type_diffs = {
+        primary_cols[k][0]: {
+            "primary": primary_cols[k][1].data_type,
+            "branch": branch_cols[k][1].data_type,
+        }
+        for k in sorted(primary_cols.keys() & branch_cols.keys())
+        if primary_cols[k][1].normalized_type != branch_cols[k][1].normalized_type
+    }
+
+    for existing in catalog.schema_conflicts:
+        if (
+            existing.get("file_path") == stmt.file_path
+            and str(existing.get("table", "")).lower() == table_name.lower()
+        ):
+            merged_branch = sorted(set(existing.get("branch_only_columns", [])) | set(branch_only))
+            merged_primary = sorted(set(existing.get("primary_only_columns", [])) | set(primary_only))
+            merged_types = {**existing.get("type_diffs", {}), **type_diffs}
+            existing["branch_only_columns"] = merged_branch
+            existing["primary_only_columns"] = merged_primary
+            if merged_types:
+                existing["type_diffs"] = merged_types
+            existing["reason"] = _format_conflict_reason(
+                table_name, merged_branch, merged_primary, merged_types
+            )
+            return
+
+    entry: dict[str, Any] = {
+        "rule_id": "TEMPLATE",
+        "file_path": stmt.file_path,
+        "line": stmt.start_line,
+        "table": table_name,
+        "branch_only_columns": branch_only,
+        "primary_only_columns": primary_only,
+        "reason": _format_conflict_reason(table_name, branch_only, primary_only, type_diffs),
+    }
+    if type_diffs:
+        entry["type_diffs"] = type_diffs
+    catalog.schema_conflicts.append(entry)
 
 
 def build_catalog(statements: list[ParsedStatement]) -> Catalog:
@@ -827,7 +911,7 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
             else:
                 existing = catalog.tables[key]
                 if _schema_signature(schema) != _schema_signature(existing):
-                    _record_schema_conflict(catalog, stmt, existing.full_name)
+                    _record_schema_conflict(catalog, stmt, existing, schema)
         else:
             branch_non_create_stmts.append(stmt)
 
@@ -864,6 +948,6 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
                 default_database=stmt.default_database,
             )
             if existing is not None:
-                _record_schema_conflict(catalog, stmt, existing.full_name)
+                _record_schema_conflict(catalog, stmt, existing)
 
     return catalog

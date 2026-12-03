@@ -241,6 +241,7 @@ def merge_catalogs(local_catalog: Catalog, online_catalog: Catalog) -> Catalog:
             if len(matches) == 1:
                 del merged.tables[matches[0]]
         merged.add(schema)
+    merged.schema_conflicts = [*local_catalog.schema_conflicts, *online_catalog.schema_conflicts]
     return merged
 
 

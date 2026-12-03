@@ -347,6 +347,14 @@ def format_catalog_text(catalog: Catalog) -> str:
         )
 
     console.print(table)
+    if catalog.schema_conflicts:
+        console.print("\n[bold yellow]Schema Conflicts:[/bold yellow]")
+        for conflict in catalog.schema_conflicts:
+            loc = f"{conflict.get('file_path', '')}:{conflict.get('line', 1)}"
+            console.print(
+                f"  - [yellow]{rich_escape(loc)}[/yellow] "
+                f"{rich_escape(str(conflict.get('reason', '')))}"
+            )
     return buf.getvalue()
 
 

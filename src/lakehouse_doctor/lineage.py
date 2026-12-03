@@ -747,6 +747,20 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         key=lambda e: (e.source_table, e.source_column, e.target_table, e.target_column),
     )
 
+    for conflict in getattr(catalog, "schema_conflicts", ()):
+        warn: dict[str, Any] = {
+            "file_path": str(conflict.get("file_path", "")),
+            "target_table": str(conflict.get("table", "")),
+            "reason": str(conflict.get("reason", "")),
+        }
+        if conflict.get("branch_only_columns"):
+            warn["branch_only_columns"] = list(conflict["branch_only_columns"])
+        if conflict.get("primary_only_columns"):
+            warn["primary_only_columns"] = list(conflict["primary_only_columns"])
+        if conflict.get("type_diffs"):
+            warn["type_diffs"] = dict(conflict["type_diffs"])
+        warnings_raw.append(warn)
+
     dedup_warnings: list[dict[str, Any]] = []
     seen_warn: set[tuple[str, str, str]] = set()
     for w in warnings_raw:

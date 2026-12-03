@@ -531,3 +531,87 @@ def test_jinja_wrapped_ddl_catalog_and_divergent_branches():
     assert cov3.catalog_tables == 1
     assert cov3.complete is True
     assert cov3.indeterminate_checks == []
+
+
+def test_schema_conflicts_surface_in_catalog_lineage_and_lh105_dedup(tmp_path, capsys):
+    from lakehouse_doctor.catalog import build_catalog
+    from lakehouse_doctor.cli import main
+    from lakehouse_doctor.parser import parse_sql_text
+    from lakehouse_doctor.rules import run_audit_with_report
+
+    # Divergent multi-line DDL without comments: LH105 must fire once (not twice),
+    # and indeterminate/catalog/lineage must list branch-only column `dev_flag`.
+    sql_text = """
+    {% if prod %}
+    CREATE TABLE t_src (
+        id BIGINT,
+        dt DATE,
+        amt DECIMAL(18, 2)
+    ) DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+    {% else %}
+    CREATE TABLE t_src (
+        id BIGINT,
+        dt DATE,
+        dev_flag INT
+    ) DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+    {% endif %}
+
+    CREATE TABLE t_tgt (
+        id BIGINT COMMENT 'id',
+        amt DECIMAL(18, 2) COMMENT 'amt',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(id) COMMENT 'tgt' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+    INSERT INTO t_tgt (id, amt, dt)
+    SELECT id, amt, dt FROM t_src WHERE dt = '2026-12-01';
+    """
+    sql_file = tmp_path / "divergent_ddl.sql"
+    sql_file.write_text(sql_text, encoding="utf-8")
+
+    stmts = parse_sql_text(sql_text, file_path=str(sql_file))
+    cat = build_catalog(stmts)
+    diags, cov = run_audit_with_report(stmts, cat)
+    lh105_diags = [d for d in diags if d.rule_id == "LH105"]
+    assert len(lh105_diags) == 1
+    assert not any(d.rule_id in {"LH001", "LH210"} for d in diags)
+    assert cov.complete is False
+    assert len(cov.indeterminate_checks) == 1
+    conflict = cov.indeterminate_checks[0]
+    assert conflict["table"] == "t_src"
+    assert conflict["branch_only_columns"] == ["dev_flag"]
+    assert conflict["primary_only_columns"] == ["amt"]
+    assert "dev_flag" in conflict["reason"]
+
+    # catalog JSON and text output both surface schema_conflicts
+    capsys.readouterr()
+    assert main(["catalog", str(sql_file), "--format", "json"]) == 0
+    cat_json = json.loads(capsys.readouterr().out)
+    assert len(cat_json["schema_conflicts"]) == 1
+    assert cat_json["schema_conflicts"][0]["branch_only_columns"] == ["dev_flag"]
+
+    assert main(["catalog", str(sql_file)]) == 0
+    cat_text = capsys.readouterr().out
+    assert "Schema Conflicts:" in cat_text
+    assert "dev_flag" in cat_text
+
+    # lineage JSON and text output both surface schema_conflicts in warnings
+    assert main(["lineage", str(sql_file), "--format", "json"]) == 0
+    lin_json = json.loads(capsys.readouterr().out)
+    assert any(
+        w.get("target_table") == "t_src" and w.get("branch_only_columns") == ["dev_flag"]
+        for w in lin_json["warnings"]
+    )
+
+    assert main(["lineage", str(sql_file)]) == 0
+    lin_text = capsys.readouterr().out
+    assert "Lineage Warnings:" in lin_text
+    assert "dev_flag" in lin_text
+
+    # Distinct undocumented tables in the same file still emit one LH105 each
+    two_tbl_sql = """
+    CREATE TABLE t_a (id BIGINT, dt DATE) DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+    CREATE TABLE t_b (id BIGINT, dt DATE) DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+    """
+    two_stmts = parse_sql_text(two_tbl_sql)
+    two_diags, _ = run_audit_with_report(two_stmts, build_catalog(two_stmts))
+    assert len([d for d in two_diags if d.rule_id == "LH105"]) == 2

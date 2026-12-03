@@ -341,6 +341,7 @@ class Catalog:
         return {
             "table_count": len(self.tables),
             "tables": [t.to_dict() for t in self.all_tables()],
+            "schema_conflicts": list(self.schema_conflicts),
         }
 
 

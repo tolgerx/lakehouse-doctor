@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 ALL_RULES: list[AuditRule] = [*DDL_RULES, *DML_RULES]
 RULE_SPECS: dict[str, RuleSpec] = {rule.spec.rule_id: rule.spec for rule in ALL_RULES}
+_STATEMENT_DEDUP_RULES: frozenset[str] = frozenset({"LH105"})
 
 
 def finalize_diagnostics(
@@ -129,7 +130,10 @@ def run_audit_with_report(
     )
     primary_count = sum(1 for s in audited_stmts if not s.is_branch_variant) or len(audited_stmts)
     seen_diag_keys: set[tuple[str, str, int, str]] = set()
+    seen_stmt_rule_lines: set[tuple[str, str, int]] = set()
+    seen_tmpl_table_rules: set[tuple[str, str, str]] = set()
     seen_supp_keys: set[tuple[str, str, int, str]] = set()
+    seen_supp_stmt_lines: set[tuple[str, str, int]] = set()
     seen_indet_keys: set[tuple[Any, ...]] = set()
 
     for stmt in audited_stmts:
@@ -180,6 +184,11 @@ def run_audit_with_report(
                     sk = (d.rule_id, d.file_path, d.line, d.message)
                     if sk in seen_supp_keys:
                         continue
+                    if d.rule_id in _STATEMENT_DEDUP_RULES:
+                        slk = (d.rule_id, d.file_path, d.line)
+                        if slk in seen_supp_stmt_lines:
+                            continue
+                        seen_supp_stmt_lines.add(slk)
                     seen_supp_keys.add(sk)
                     reason = stmt.suppressions.get_reason(
                         d.rule_id, d.line, stmt.start_line, stmt.end_line
@@ -202,6 +211,18 @@ def run_audit_with_report(
                     kept.append(d)
             stmt_diags = kept
         for d in stmt_diags:
+            if d.rule_id in _STATEMENT_DEDUP_RULES:
+                lk = (d.rule_id, d.file_path, d.line)
+                if lk in seen_stmt_rule_lines:
+                    continue
+                if stmt.used_template_preprocessing or stmt.is_branch_variant:
+                    schema = parse_table_ddl(stmt)
+                    if schema is not None:
+                        tk = (d.rule_id, d.file_path, schema.full_name.lower())
+                        if tk in seen_tmpl_table_rules:
+                            continue
+                        seen_tmpl_table_rules.add(tk)
+                seen_stmt_rule_lines.add(lk)
             dk = (d.rule_id, d.file_path, d.line, d.message)
             if dk not in seen_diag_keys:
                 seen_diag_keys.add(dk)
