@@ -7,50 +7,61 @@
 
 [简体中文](README.md) | **English**
 
-**Offline schema-aware SQL auditor, column impact analyzer, and Query Profile profiler for Apache Doris & StarRocks (with Paimon DDL checks).**
+**Offline lakehouse diagnostics (CLI + stdio MCP + Agent Skills) for Apache Doris & StarRocks, with Paimon DDL checks.**
 
-Works with zero cluster credentials: useful both for local self-checks and exported Query Profile triage (even when SQL lives in DataWorks / DolphinScheduler web UIs rather than Git) and for advisory PR comments in Git-backed warehouses.
+Lets both engineers and AI Coding Agents (Cursor / Claude Code / Codex) run schema-aware SQL audits, column impact analysis, and token-budgeted Query Profile triage **without live cluster credentials** — whether SQL lives in Git PRs or web schedulers.
 
 ![Lakehouse Doctor Demo](assets/demo-overview.svg)
 
 ---
 
-## Core Capabilities (Focused on 3 Practical Workflows)
+## Core Capabilities
 
-1. **Offline Query Profile Triage & Budgeted Diff (`profile`)**
-   - Zero setup friction (no Git repo, no DDL files, no cluster connection): parse exported Doris (2.x–4.x) or StarRocks 3.x profiles to surface operator skew (`LP001`), runtime bottlenecks (`LP002`), low-selectivity scans (`LP003`), broadcast memory blowups (`LP004`), peak memory / disk spill (`LP005`, `HashTableMemoryUsage`), and pipeline stalls (`LP007`).
-   - Supports `--diff` comparability checks (suppressing misleading speedups across incompatible plans/engines) and budgeted `--format ai-json` summaries for LLM troubleshooting.
-2. **Schema-Aware Static SQL Audit & Column Impact (`audit` / `catalog` / `impact` / `lineage`)**
-   - Builds an offline catalog from `CREATE TABLE`, CTAS, out-of-order `ALTER TABLE`, and `USE CATALOG / USE db` session context (plus optional read-only `--dsn` FE `SHOW CREATE TABLE` backfill for tables missing locally).
-   - Catches schema-level bugs beyond generic SQL linters: incompatible `JOIN`/`WHERE` implicit casts (`LH203`), broken partition pruning (`LH201`), missing partition predicates (`LH202`), `SELECT *` column overflows and multi-branch `UNION ALL` mismatches (`LH211`), unknown columns (`LH210`), and Doris/StarRocks/Paimon modeling rules (`LH101`–`LH106`).
-   - Traces column impact across views, CTEs, `LATERAL VIEW`, expanded `SELECT *`, and multi-branch `UNION ALL`.
-3. **Explicit Coverage Contract (`coverage`)**
-   - Missing/ambiguous tables, fallback-normalized statements, dynamic template predicates, dropped Jinja `{% elif / else %}` branches, and inline suppressions explicitly set `coverage.complete = false` instead of returning a silent green pass.
+1. **Agent-Native Read-Only Evidence Interface (`mcp` + `skills/` + `ai-json`)**
+   - Launch a dependency-light stdio MCP server in one command (`uvx lakehouse-doctor mcp`) exposing `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and `rules/catalog` resource, with `structuredContent`, tool `annotations`, `-32700` malformed-frame resilience, and a resident project cache.
+   - Budgeted `--format ai-json` compaction keeps 50k-line profiles within strict character limits; paired with 4 domain [`skills/`](skills) and [`.claude/commands/`](.claude/commands) for a "verify -> edit -> re-check" workflow.
+   - **Anti-hallucination `coverage` contract**: missing/ambiguous tables, fallback parsing, dynamic template predicates, and dropped Jinja `{% elif / else %}` branches explicitly mark `coverage.complete = false` so Agents never confuse partial scans with a clean pass.
+2. **Offline Query Profile Triage & Honest Diffs (`profile`)**
+   - Zero setup friction (no Git, no DDL files, no cluster credentials): parse exported Doris (2.x–4.x) or StarRocks 3.x profiles to flag skew (`LP001`), bottleneck operators (`LP002`), low-selectivity scans (`LP003`), broadcast bloat (`LP004`), memory/spill (`LP005`, `HashTableMemoryUsage`), and stalls (`LP007`), while suppressing misleading speedups on non-comparable `--diff` runs.
+3. **Schema-Aware Static SQL Audit & Column Impact (`audit` / `catalog` / `impact` / `lineage`)**
+   - Builds an offline catalog from `CREATE TABLE`, CTAS, `ALTER TABLE`, and `USE CATALOG / USE db` (plus selective read-only `--dsn` FE backfill when DDLs are absent from Git) to catch implicit casts (`LH203`), broken partition pruning (`LH201`), missing partition filters (`LH202`), `SELECT *` overflows / multi-branch `UNION ALL` mismatches (`LH211`), unknown columns (`LH210`), and column lineage impact.
 
 ### Scope & Limitations
 
-- **Intended role**: Best suited for **local developer self-checks, exported Profile triage, and PR advisory comments (`--fail-on none`)**. Do not wire it directly as a strict blocking merge gate until historical baselines and local rule tuning are verified.
-- **Metadata source**: When DDLs reside in FE rather than Git, pass a read-only test FE `--dsn` so missing tables are backfilled automatically.
-- **Flink SQL / Paimon**: Parsed via Spark/Hive dialect fallbacks + syntax normalization; suitable for structural and column checks, not native Flink planner, watermark, or state validation (use `--dsn --explain` or target engines for physical plan verification).
-- **Incremental auditing**: `--since` / `--changed-files` automatically expand to downstream referencing files whenever a DDL changes, with multiset `--baseline` filtering for legacy repositories.
+- **Intended role**: Built as a **local self-check tool, read-only Agent evidence server, Profile triager, and PR advisory reviewer (`--fail-on none`)** — not a blind blocking gate; instruct Agents never to insert `-- lh-doctor: disable` just to force a green status.
+- **Metadata source**: When DDLs reside in FE rather than Git, pass a read-only test FE `--dsn` for selective table backfill.
+- **Flink SQL / Paimon**: Uses Spark/Hive dialect fallbacks + syntax normalization for structural/column checks, not native Flink planner, watermark, or state validation.
+- **Incremental auditing**: `--since` / `--changed-files` automatically expand to downstream referencing files on DDL changes, with multiset `--baseline` filtering for legacy repositories.
 
 ---
 
 ## Quick Start
 
+### Option 1: Connect to Coding Agents (MCP + Skills)
+
+Register `lh-doctor mcp` in your MCP-compatible coding agent (see [`examples/mcp_config.json`](examples/mcp_config.json)):
+
+```json
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "uvx",
+      "args": ["lakehouse-doctor", "mcp"]
+    }
+  }
+}
+```
+
+### Option 2: CLI Workflows
+
 ```bash
 pip install lakehouse-doctor
 # Optional: enable read-only FE schema backfill & EXPLAIN (--dsn / --explain)
 pip install "lakehouse-doctor[online]"
-
-# Or run directly via uvx
-uvx lakehouse-doctor --help
 ```
 
-### Common Workflows
-
 ```bash
-# 1. Zero-config Profile triage & before/after diff
+# 1. Zero-config Profile triage & token-budgeted summary
 lh-doctor profile slow_profile.txt
 lh-doctor profile slow_profile.txt --format ai-json
 lh-doctor profile before.txt --diff after.txt

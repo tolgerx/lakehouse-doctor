@@ -7,50 +7,61 @@
 
 **简体中文** | [English](README_EN.md)
 
-**面向 Apache Doris / StarRocks 的离线 SQL 静态审计、字段影响分析与 Query Profile 诊断 CLI（兼顾 Paimon DDL 建模检查）。**
+**面向 Apache Doris / StarRocks 的离线湖仓诊断工具（CLI + stdio MCP + Agent Skills），兼顾 Paimon DDL 检查。**
 
-无需连接生产集群即可工作：既适合日常在网页调度平台 / 本地写 SQL 时的离线自查与导出 Profile 排障（零前置依赖），也可用于 Git PR 的增量建议评论。
+让数仓工程师和 AI Coding Agent（Cursor / Claude Code / Codex）在**不暴露生产集群凭据**的前提下，就能完成 Schema-Aware SQL 审计、字段影响面追踪与低 Token Query Profile 排障（无论 SQL 存在 Git 还是日常写在网页调度平台里）。
 
 ![Lakehouse Doctor Demo](assets/demo-overview.svg)
 
 ---
 
-## 核心能力（聚焦最实用的 3 件事）
+## 核心能力
 
-1. **Query Profile 离线诊断与 Diff 压缩（`profile`）**
-   - 无需 Git 仓库、无需 DDL、无需集群权限：直接读取从 Doris（2.x/3.x/4.x）或 StarRocks 3.x Web UI 导出的 Profile 文本，识别算子倾斜（`LP001`）、耗时瓶颈（`LP002`）、大表低过滤率（`LP003`）、Broadcast 内存膨胀（`LP004`）、峰值内存与 Spill（`LP005`、`HashTableMemoryUsage` 等）及等待阻塞（`LP007`）。
-   - 支持调优前后 `--diff` 对比（跨引擎/无重叠算子时主动禁用误导性加速倍率），以及面向 AI 排障的预算控制 `--format ai-json`。
-2. **Schema-Aware 离线 SQL 审计与字段影响面（`audit` / `catalog` / `impact` / `lineage`）**
-   - 解析项目内 `CREATE TABLE`、CTAS、乱序 `ALTER TABLE` 与 `USE CATALOG / USE db` 会话上下文构建离线目录（若 DDL 不在仓库中，可通过可选 `--dsn` 按缺失表只读拉取 FE `SHOW CREATE TABLE` 补全）。
-   - 捕捉纯语法 Linter 抓不到的湖仓缺陷：跨表字段隐式转换（`LH203`）、分区函数裁剪失效（`LH201`）、漏分区过滤（`LH202`）、`SELECT *` 溢出与 `UNION ALL` 分支列数错位（`LH211`）、未知列名（`LH210`）以及 Doris/StarRocks/Paimon 建模规范（`LH101`–`LH106`）。
-   - 支持跨视图、CTE、`LATERAL VIEW`、`SELECT *`（已知表展开、未知表止步）与多分支 `UNION ALL` 的字段级影响面追踪。
-3. **显式覆盖率契约（`coverage`）**
-   - 遇到缺失表、歧义表、降级归一化语句、动态模板谓词、被丢弃的 Jinja `{% elif / else %}` 分支或行内豁免时，均会显式记录在 `coverage`（`complete = false`），而不是在漏检后返回“干净通过”。
+1. **为 Coding Agent 设计的只读取证接口（`mcp` + `skills/` + `ai-json`）**
+   - 一条命令启动零重依赖 stdio MCP Server（`uvx lakehouse-doctor mcp`），内置 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles` 与 `rules/catalog` resource，返回 `structuredContent` 与工具 `annotations`，并自带 `-32700` 畸形帧容错与常驻项目缓存。
+   - `--format ai-json` 带硬字符预算裁剪（单份 Profile、Diff 与审计通用），避免几万行 Profile 把上下文窗口打爆；配套 4 套领域 [`skills/`](skills) 与 [`.claude/commands/`](.claude/commands) 引导 Agent 按“查证 → 改 SQL → 复审”闭环工作。
+   - **防幻觉 `coverage` 契约**：缺失表、歧义表、降级解析、动态模板谓词或被丢弃的 Jinja `{% elif / else %}` 分支均会显式标出 `complete = false`，防止 Agent 把“没扫全”误判成“已通过”。
+2. **Query Profile 离线诊断与对比（`profile`）**
+   - 零前置依赖（无需 Git、无需 DDL、无需集群权限）：直接解析 Doris（2.x/3.x/4.x）或 StarRocks 3.x 导出的 Profile 文本，识别算子倾斜（`LP001`）、瓶颈算子（`LP002`）、大表低过滤率（`LP003`）、Broadcast 膨胀（`LP004`）、峰值内存与 Spill（`LP005`、`HashTableMemoryUsage` 等）及等待阻塞（`LP007`）；跨引擎/无重叠算子 `--diff` 会主动禁用误导性加速倍率。
+3. **Schema-Aware 离线 SQL 审计与字段影响面（`audit` / `catalog` / `impact` / `lineage`）**
+   - 解析仓库内 `CREATE TABLE`、CTAS、乱序 `ALTER TABLE` 与 `USE CATALOG / USE db` 上下文构建内存 Catalog（DDL 不在仓库时可用可选 `--dsn` 按缺失表只读补齐 FE 元数据），捕捉跨表隐式转换（`LH203`）、分区裁剪失效（`LH201`）、漏分区过滤（`LH202`）、`SELECT *` 溢出 / `UNION ALL` 分支错位（`LH211`）、未知列（`LH210`）及跨层字段影响面。
 
 ### 适用边界
 
-- **推荐用法**：建议用于**本地开发自查、导出 Profile 初诊、以及 PR 评论模式（`--fail-on none`）**；不建议在未建立历史基线或未校准规则前直接作为强制合并阻断门禁。
-- **元数据来源**：DDL 不在仓库里时，请配合只读测试库 `--dsn` 自动按需补齐，否则无法判别未知列与跨表类型。
-- **Flink SQL / Paimon 说明**：基于 Spark/Hive 方言回退与语法归一化，可做结构、表列与基础规范检查，但不替代真实引擎的水位线、状态后端与物理计划验证（如需 FE 优化器校验可配合 `--dsn --explain`）。
-- **增量审计**：默认基于 `--since` / `--changed-files`；检测到 DDL 变更时会自动扩展重审引用了被改表的下游 SQL，支持基线多重集计数过滤（`--write-baseline` / `--baseline`）。
+- **推荐用法**：建议作为**本地开发自查、Agent 只读取证工具、导出 Profile 初诊与 PR 评论模式（`--fail-on none`）**，而非唯一的强制合并阻断门禁；也请不要让 Agent 通过擅自添加 `-- lh-doctor: disable` 来强行“变绿”。
+- **元数据来源**：DDL 不在仓库里时，可配合只读测试库 `--dsn` 自动按需补齐缺失表。
+- **Flink SQL / Paimon**：基于 Spark/Hive 方言回退与语法归一化，适合表列/结构规范检查，不替代引擎原生的水位线、状态与物理计划验证。
+- **增量审计**：`--since` / `--changed-files` 遇到 DDL 变更会自动扩展重审下游关联文件，支持多重集 `--baseline` 基线过滤。
 
 ---
 
 ## 快速上手
 
+### 方式一：接入 AI 编程助手（MCP + Skills）
+
+把 `lh-doctor mcp` 注册到支持 stdio MCP 的编程助手配置（参考 [`examples/mcp_config.json`](examples/mcp_config.json)）：
+
+```json
+{
+  "mcpServers": {
+    "lakehouse-doctor": {
+      "command": "uvx",
+      "args": ["lakehouse-doctor", "mcp"]
+    }
+  }
+}
+```
+
+### 方式二：命令行直接使用（CLI）
+
 ```bash
 pip install lakehouse-doctor
 # 可选：启用只读 FE 元数据补全与 EXPLAIN 校验（--dsn / --explain）
 pip install "lakehouse-doctor[online]"
-
-# 或使用 uvx 免安装直接运行
-uvx lakehouse-doctor --help
 ```
 
-### 常用工作流
-
 ```bash
-# 1. 零前置依赖：直接诊断导出的 Doris / StarRocks Profile（或调优前后 Diff）
+# 1. 零前置依赖：诊断导出的 Doris / StarRocks Profile（含低 Token ai-json 压缩）
 lh-doctor profile slow_profile.txt
 lh-doctor profile slow_profile.txt --format ai-json
 lh-doctor profile before.txt --diff after.txt
