@@ -396,6 +396,8 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
 
 
 def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | None:
+    if stmt.parse_error:
+        return None
     # Comments are blanked (same length) so `IF NOT EXISTS /* c */ t` and column lists with
     # `-- a, b, c` comments are parsed from their code tokens only.
     clean = _blank_sql_comments(src_sql)
@@ -528,11 +530,9 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
 
 
 def is_create_table_statement(stmt: ParsedStatement) -> bool:
-    """True for a structurally valid `CREATE TABLE` DDL even when its name is a template placeholder.
-
-    Such statements are audited through the regex-based DDL rules, so engine-specific clauses that
-    sqlglot cannot parse (e.g. Doris partition-level properties) must not be reported as parse errors.
-    """
+    """True for a validated column DDL, including those with template table names."""
+    if stmt.parse_error:
+        return False
     clean = _blank_sql_comments(_ddl_source_sql(stmt))
     header_match = _CREATE_TABLE_RE.match(clean)
     if not header_match:
@@ -780,10 +780,16 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
 
 def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
     return (
-        tuple((k.lower(), v.normalized_type) for k, v in schema.columns.items()),
+        tuple((k.lower(), _canonical_data_type(v.data_type), v.nullable) for k, v in schema.columns.items()),
+        schema.table_model,
+        tuple(c.lower() for c in schema.key_columns),
         tuple(c.lower() for c in schema.partition_columns),
         tuple(c.lower() for c in schema.bucket_columns),
     )
+
+
+def _canonical_data_type(data_type: str) -> str:
+    return re.sub(r"\s+", "", data_type.upper())
 
 
 def _format_conflict_reason(
@@ -804,7 +810,7 @@ def _format_conflict_reason(
         )
         details.append(f"type diffs: {formatted}")
     if not details:
-        details.append("partition/bucket layout differs")
+        details.append("column definitions or table layout differ")
     return (
         f"Conditional Jinja DDL defines divergent schemas for `{table_name}` "
         f"across branches ({'; '.join(details)}); catalog uses primary branch schema."
@@ -821,7 +827,8 @@ def _record_schema_conflict(
     if branch_schema is None:
         for existing in catalog.schema_conflicts:
             if (
-                existing.get("file_path") == stmt.file_path
+                existing.get("rule_id") == "TEMPLATE"
+                and existing.get("file_path") == stmt.file_path
                 and str(existing.get("table", "")).lower() == table_name.lower()
             ):
                 return
@@ -851,12 +858,13 @@ def _record_schema_conflict(
             "branch": branch_cols[k][1].data_type,
         }
         for k in sorted(primary_cols.keys() & branch_cols.keys())
-        if primary_cols[k][1].normalized_type != branch_cols[k][1].normalized_type
+        if _canonical_data_type(primary_cols[k][1].data_type) != _canonical_data_type(branch_cols[k][1].data_type)
     }
 
     for existing in catalog.schema_conflicts:
         if (
-            existing.get("file_path") == stmt.file_path
+            existing.get("rule_id") == "TEMPLATE"
+            and existing.get("file_path") == stmt.file_path
             and str(existing.get("table", "")).lower() == table_name.lower()
         ):
             merged_branch = sorted(set(existing.get("branch_only_columns", [])) | set(branch_only))
@@ -896,6 +904,20 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
             continue
         schema = parse_table_ddl(stmt)
         if schema is not None:
+            previous = catalog.tables.get(schema.full_name.lower())
+            if previous is not None and previous.source_file != schema.source_file:
+                catalog.schema_conflicts.append({
+                    "rule_id": "CATALOG",
+                    "file_path": schema.source_file,
+                    "line": schema.start_line,
+                    "table": schema.full_name,
+                    "source_files": [previous.source_file, schema.source_file],
+                    "reason": (
+                        f"Duplicate CREATE TABLE for `{schema.full_name}` in "
+                        f"`{previous.source_file}` and `{schema.source_file}`. "
+                        f"The catalog uses the later definition at `{schema.source_file}:{schema.start_line}`."
+                    ),
+                })
             catalog.add(schema.clone())
         else:
             non_create_stmts.append(stmt)

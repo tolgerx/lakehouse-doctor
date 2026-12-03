@@ -6,11 +6,19 @@ import re
 from collections.abc import Iterator
 
 _SCAN_START_RE = re.compile(r"--|#(?!\{)|/\*|\$\$|'|\"|`")
+_TEMPLATE_SCAN_START_RE = re.compile(
+    r"\{%|\{\{|\{#|\$\[|\$\{|#\{|\$[A-Za-z_]\w*|" + _SCAN_START_RE.pattern
+)
 _SINGLE_QUOTE_TOKEN_RE = re.compile(r"\\.|''|'")
 _DOUBLE_QUOTE_TOKEN_RE = re.compile(r'\\.|""|"')
+_TEMPLATE_QUOTED = r"'(?:\\.|[^'\\])*'" r'|"(?:\\.|[^"\\])*"'
+_TEMPLATE_END_RE = {
+    token: re.compile(rf"""(?:{_TEMPLATE_QUOTED}|(?!{re.escape(end)})[^'"])*{re.escape(end)}""", re.DOTALL)
+    for token, end in (("{%", "%}"), ("{{", "}}"), ("$[", "]"))
+}
 
 
-def iter_sql_segments(text: str) -> Iterator[tuple[str, int, int]]:
+def iter_sql_segments(text: str, *, templates: bool = False) -> Iterator[tuple[str, int, int]]:
     """Yield `(kind, start, end)` segments covering `text` contiguously.
 
     Kinds:
@@ -22,13 +30,16 @@ def iter_sql_segments(text: str) -> Iterator[tuple[str, int, int]]:
       - `'line_comment'`: `-- ...` or MySQL `# ...` (excluding `#{var}` placeholders)
       - `'block_comment'`: `/* ... */` (non-hint block comment)
       - `'hint'`: `/*+ ... */` (optimizer hint block comment)
+
+    With `templates=True`, active template tokens are recognized before SQL quotes.
     """
     n = len(text)
     i = 0
     code_start = 0
+    start_re = _TEMPLATE_SCAN_START_RE if templates else _SCAN_START_RE
 
     while i < n:
-        match = _SCAN_START_RE.search(text, i)
+        match = start_re.search(text, i)
         if match is None:
             if code_start < n:
                 yield ("code", code_start, n)
@@ -39,7 +50,21 @@ def iter_sql_segments(text: str) -> Iterator[tuple[str, int, int]]:
             yield ("code", code_start, i)
 
         tok = match.group(0)
-        if tok == "--":
+        if tok in _TEMPLATE_END_RE:
+            closing = _TEMPLATE_END_RE[tok].match(text, match.end())
+            if closing is not None:
+                end = closing.end()
+                yield ("jinja_tag" if tok == "{%" else "template_var", i, end)
+            else:
+                end = match.end()
+                yield ("jinja_unclosed" if tok == "{%" else "code", i, end)
+        elif tok in {"{#", "${", "#{"}:
+            delimiter = "#}" if tok == "{#" else "}"
+            close = text.find(delimiter, match.end())
+            end = match.end() if close == -1 else close + len(delimiter)
+            kind = "code" if close == -1 else "jinja_comment" if tok == "{#" else "template_var"
+            yield (kind, i, end)
+        elif tok == "--":
             nl = text.find("\n", i + 2)
             end = n if nl == -1 else nl
             yield ("line_comment", i, end)
@@ -80,10 +105,13 @@ def iter_sql_segments(text: str) -> Iterator[tuple[str, int, int]]:
                     break
                 j = qm.end()
             yield ("double", i, end)
-        else:  # backtick
+        elif tok == "`":
             close = text.find("`", i + 1)
             end = n if close == -1 else close + 1
             yield ("backtick", i, end)
+        else:  # bare $variable
+            end = match.end()
+            yield ("template_var", i, end)
 
         i = end
         code_start = i

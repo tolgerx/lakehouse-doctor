@@ -57,6 +57,7 @@ def _collect_table_resolution_gaps(
     catalog: Catalog,
     missing_tables: set[str],
     ambiguous_tables: set[str],
+    resolved_tables: set[str],
 ) -> None:
     if (
         stmt.expression is None
@@ -83,7 +84,7 @@ def _collect_table_resolution_gaps(
         if not tbl.db and not tbl.catalog and tbl.name.lower() in cte_names:
             continue
         ref = format_table_ref(tbl)
-        _, status, _ = catalog.resolve_in_context(
+        schema, status, _ = catalog.resolve_in_context(
             ref,
             default_catalog=stmt.default_catalog,
             default_database=stmt.default_database,
@@ -92,6 +93,8 @@ def _collect_table_resolution_gaps(
             missing_tables.add(ref)
         elif status == "ambiguous":
             ambiguous_tables.add(ref)
+        elif schema is not None:
+            resolved_tables.add(schema.full_name.lower())
 
 
 def run_audit_with_report(
@@ -113,6 +116,7 @@ def run_audit_with_report(
     diagnostics: list[Diagnostic] = []
     missing_tables: set[str] = set()
     ambiguous_tables: set[str] = set()
+    resolved_tables: set[str] = set()
     parsed_clean = 0
     parsed_normalized = 0
     templated_statements = 0
@@ -149,13 +153,13 @@ def run_audit_with_report(
         elif is_primary:
             parsed_clean += 1
 
-        _collect_table_resolution_gaps(stmt, catalog, missing_tables, ambiguous_tables)
+        _collect_table_resolution_gaps(stmt, catalog, missing_tables, ambiguous_tables, resolved_tables)
         for branch_line in stmt.dropped_template_branch_lines:
             item = {
                 "rule_id": "TEMPLATE",
                 "file_path": stmt.file_path,
                 "line": branch_line,
-                "reason": "Dynamic Jinja control flow (`for`/`macro` or >16 branch combinations) could not be statically expanded; verify rendered SQL.",
+                "reason": "Jinja control flow could not be fully expanded. Check for dynamic blocks, malformed tags, or more than 16 branch combinations.",
             }
             ik = (item["rule_id"], item["file_path"], item["line"], item["reason"])
             if ik not in seen_indet_keys:
@@ -229,8 +233,10 @@ def run_audit_with_report(
                 diagnostics.append(d)
 
     for conflict in getattr(catalog, "schema_conflicts", ()):
-        if target_files is not None and conflict.get("file_path") not in target_files:
-            continue
+        if target_files is not None:
+            conflict_files = conflict.get("source_files", [conflict.get("file_path")])
+            if not target_files.intersection(conflict_files) and str(conflict.get("table", "")).lower() not in resolved_tables:
+                continue
         ik = (
             conflict.get("rule_id"),
             conflict.get("file_path"),

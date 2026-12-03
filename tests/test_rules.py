@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from lakehouse_doctor.catalog import build_catalog
+from lakehouse_doctor.models import Severity
 from lakehouse_doctor.parser import parse_sql_text
-from lakehouse_doctor.rules import run_audit
+from lakehouse_doctor.rules import run_audit, run_audit_with_report
 
 
 def _rule_ids(sql: str, extra_ddl: str = "") -> set[str]:
@@ -12,6 +13,55 @@ def _rule_ids(sql: str, extra_ddl: str = "") -> set[str]:
     catalog = build_catalog(stmts)
     diags = run_audit(stmts, catalog)
     return {d.rule_id for d in diags}
+
+
+def test_lh001_validates_balanced_ddl_body_and_tail() -> None:
+    bad = (
+        "CREATE TABLE a (id BIGINT, #@bad\n , ???);",
+        "CREATE TABLE b (id BIGINT, invalid nonsense);",
+        "CREATE TABLE c (id BIGINT) DISTRIBUTED BY HASH(id) GARBAGE TOKENS;",
+    )
+    for sql in bad:
+        statements = parse_sql_text(sql)
+        catalog = build_catalog(statements)
+        diagnostics, coverage = run_audit_with_report(statements, catalog)
+        assert {d.rule_id for d in diagnostics} == {"LH001"}
+        assert not catalog.tables
+        assert coverage.parse_errors == 1
+        assert not coverage.complete
+
+    assert "LH001" not in _rule_ids(
+        "CREATE TABLE d (id BIGINT, dt DATE, total DECIMAL(18, 2) SUM) "
+        "AGGREGATE KEY(id, dt) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS AUTO;"
+    )
+
+
+def test_lh202_percent_only_like_does_not_limit_partitions() -> None:
+    ddl = "CREATE TABLE orders (id BIGINT, dt VARCHAR(10)) PARTITION BY RANGE(dt) ();"
+    assert "LH202" in _rule_ids("SELECT id FROM orders WHERE dt LIKE '%%';", ddl)
+    assert "LH202" not in _rule_ids("SELECT id FROM orders WHERE dt LIKE '2026-12-%';", ddl)
+
+
+def test_lh203_checks_comparisons_against_literals() -> None:
+    ddl = "CREATE TABLE orders (id BIGINT, user_id VARCHAR(30), dt DATE);"
+    for predicate in ("id = 'abc'", "123 = user_id", "user_id > -123"):
+        assert "LH203" in _rule_ids(f"SELECT id FROM orders WHERE {predicate};", ddl)
+    for predicate in ("id = -123", "user_id = '2026-12-03'", "dt = '2026-12-03'", "id = CAST('12' AS BIGINT)"):
+        assert "LH203" not in _rule_ids(f"SELECT id FROM orders WHERE {predicate};", ddl)
+
+
+def test_lh211_reports_numeric_narrowing_and_union_without_target_ddl() -> None:
+    ddl = """
+    CREATE TABLE src (id BIGINT, amount DECIMAL(18, 2));
+    CREATE TABLE dst (id BIGINT, amount DECIMAL(18, 2));
+    """
+    assert "LH211" not in _rule_ids("INSERT INTO dst SELECT id, amount FROM src;", ddl)
+    statements = parse_sql_text(ddl + "INSERT INTO dst SELECT amount, id FROM src;")
+    findings = [d for d in run_audit(statements, build_catalog(statements)) if d.rule_id == "LH211"]
+    assert len(findings) == 2
+    assert all(d.severity is Severity.WARNING for d in findings)
+    assert "LH211" in _rule_ids("INSERT INTO missing SELECT 1 UNION ALL SELECT 1, 2;")
+    assert "LH211" not in _rule_ids("INSERT INTO missing SELECT 1 UNION ALL SELECT 2;")
 
 
 def test_lh101_unique_key_mow() -> None:

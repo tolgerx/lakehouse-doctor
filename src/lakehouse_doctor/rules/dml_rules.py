@@ -20,6 +20,7 @@ from ..models import (
     normalize_type_family,
 )
 from ..parser import find_line_in_statement
+from ..template_preprocessor import is_template_value
 from .base import AuditRule, RuleSpec, make_diagnostic
 
 if TYPE_CHECKING:
@@ -89,6 +90,11 @@ _DDL_DML_KEYWORDS = {"CREATE", "ALTER", "DROP", "INSERT", "SELECT", "MERGE", "UP
 _SYSTEM_COLUMN_PREFIXES = ("__paimon_",)
 _DATE_LITERAL_RE = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?)?")
 _PARSE_LINE_RE = re.compile(r"\bLine\s+(\d+)", re.IGNORECASE)
+_DECIMAL_SHAPE_RE = re.compile(r"\w+\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)", re.IGNORECASE)
+_INTEGER_DIGITS = {
+    "TINYINT": 3, "SMALLINT": 5, "INT2": 5, "INT": 10, "INTEGER": 10, "INT4": 10,
+    "BIGINT": 19, "INT8": 19, "LARGEINT": 39,
+}
 
 
 def _get_from_clause(select: exp.Select) -> exp.From | None:
@@ -429,7 +435,9 @@ def _leaf_direct_bound_cols(
 
     if isinstance(leaf, (exp.Like, exp.ILike)):
         target = _unwrap_bool_expr(leaf.this)
-        pattern = leaf.expression
+        pattern = _unwrap_bool_expr(leaf.expression)
+        if isinstance(pattern, exp.Literal) and pattern.is_string and pattern.this and not pattern.this.strip("%"):
+            return [], None
         if not _cols_outside_subqueries(pattern):
             return _cols_outside_subqueries(target), None
         return [], None
@@ -759,7 +767,7 @@ class ImplicitTypeCastRule(AuditRule):
         rule_id="LH203",
         severity=Severity.CRITICAL,
         title="Implicit type cast in JOIN/WHERE comparison",
-        description="Comparing columns of incompatible types forces runtime casts, degrades performance, and breaks colocate joins.",
+        description="Comparing incompatible column or literal types can force runtime casts and break colocate joins.",
     )
 
     def check(
@@ -788,18 +796,44 @@ class ImplicitTypeCastRule(AuditRule):
                 continue
 
             for pred in _predicate_roots(select):
-                for cmp_node in pred.find_all((exp.EQ, exp.NEQ, exp.NullSafeEQ)):
-                    left = cmp_node.left
-                    right = cmp_node.right
-                    if not isinstance(left, exp.Column) or not isinstance(right, exp.Column):
+                comparisons = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
+                for cmp_node in pred.walk(prune=lambda node, root=pred: node is not root and isinstance(node, exp.Query)):
+                    if not isinstance(cmp_node, comparisons):
                         continue
-
+                    left = _unwrap_bool_expr(cmp_node.left)
+                    right = _unwrap_bool_expr(cmp_node.right)
+                    if not isinstance(left, exp.Column):
+                        left, right = right, left
+                    if not isinstance(left, exp.Column) or right is None:
+                        continue
                     l_schema, l_col = _resolve_column_schema(left, alias_map)
-                    r_schema, r_col = _resolve_column_schema(right, alias_map)
-                    if not (l_schema and l_col and r_schema and r_col):
+                    if l_schema is None or l_col is None:
                         continue
-
-                    if _are_incompatible_types(l_col.normalized_type, r_col.normalized_type):
+                    if isinstance(right, exp.Column):
+                        if not isinstance(cmp_node, (exp.EQ, exp.NEQ, exp.NullSafeEQ)):
+                            continue
+                        r_schema, r_col = _resolve_column_schema(right, alias_map)
+                        if r_schema is None or r_col is None:
+                            continue
+                        right_family = r_col.normalized_type
+                        right_desc = f"`{r_schema.name}.{r_col.name}` ({r_col.data_type})"
+                        suggestion = f"Align column types in DDL or explicitly `CAST({left.sql()} AS {r_col.data_type})` before joining."
+                    else:
+                        literal = right.this if isinstance(right, exp.Neg) else right
+                        if not isinstance(literal, (exp.Literal, exp.Boolean)):
+                            continue
+                        if isinstance(literal, exp.Literal) and literal.is_string:
+                            if is_template_value(literal.this):
+                                continue
+                            right_family = (
+                                _infer_expr_type_family(literal, alias_map)
+                                if l_col.normalized_type in {"DATE", "TIMESTAMP"} else "STRING"
+                            )
+                        else:
+                            right_family = _infer_expr_type_family(literal, alias_map)
+                        right_desc = f"`{right.sql()}` ({right_family} literal)"
+                        suggestion = f"Compare `{l_col.name}` with a {l_col.data_type} value or use an explicit cast."
+                    if _are_incompatible_types(l_col.normalized_type, right_family):
                         cmp_sql = cmp_node.sql()
                         line = find_line_in_statement(stmt, cmp_sql)
                         key = (line, cmp_sql)
@@ -814,9 +848,9 @@ class ImplicitTypeCastRule(AuditRule):
                                 (
                                     f"Implicit cast in `{cmp_sql}`: "
                                     f"`{l_schema.name}.{l_col.name}` ({l_col.data_type}) vs "
-                                    f"`{r_schema.name}.{r_col.name}` ({r_col.data_type})."
+                                    f"{right_desc}."
                                 ),
-                                f"Align column types in DDL or explicitly `CAST({left.sql()} AS {r_col.data_type})` before joining.",
+                                suggestion,
                             )
                         )
         return diagnostics
@@ -1136,7 +1170,7 @@ class SqlParseErrorRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        if parse_table_ddl(stmt) is not None or is_create_table_statement(stmt):
+        if not stmt.sql or is_create_table_statement(stmt):
             return []
 
         kw_m = re.match(r"^\s*([A-Za-z_]+)", stmt.sanitized_sql or stmt.sql)
@@ -1384,6 +1418,8 @@ def _infer_expr_type_family(
     if isinstance(node, exp.Literal):
         if node.is_string:
             text = str(node.this).strip()
+            if is_template_value(text):
+                return "UNKNOWN"
             if _DATE_LITERAL_RE.fullmatch(text):
                 return "DATE" if len(text) == 10 else "TIMESTAMP"
             return "STRING"
@@ -1395,6 +1431,42 @@ def _infer_expr_type_family(
         _, col_info = _resolve_column_schema(node, alias_map)
         return col_info.normalized_type if col_info is not None else "UNKNOWN"
     return "UNKNOWN"
+
+
+def _declared_projection_type(node: exp.Expression, alias_map: dict[str, TableSchema]) -> str:
+    node = node.this if isinstance(node, exp.Alias) else node
+    if isinstance(node, (exp.Cast, exp.TryCast)) and node.to is not None:
+        return node.to.sql()
+    if isinstance(node, exp.Column):
+        _, column = _resolve_column_schema(node, alias_map)
+        if column is not None:
+            return column.data_type
+    return ""
+
+
+def _risks_numeric_loss(source: str, target: str, source_family: str, target_family: str) -> bool:
+    if not source or not target:
+        return False
+    source_digits = _INTEGER_DIGITS.get(source.split("(", 1)[0].strip().upper())
+    target_digits = _INTEGER_DIGITS.get(target.split("(", 1)[0].strip().upper())
+    if target_family == "INT":
+        if source_family in {"DECIMAL", "FLOAT"}:
+            return True
+        return source_digits is not None and target_digits is not None and source_digits > target_digits
+    if target_family != "DECIMAL":
+        return False
+    target_shape = _DECIMAL_SHAPE_RE.fullmatch(target)
+    if target_shape is None:
+        return False
+    target_scale = int(target_shape[2] or 0)
+    target_integral_digits = int(target_shape[1]) - target_scale
+    if source_digits is not None:
+        return source_digits > target_integral_digits
+    source_shape = _DECIMAL_SHAPE_RE.fullmatch(source) if source_family == "DECIMAL" else None
+    if source_shape is None:
+        return False
+    source_scale = int(source_shape[2] or 0)
+    return source_scale > target_scale or int(source_shape[1]) - source_scale > target_integral_digits
 
 
 def _static_partition_columns(tbl_node: exp.Table) -> set[str]:
@@ -1433,12 +1505,12 @@ def _expand_select_projections(
     alias_map: dict[str, TableSchema],
     referenced: list[tuple[str, TableSchema]],
     unknown_src: bool,
-) -> list[tuple[str, str, exp.Expression | None]] | None:
-    """Expand known `SELECT *` / `alias.*` projections into `(name, type_family, expr_node)`.
+) -> list[tuple[str, str, str, exp.Expression]] | None:
+    """Expand projections into `(name, type_family, declared_type, expr_node)`.
 
     Returns `None` if any star refers to an unknown/CTE source whose column count cannot be known.
     """
-    expanded: list[tuple[str, str, exp.Expression | None]] = []
+    expanded: list[tuple[str, str, str, exp.Expression]] = []
     for proj in select.expressions:
         if isinstance(proj, exp.Star):
             if unknown_src or not referenced:
@@ -1447,7 +1519,7 @@ def _expand_select_projections(
                 if not schema.columns:
                     return None
                 for col in schema.columns.values():
-                    expanded.append((col.name, col.normalized_type, proj))
+                    expanded.append((col.name, col.normalized_type, col.data_type, proj))
         elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
             qual = proj.table.lower() if proj.table else ""
             if not qual:
@@ -1457,16 +1529,17 @@ def _expand_select_projections(
                     if not schema.columns:
                         return None
                     for col in schema.columns.values():
-                        expanded.append((col.name, col.normalized_type, proj))
+                        expanded.append((col.name, col.normalized_type, col.data_type, proj))
             else:
                 schema = alias_map.get(qual)
                 if schema is None or not schema.columns:
                     return None
                 for col in schema.columns.values():
-                    expanded.append((col.name, col.normalized_type, proj))
+                    expanded.append((col.name, col.normalized_type, col.data_type, proj))
         else:
-            src_family = _infer_expr_type_family(proj, alias_map)
-            expanded.append((proj.alias_or_name or "", src_family, proj))
+            raw_type = _declared_projection_type(proj, alias_map)
+            family = normalize_type_family(raw_type) if raw_type else _infer_expr_type_family(proj, alias_map)
+            expanded.append((proj.alias_or_name or "", family, raw_type, proj))
     return expanded
 
 
@@ -1535,12 +1608,13 @@ class InsertColumnMismatchRule(AuditRule):
         query_expr = stmt.expression.expression
         branches = _collect_union_selects(query_expr)
 
-        if not expected_cols or not branches:
+        if not branches or (not expected_cols and len(branches) < 2):
             return diagnostics
 
         cte_names = stmt.get_ast_index().cte_names
         count_mismatch_reported = False
         seen_type_mismatch: set[tuple[int, str]] = set()
+        first_union_count: tuple[int, int] | None = None
 
         for b_idx, branch in enumerate(branches, start=1):
             alias_map, referenced = _resolve_select_tables(
@@ -1559,6 +1633,20 @@ class InsertColumnMismatchRule(AuditRule):
             )
             expanded = _expand_select_projections(branch, alias_map, referenced, unknown_src)
             if expanded is None:
+                continue
+
+            if not expected_cols:
+                if first_union_count is None:
+                    first_union_count = (b_idx, len(expanded))
+                elif len(expanded) != first_union_count[1]:
+                    first_branch, first_count = first_union_count
+                    diagnostics.append(make_diagnostic(
+                        self.spec, stmt, stmt.start_line,
+                        f"UNION column count mismatch for `{tbl_node.name}`: branch #{first_branch} produces "
+                        f"{first_count} column(s), branch #{b_idx} produces {len(expanded)}.",
+                        "Align the SELECT projection lists across UNION branches.",
+                    ))
+                    break
                 continue
 
             if len(expanded) != len(expected_cols):
@@ -1582,14 +1670,16 @@ class InsertColumnMismatchRule(AuditRule):
             if target_schema is None or not target_schema.columns:
                 continue
 
-            for idx, (tgt_name, (src_name, src_family, proj)) in enumerate(
+            for idx, (tgt_name, (src_name, src_family, src_type, proj)) in enumerate(
                 zip(expected_cols, expanded, strict=True), start=1
             ):
                 tgt_col = target_schema.get_column(tgt_name)
                 if tgt_col is None or tgt_col.normalized_type == "UNKNOWN":
                     continue
-                if _are_incompatible_types(src_family, tgt_col.normalized_type):
-                    proj_sql = proj.sql() if proj is not None else src_name
+                mismatch = _are_incompatible_types(src_family, tgt_col.normalized_type)
+                lossy = _risks_numeric_loss(src_type, tgt_col.data_type, src_family, tgt_col.normalized_type)
+                if mismatch or lossy:
+                    proj_sql = proj.sql()
                     line = find_line_in_statement(stmt, proj_sql)
                     src_desc = f"`{src_name}` from `{proj_sql}`" if proj_sql == "*" or proj_sql.endswith(".*") else f"`{proj_sql}`"
                     dedup_key = (idx, tgt_col.name.lower())
@@ -1602,7 +1692,7 @@ class InsertColumnMismatchRule(AuditRule):
                         line,
                         (
                             f"Positional type mismatch at column #{idx} (`{target_schema.name}.{tgt_col.name}` "
-                            f"expects {tgt_col.data_type}, got {src_family} from {src_desc})."
+                            f"expects {tgt_col.data_type}, got {src_type or src_family} from {src_desc})."
                         ),
                         f"Check column order or explicitly `CAST({src_name or proj_sql} AS {tgt_col.data_type})`.",
                     )
@@ -1626,14 +1716,15 @@ class UnpartitionedInsertOverwriteRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        is_overwrite = bool(_INSERT_OVERWRITE_RE.match(stmt.sql))
+        sql = stmt.sanitized_sql or stmt.sql
+        is_overwrite = bool(_INSERT_OVERWRITE_RE.match(sql))
         if isinstance(stmt.expression, exp.Insert) and stmt.expression.args.get("overwrite"):
             is_overwrite = True
         if not is_overwrite:
             return []
 
         target_name = ""
-        has_partition_clause = bool(_INSERT_OVERWRITE_PART_RE.match(stmt.sql))
+        has_partition_clause = bool(_INSERT_OVERWRITE_PART_RE.match(sql))
         if isinstance(stmt.expression, exp.Insert):
             tbl_node = (
                 stmt.expression.this.this
@@ -1645,7 +1736,7 @@ class UnpartitionedInsertOverwriteRule(AuditRule):
             if stmt.expression.args.get("partition"):
                 has_partition_clause = True
         else:
-            hdr = _INSERT_OVERWRITE_RE.match(stmt.sql)
+            hdr = _INSERT_OVERWRITE_RE.match(sql)
             if hdr:
                 target_name = hdr.group(1)
 

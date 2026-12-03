@@ -11,7 +11,29 @@ from lakehouse_doctor.online import (
     merge_catalogs,
 )
 from lakehouse_doctor.parser import parse_sql_text
-from lakehouse_doctor.rules import run_audit
+from lakehouse_doctor.rules import run_audit, run_audit_with_report
+
+
+def test_duplicate_ddl_across_files_marks_catalog_and_audit_coverage() -> None:
+    statements = [
+        *parse_sql_text("CREATE TABLE dw.orders (id BIGINT);", file_path="first.sql"),
+        *parse_sql_text("CREATE TABLE other.orders (id BIGINT);", file_path="other.sql"),
+        *parse_sql_text("CREATE TABLE dw.orders (id VARCHAR(32));", file_path="last.sql"),
+        *parse_sql_text("SELECT id FROM dw.orders;", file_path="query.sql"),
+    ]
+    catalog = build_catalog(statements)
+    assert len(catalog.schema_conflicts) == 1
+    conflict = catalog.schema_conflicts[0]
+    assert conflict["table"] == "dw.orders"
+    assert conflict["source_files"] == ["first.sql", "last.sql"]
+    assert catalog.get("dw.orders").get_column("id").normalized_type == "STRING"
+    for target in ({"first.sql"}, {"last.sql"}, {"query.sql"}):
+        _, coverage = run_audit_with_report(statements, catalog, target_files=target)
+        assert not coverage.complete
+        assert coverage.indeterminate_checks == [conflict]
+
+    _, coverage = run_audit_with_report(statements, catalog, target_files={"other.sql"})
+    assert coverage.complete
 
 
 def test_broken_ddl_triggers_lh001_and_does_not_enter_catalog() -> None:

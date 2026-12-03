@@ -9,9 +9,11 @@ import os
 import re
 import subprocess
 import sys
+from collections import defaultdict, deque
 from pathlib import Path
 
 from sqlglot import exp
+from sqlglot.optimizer.scope import build_scope
 
 from . import __version__
 from .cache import filter_with_baseline, load_baseline, write_baseline
@@ -32,7 +34,7 @@ from .formatters import (
 from .html_report import render_lineage_html
 from .lineage import AmbiguousTableError, analyze_impact, build_lineage, to_mermaid
 from .mcp_server import serve_stdio
-from .models import ParsedStatement, Severity, format_table_ref
+from .models import Catalog, ParsedStatement, Severity, format_table_ref
 from .online import (
     collect_missing_table_refs,
     explain_statements_online,
@@ -42,7 +44,14 @@ from .online import (
     sanitize_dsn,
     verify_online_connection,
 )
-from .parser import _read_sql_text, discover_sql_files, parse_sql_files
+from .parser import (
+    _decode_sql_text,
+    _is_excluded,
+    _read_sql_text,
+    discover_sql_files,
+    parse_sql_files,
+    parse_sql_text,
+)
 from .profile_analyzer import analyze_profile, diff_profiles
 from .profile_html import render_profile_html
 from .rules import finalize_diagnostics, run_audit_with_report
@@ -240,14 +249,16 @@ def _resolve_target_files(
     target_path: str | Path,
     changed_files: list[str] | None,
     since_ref: str | None,
-) -> set[str] | None:
-    """Resolve incremental `--changed-files` and `--since` filters into normalized relative paths."""
+    exclude_patterns: list[str] | None,
+) -> tuple[set[str] | None, dict[str, str]]:
+    """Return selected paths and pre-change SQL from Git for DDL impact analysis."""
     if not changed_files and not since_ref:
-        return None
+        return None, {}
 
     tpath = Path(target_path).resolve()
     root = tpath.parent if tpath.is_file() else tpath
     selected: set[str] = set()
+    previous_sql: dict[str, str] = {}
 
     if changed_files:
         for entry in changed_files:
@@ -275,40 +286,44 @@ def _resolve_target_files(
                 f"{top_proc.stderr.strip() or 'not a git repository'}"
             )
         git_root = Path(top_proc.stdout.strip()).resolve()
+        tree_proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--end-of-options", f"{since_ref}^{{tree}}"],
+            cwd=git_root, capture_output=True, text=True, check=False,
+        )
+        if tree_proc.returncode != 0:
+            raise RuntimeError(f"Invalid Git ref for --since: {since_ref!r}")
+        tree = tree_proc.stdout.strip()
         diff_proc = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.quotepath=false",
-                "diff",
-                "--name-only",
-                "-z",
-                "--diff-filter=ACMR",
-                since_ref,
-                "--",
-                "*.sql",
-            ],
-            cwd=git_root,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
+            ["git", "diff", "--name-status", "-z", "--no-renames", "--diff-filter=ADMT",
+             tree, "--", "*.sql"],
+            cwd=git_root, capture_output=True, text=True, encoding="utf-8", check=False,
         )
         if diff_proc.returncode != 0:
             raise RuntimeError(
-                f"`git diff` failed for ref `{since_ref}`: {diff_proc.stderr.strip()}"
+                f"Git diff failed for ref {since_ref!r}: {diff_proc.stderr.strip()}"
             )
-        for entry in diff_proc.stdout.split("\0"):
-            rel_git = entry.strip()
-            if not rel_git:
-                continue
-            abs_file = (git_root / rel_git).resolve()
+        changes = diff_proc.stdout.split("\0")[:-1]
+        for status, git_path in zip(changes[::2], changes[1::2], strict=True):
             try:
-                selected.add(abs_file.relative_to(root).as_posix())
+                rel_path = (git_root / git_path).relative_to(root).as_posix()
             except ValueError:
                 continue
+            if (tpath.is_file() and rel_path != tpath.name) or _is_excluded(rel_path, exclude_patterns):
+                continue
+            if status != "D":
+                selected.add(rel_path)
+            if status in {"D", "M", "T"}:
+                old = subprocess.run(
+                    ["git", "show", f"{tree}:{git_path}"],
+                    cwd=git_root, capture_output=True, check=False,
+                )
+                if old.returncode != 0:
+                    raise RuntimeError(f"Could not read {git_path!r} at Git ref {since_ref!r}.")
+                old_text = _decode_sql_text(old.stdout)
+                if _DDL_CHANGE_HINT_RE.search(old_text):
+                    previous_sql[rel_path] = old_text
 
-    return selected
+    return selected, previous_sql
 
 
 def _target_files_contain_ddl(
@@ -328,53 +343,101 @@ def _target_files_contain_ddl(
     return False
 
 
-def _expand_ddl_impact_targets(
-    statements: list[ParsedStatement],
-    target_files: set[str],
-) -> set[str] | None:
-    """Expand incremental `target_files` to include downstream files referencing modified DDLs."""
-    modified_names: set[str] = set()
+def _scoped_table_name(ref: str, stmt: ParsedStatement) -> str:
+    parts = [part.strip("`\"' ").lower() for part in ref.split(".")]
+    if len(parts) == 1 and stmt.default_database:
+        parts.insert(0, stmt.default_database.lower())
+    if len(parts) < 3 and stmt.default_catalog:
+        parts.insert(0, stmt.default_catalog.lower())
+    return ".".join(parts)
+
+
+def _table_target(stmt: ParsedStatement) -> exp.Table | None:
+    if not isinstance(stmt.expression, (exp.Create, exp.Alter, exp.Drop, exp.Insert)):
+        return None
+    node = stmt.expression.this
+    if isinstance(node, exp.Schema):
+        node = node.this
+    return node if isinstance(node, exp.Table) and node.name else None
+
+
+def _reference_names(ref: str, stmt: ParsedStatement, catalog: Catalog) -> set[str]:
+    _, _, candidates = catalog.resolve_in_context(
+        ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database
+    )
+    return {_scoped_table_name(ref, stmt), *(name.lower() for name in candidates)}
+
+
+def _ddl_impact_names(statements: list[ParsedStatement]) -> set[str]:
+    names: set[str] = set()
     for stmt in statements:
-        if stmt.file_path not in target_files:
-            continue
         schema = parse_table_ddl(stmt)
         if schema is not None:
-            modified_names.add(schema.name.lower())
-            modified_names.add(schema.full_name.lower())
-            if schema.database:
-                modified_names.add(f"{schema.database}.{schema.name}".lower())
-            continue
-        m_ad = _ALTER_DROP_NAME_RE.match(stmt.sanitized_sql or stmt.sql)
-        if m_ad:
-            parts = [p.strip("`\"' ").lower() for p in m_ad.group(1).split(".") if p.strip("`\"' ")]
-            if parts:
-                modified_names.add(parts[-1])
-                modified_names.add(".".join(parts))
-            continue
-        if isinstance(stmt.expression, (exp.Create, exp.Drop)):
-            target_node = stmt.expression.this
-            if isinstance(target_node, exp.Schema):
-                target_node = target_node.this
-            if isinstance(target_node, exp.Table) and target_node.name:
-                modified_names.add(target_node.name.lower())
-                modified_names.add(format_table_ref(target_node).lower())
+            names.add(schema.full_name.lower())
+        elif isinstance(stmt.expression, (exp.Create, exp.Alter, exp.Drop)) and (target := _table_target(stmt)):
+            names.add(_scoped_table_name(format_table_ref(target), stmt))
+        elif match := _ALTER_DROP_NAME_RE.match(stmt.sanitized_sql or stmt.sql):
+            names.add(_scoped_table_name(match[1], stmt))
+    return names
 
-    if not modified_names:
-        return None
+
+def _expand_ddl_impact_targets(
+    statements: list[ParsedStatement],
+    catalog: Catalog,
+    target_files: set[str],
+    historical_statements: list[ParsedStatement],
+) -> set[str]:
+    """Find current readers of changed DDL and follow their write targets transitively."""
+    changed = _ddl_impact_names([stmt for stmt in statements if stmt.file_path in target_files])
+    old_names = _ddl_impact_names(historical_statements)
+    changed.update(old_names)
+    if not changed:
+        return target_files
+
+    old_name_index: dict[str, set[str]] = defaultdict(set)
+    for name in old_names:
+        parts = name.split(".")
+        for index in range(len(parts)):
+            old_name_index[".".join(parts[index:])].add(name)
+
+    downstream: dict[str, set[str]] = defaultdict(set)
+    readers: dict[str, set[str]] = defaultdict(set)
+    for stmt in statements:
+        expr = stmt.expression
+        if expr is None:
+            continue
+        target = _table_target(stmt) if isinstance(expr, (exp.Create, exp.Insert)) else None
+        target_names = _reference_names(format_table_ref(target), stmt, catalog) if target is not None else set()
+        root_scope = build_scope(expr.expression if target is not None else expr)
+        if root_scope is not None:
+            sources = (
+                source
+                for scope in root_scope.traverse()
+                for source in scope.sources.values()
+                if isinstance(source, exp.Table)
+            )
+        else:
+            sources = (source for source in stmt.get_ast_index().tables if source is not target)
+
+        for source in sources:
+            if not source.name:
+                continue
+            ref = format_table_ref(source).lower()
+            names = _reference_names(ref, stmt, catalog)
+            if not stmt.default_database and not stmt.default_catalog:
+                names.update(old_name_index.get(ref, ()))
+            for name in names:
+                readers[name].add(stmt.file_path)
+                downstream[name].update(target_names)
 
     expanded = set(target_files)
-    for stmt in statements:
-        if stmt.file_path in expanded:
-            continue
-        for tbl in stmt.get_ast_index().tables:
-            if not tbl.name:
-                continue
-            if (
-                tbl.name.lower() in modified_names
-                or format_table_ref(tbl).lower() in modified_names
-            ):
-                expanded.add(stmt.file_path)
-                break
+    queue = deque(changed)
+    while queue:
+        name = queue.popleft()
+        expanded.update(readers[name])
+        for target_name in downstream[name] - changed:
+            changed.add(target_name)
+            queue.append(target_name)
     return expanded
 
 
@@ -476,9 +539,12 @@ def main(argv: list[str] | None = None) -> int:
     effective_date_var = getattr(args, "date_var", None) or config.date_var
 
     target_files: set[str] | None = None
+    previous_sql: dict[str, str] = {}
     if args.command == "audit":
         try:
-            target_files = _resolve_target_files(args.path, args.changed_files, args.since)
+            target_files, previous_sql = _resolve_target_files(
+                args.path, args.changed_files, args.since, config.audit.exclude
+            )
         except RuntimeError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -486,11 +552,14 @@ def main(argv: list[str] | None = None) -> int:
     has_ddl_change = False
     try:
         files = discover_sql_files(args.path, exclude_patterns=config.audit.exclude)
-        if not files:
+        if not files and not (args.command == "audit" and args.since):
             print(f"Error: no .sql files found under '{args.path}'", file=sys.stderr)
             return 2
         if target_files is not None:
-            has_ddl_change = _target_files_contain_ddl(files, args.path, target_files)
+            target_path = Path(args.path)
+            root = target_path.parent if target_path.is_file() else target_path
+            target_files.intersection_update(file.relative_to(root).as_posix() for file in files)
+            has_ddl_change = bool(previous_sql) or _target_files_contain_ddl(files, args.path, target_files)
         statements = parse_sql_files(
             args.path,
             dialect=effective_dialect,
@@ -504,7 +573,12 @@ def main(argv: list[str] | None = None) -> int:
 
     catalog = build_catalog(statements)
     if target_files is not None and has_ddl_change:
-        target_files = _expand_ddl_impact_targets(statements, target_files)
+        historical_statements = [
+            stmt
+            for path, sql in previous_sql.items()
+            for stmt in parse_sql_text(sql, file_path=path, dialect=effective_dialect)
+        ]
+        target_files = _expand_ddl_impact_targets(statements, catalog, target_files, historical_statements)
     dsn = getattr(args, "dsn", None) or os.environ.get("LH_DOCTOR_DSN")
     if dsn:
         try:
@@ -560,12 +634,18 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.baseline:
             try:
-                baseline_fps = load_baseline(Path(args.baseline))
+                baseline_version, baseline_fps = load_baseline(Path(args.baseline))
             except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
                 print(f"Error loading baseline file '{args.baseline}': {exc}", file=sys.stderr)
                 return 2
-            diagnostics, filtered_cnt = filter_with_baseline(diagnostics, baseline_fps)
-            coverage.baseline_filtered_count = filtered_cnt
+            if baseline_version == 1:
+                print(
+                    "Warning: baseline v1 has no statement context. All findings are shown. "
+                    "Regenerate it with --write-baseline against the accepted SQL revision.",
+                    file=sys.stderr,
+                )
+            else:
+                diagnostics, coverage.baseline_filtered_count = filter_with_baseline(diagnostics, baseline_fps)
 
         if args.write_baseline:
             write_baseline(Path(args.write_baseline), diagnostics)

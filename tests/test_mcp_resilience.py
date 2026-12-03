@@ -10,6 +10,29 @@ import lakehouse_doctor.mcp_server as mcp_mod
 from lakehouse_doctor.mcp_server import LakehouseMcpServer, serve_stdio
 
 
+def test_mcp_lsp_parse_errors_preserve_byte_framing() -> None:
+    def frame(body: bytes) -> bytes:
+        return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
+
+    messages = io.BytesIO(
+        frame(b'{"broken":') + frame(b"null")
+        + frame(b'{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}')
+    )
+    result = io.BytesIO()
+    serve_stdio(messages, result)
+    result.seek(0)
+    replies = []
+    for _ in range(3):
+        header = result.readline()
+        assert header.startswith(b"Content-Length: ")
+        assert result.readline() == b"\r\n"
+        replies.append(json.loads(result.read(int(header.split(b":")[1]))))
+    assert replies[0]["error"]["code"] == -32700
+    assert replies[1]["error"]["code"] == -32600
+    assert replies[2]["id"] == 7
+    assert result.read() == b""
+
+
 def test_mcp_stdio_survives_malformed_json_and_non_object_payloads() -> None:
     raw_in = (
         b"{broken json here\n"

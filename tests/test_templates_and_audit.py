@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -12,6 +13,109 @@ from lakehouse_doctor.config import load_config
 from lakehouse_doctor.mcp_server import LakehouseMcpServer
 from lakehouse_doctor.parser import parse_sql_text
 from lakehouse_doctor.rules import run_audit, run_audit_with_report
+
+
+def test_quoted_jinja_control_tags_and_dolphinscheduler_dates() -> None:
+    source = """CREATE TABLE orders (id BIGINT, dt DATE) PARTITION BY RANGE(dt) ();
+{% if env == 'prod' -%}
+SELECT id FROM orders WHERE dt = $[yyyyMMdd-1];
+{% elif env == '%} dev' %}
+SELECT id FROM orders WHERE dt = $[add_months(yyyyMMdd, -1)];
+{% else %}
+SELECT ghost FROM orders WHERE dt = '$[yyyyMMdd-1]';
+{% endif %}"""
+    statements = parse_sql_text(source)
+    diagnostics, coverage = run_audit_with_report(statements, build_catalog(statements))
+    assert coverage.complete
+    assert not {d.rule_id for d in diagnostics} & {"LH001", "LH202", "LH203", "LH211"}
+    assert [(d.rule_id, d.line) for d in diagnostics if d.rule_id == "LH210"] == [("LH210", 7)]
+
+    loop = """SELECT 1
+{% for col in ['a', 'b'] %} , {{ col }} {% endfor %};"""
+    statements = parse_sql_text(loop)
+    _, coverage = run_audit_with_report(statements, build_catalog(statements))
+    assert not coverage.complete
+    assert any(c["rule_id"] == "TEMPLATE" and c["line"] == 2 for c in coverage.indeterminate_checks)
+
+    for empty_template in ("{% for name in ['x'] %}{% endfor %}", "{% if flag %}"):
+        statements = parse_sql_text(empty_template)
+        _, coverage = run_audit_with_report(statements, build_catalog(statements))
+        assert not coverage.complete
+        assert coverage.indeterminate_checks[0]["line"] == 1
+
+    quoted = "SELECT '{% for ignored %}' /* {% macro ignored() %} */;"
+    statements = parse_sql_text(quoted)
+    _, coverage = run_audit_with_report(statements, build_catalog(statements))
+    assert coverage.complete
+
+    scheduled_insert = (
+        "CREATE TABLE dates (ds DATE);"
+        "INSERT INTO dates(ds) SELECT $[yyyyMMdd-1];"
+        "INSERT INTO dates(ds) SELECT '$[add_months(yyyyMMdd, -1)]';"
+    )
+    statements = parse_sql_text(scheduled_insert)
+    assert not any(d.rule_id in {"LH001", "LH211"} for d in run_audit(statements, build_catalog(statements)))
+
+
+def test_since_reaudits_transitive_ctas_and_deleted_ddl(tmp_path: Path, capsys) -> None:
+    def git(*args: str) -> str:
+        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+    def write(name: str, sql: str) -> None:
+        (tmp_path / name).write_text(sql, encoding="utf-8")
+
+    write("00_orders.sql", "CREATE TABLE dw.orders (amount VARCHAR(20));")
+    write("01_first.sql", "USE dw; CREATE TABLE first_stage AS SELECT amount FROM orders;")
+    write("02_second.sql", "CREATE TABLE dw.second_stage AS SELECT amount FROM dw.first_stage;")
+    write("03_report.sql", "SELECT amount FROM dw.second_stage WHERE amount = 'paid';")
+    write("04_unrelated.sql", "SELECT 1;")
+    git("init")
+    git("add", ".")
+    git("-c", "user.name=Tester", "-c", "user.email=test@example.com", "commit", "-m", "base")
+    base = git("rev-parse", "HEAD").strip()
+
+    args = ["audit", str(tmp_path), "--since", base, "--format", "json", "--fail-on", "none"]
+    write("00_orders.sql", "CREATE TABLE dw.orders (amount BIGINT);")
+    assert main(args) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["coverage"]["files_scanned"] == 4
+    assert any(d["rule_id"] == "LH203" and d["file_path"] == "03_report.sql" for d in report["diagnostics"])
+
+    git("rm", "-f", "00_orders.sql")  # Remove the modified fixture from the temporary repository.
+    assert main([*args, "--strict-coverage"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["coverage"]["files_scanned"] == 3
+    assert "orders" in report["coverage"]["missing_tables"]
+    assert report["coverage"]["complete"] is False
+
+    write("00_orders.sql", "CREATE TABLE dw.renamed_orders (amount VARCHAR(20));")
+    git("add", "00_orders.sql")
+    assert main([*args, "--strict-coverage"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["coverage"]["files_scanned"] == 4
+    assert "orders" in report["coverage"]["missing_tables"]
+
+
+def test_baseline_does_not_hide_same_snippet_for_new_table(tmp_path: Path, capsys) -> None:
+    sql = tmp_path / "queries.sql"
+    baseline = tmp_path / "baseline.json"
+    ddl = "CREATE TABLE old_orders (id BIGINT);\nCREATE TABLE new_orders (id BIGINT);\n"
+    sql.write_text(ddl + "SELECT\n    *\nFROM old_orders;\n", encoding="utf-8")
+    args = ["audit", str(tmp_path), "--fail-on", "none", "--format", "json"]
+    assert main([*args, "--write-baseline", str(baseline)]) == 0
+    capsys.readouterr()
+
+    sql.write_text(ddl + "SELECT\n    *\nFROM new_orders;\n", encoding="utf-8")
+    assert main([*args, "--baseline", str(baseline)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert any(d["rule_id"] == "LH204" and d["sql_snippet"] == "*" for d in report["diagnostics"])
+
+    old_fingerprint = hashlib.sha256(b"LH204|queries.sql|*").hexdigest()[:16]
+    baseline.write_text(json.dumps({"version": 1, "fingerprints": [old_fingerprint]}), encoding="utf-8")
+    assert main([*args, "--baseline", str(baseline)]) == 0
+    captured = capsys.readouterr()
+    assert "baseline v1" in captured.err
+    assert json.loads(captured.out)["coverage"]["baseline_filtered_count"] == 0
 
 
 def test_cross_statement_jinja_mysql_hash_comments_and_dollar_strings() -> None:

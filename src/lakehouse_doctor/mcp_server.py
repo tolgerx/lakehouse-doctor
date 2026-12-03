@@ -722,33 +722,38 @@ class LakehouseMcpServer:
         return payload
 
 
-def _read_message(stream: BinaryIO) -> tuple[Any | None, str]:
+class _MessageParseError(ValueError):
+    def __init__(self, error: ValueError, framing: str) -> None:
+        super().__init__(str(error))
+        self.framing = framing
+
+
+def _read_message(stream: BinaryIO) -> tuple[Any, str | None]:
     """Read one JSON-RPC message (supporting both newline-delimited and Content-Length framing)."""
     while True:
         line = stream.readline()
         if not line:
-            return None, "ndjson"
+            return None, None
         stripped = line.strip()
         if not stripped:
             continue
 
-        low = stripped.lower()
-        if low.startswith(b"content-length:"):
-            raw_len = stripped.split(b":", 1)[1].strip()
-            length = int(raw_len)
-            if length < 0:
-                raise ValueError(f"Negative Content-Length: {length}")
-            # Consume remaining headers until empty line
-            while True:
-                hdr = stream.readline()
-                if not hdr or not hdr.strip():
-                    break
-            body = stream.read(length)
-            if not body or len(body) < length:
-                raise ValueError("Truncated Content-Length frame body")
-            return json.loads(body.decode("utf-8")), "lsp"
-
-        return json.loads(stripped.decode("utf-8")), "ndjson"
+        framing = "lsp" if stripped.lower().startswith(b"content-length:") else "ndjson"
+        try:
+            body = stripped
+            if framing == "lsp":
+                raw_len = stripped.split(b":", 1)[1].strip()
+                while (header := stream.readline()) and header.strip():
+                    pass
+                if not raw_len.isdigit():
+                    raise ValueError("Invalid Content-Length header")
+                length = int(raw_len)
+                body = stream.read(length)
+                if len(body) != length:
+                    raise ValueError("Truncated Content-Length frame body")
+            return json.loads(body.decode("utf-8")), framing
+        except ValueError as exc:
+            raise _MessageParseError(exc, framing) from exc
 
 
 def _write_message(stream: BinaryIO, payload: dict[str, Any], framing: str) -> None:
@@ -771,10 +776,9 @@ def serve_stdio(
     server = LakehouseMcpServer()
 
     while True:
-        framing = "ndjson"
         try:
             msg, framing = _read_message(stdin_bin)
-        except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+        except _MessageParseError as exc:
             _write_message(
                 stdout_bin,
                 {
@@ -782,10 +786,10 @@ def serve_stdio(
                     "id": None,
                     "error": {"code": -32700, "message": f"Parse error: {exc}"},
                 },
-                framing,
+                exc.framing,
             )
             continue
-        if msg is None:
+        if framing is None:
             break
         if not isinstance(msg, dict):
             _write_message(

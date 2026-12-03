@@ -31,7 +31,7 @@ Lets both engineers and AI Coding Agents (Cursor / Claude Code / Codex) run sche
 - **Intended role**: Built as a **local self-check tool, read-only Agent evidence server, Profile triager, and PR advisory reviewer (`--fail-on none`)** — not a blind blocking gate; instruct Agents never to insert `-- lh-doctor: disable` just to force a green status.
 - **Metadata source**: When DDLs reside in FE rather than Git, pass a read-only test FE `--dsn` for selective table backfill.
 - **Flink SQL / Paimon**: Uses Spark/Hive dialect fallbacks + syntax normalization for structural/column checks, not native Flink planner, watermark, or state validation.
-- **Incremental auditing & strict coverage gate**: `--since` / `--changed-files` automatically expand to downstream referencing files on DDL changes, with multiset `--baseline` filtering for legacy repositories; pass `--strict-coverage` to fail whenever `coverage.complete` is `false`.
+- **Incremental auditing & strict coverage gate**. DDL changes trigger re-audits across multiple downstream hops. `--since` also tracks deleted DDL in Git. Use `--baseline` to filter accepted findings and `--strict-coverage` to fail on incomplete coverage.
 
 ---
 
@@ -73,6 +73,8 @@ lh-doctor audit ./sql --fail-on none
 lh-doctor audit ./sql --write-baseline .lh-baseline.json
 lh-doctor audit ./sql --since origin/main --baseline .lh-baseline.json --format json --sarif-out lh-audit.sarif
 ```
+
+Audits using a v1 baseline show all findings. Run `--write-baseline` against the previously accepted SQL revision to generate a v2 baseline.
 
 Try the included 4-layer Paimon + Doris demo and sample profiles:
 
@@ -156,7 +158,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` uses solely partition/date/low-cardinality columns |
 | `LH201` | `CRITICAL` | DML | Partition column wrapped in function/arithmetic inside `WHERE` or `JOIN ON` |
 | `LH202` | `CRITICAL` | DML | Partitioned catalog table scanned without any partition filter |
-| `LH203` | `CRITICAL` | DML | Implicit type cast across incompatible column families in `JOIN`/`WHERE` |
+| `LH203` | `CRITICAL` | DML | Incompatible column or literal types in `JOIN`/`WHERE` comparisons |
 | `LH204` | `WARNING` | DML | `SELECT *` used in ETL query (excludes `COUNT(*)`) |
 | `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` omits explicit target column list |
 | `LH206` | `CRITICAL` | DML | Unconstrained `CROSS JOIN`, missing `ON`/`USING`, or trivial `ON 1 = 1` |
@@ -164,7 +166,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
 | `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
 | `LH210` | `CRITICAL` | DML | Reference to an unknown column not present in resolved catalog table |
-| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` target column missing, count mismatch, or positional type-family mismatch |
+| `LH211` | `CRITICAL`/`WARNING` | DML | Missing `INSERT` target column, `SELECT` or `UNION` column count mismatch, positional type mismatch, or potential numeric precision loss |
 | `LH212` | `WARNING` | DML | `INSERT OVERWRITE` on a partitioned table without `PARTITION (...)` |
 | `LP001` | `CRITICAL`/`WARNING` | Profile | Instance data skew (`>=3x` time or row skew across instances) |
 | `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>=40%` time share or `>=5s`) |

@@ -31,7 +31,7 @@
 - **推荐用法**：建议作为**本地开发自查、Agent 只读取证工具、导出 Profile 初诊与 PR 评论模式（`--fail-on none`）**，而非唯一的强制合并阻断门禁；也请不要让 Agent 通过擅自添加 `-- lh-doctor: disable` 来强行“变绿”。
 - **元数据来源**：DDL 不在仓库里时，可配合只读测试库 `--dsn` 自动按需补齐缺失表。
 - **Flink SQL / Paimon**：基于 Spark/Hive 方言回退与语法归一化，适合表列/结构规范检查，不替代引擎原生的水位线、状态与物理计划验证。
-- **增量审计与严格覆盖门禁**：`--since` / `--changed-files` 遇到 DDL 变更会自动扩展重审下游关联文件，支持多重集 `--baseline` 基线过滤；如需把任何 `coverage.complete = false` 也视作失败，可传入 `--strict-coverage`。
+- **增量审计与严格覆盖门禁**：DDL 变更会触发多跳下游重审，`--since` 也会追踪 Git 中删除的 DDL。支持多重集 `--baseline` 基线过滤，可传入 `--strict-coverage` 在覆盖率不完整时返回失败。
 
 ---
 
@@ -73,6 +73,8 @@ lh-doctor audit ./sql --fail-on none
 lh-doctor audit ./sql --write-baseline .lh-baseline.json
 lh-doctor audit ./sql --since origin/main --baseline .lh-baseline.json --format json --sarif-out lh-audit.sarif
 ```
+
+使用旧版 v1 基线时，审计会显示全部诊断。请在原先验收的 SQL 版本上用 `--write-baseline` 生成 v2 基线。
 
 运行仓库内置的 4 层 Paimon + Doris 示例与示例 Profile：
 
@@ -156,7 +158,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` 仅使用分区/日期/低基数列 |
 | `LH201` | `CRITICAL` | DML | `WHERE`/`JOIN ON` 中对分区字段套用函数或算术运算导致分区裁剪失效 |
 | `LH202` | `CRITICAL` | DML | 扫描已注册的分区表时未过滤任何分区字段 |
-| `LH203` | `CRITICAL` | DML | `JOIN`/`WHERE` 等值比较存在跨表不兼容类型的隐式转换 |
+| `LH203` | `CRITICAL` | DML | `JOIN`/`WHERE` 中比较的列或字面量类型不兼容 |
 | `LH204` | `WARNING` | DML | ETL 查询中使用 `SELECT *`（不含 `COUNT(*)`） |
 | `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` 未显式指定目标列名 |
 | `LH206` | `CRITICAL` | DML | 无约束 `CROSS JOIN`、缺失 `ON`/`USING` 或 `ON 1 = 1` 笛卡尔积风险 |
@@ -164,7 +166,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH208` | `WARNING` | DML | 单条 `SELECT` 中包含多个 `COUNT(DISTINCT ...)` |
 | `LH209` | `INFO` | DML | 前导通配符 `LIKE '%...'` |
 | `LH210` | `CRITICAL` | DML | 引用了表目录中不存在的列名（含带别名列引用） |
-| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` 目标列名不存在、列数不匹配或按位类型族不兼容 |
+| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` 目标列缺失、`SELECT` 或 `UNION` 列数不匹配、按位类型冲突或数值精度损失 |
 | `LH212` | `WARNING` | DML | 对分区表执行 `INSERT OVERWRITE` 但未指定 `PARTITION (...)` 子句 |
 | `LP001` | `CRITICAL`/`WARNING` | Profile | 实例间时间或行数倾斜度 `>= 3x` |
 | `LP002` | `CRITICAL`/`WARNING` | Profile | 主导耗时瓶颈算子（耗时占比 `>= 40%` 或 `>= 5s`） |

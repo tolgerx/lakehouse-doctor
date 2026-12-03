@@ -279,6 +279,8 @@ class Catalog:
             return None, "missing", []
 
         real_parts = [p for p in parts if p != "__lh_var__"]
+        if not real_parts:
+            return None, "missing", []
         if len(real_parts) >= 3 or (not default_catalog and not default_database):
             return self.resolve(table_name)
 
@@ -538,6 +540,7 @@ class Diagnostic:
     file_path: str
     line: int
     sql_snippet: str = ""
+    baseline_context: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {

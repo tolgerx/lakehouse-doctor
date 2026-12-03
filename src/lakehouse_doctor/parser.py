@@ -15,11 +15,10 @@ import sqlglot
 from sqlglot import exp
 
 from .cache import get_cached_file_statements, put_cached_file_statements
-from .models import ParsedStatement
+from .models import ParsedStatement, normalize_type_family
 from .sql_scanner import (
-    blank_sql_comments,
     extract_balanced_parens_checked,
-    has_balanced_parens,
+    iter_sql_segments,
     split_sql_statements,
 )
 from .suppressions import parse_suppressions, strip_non_hint_comments
@@ -39,7 +38,7 @@ _DORIS_SR_HINT = re.compile(
     r"\b(DUPLICATE\s+KEY|UNIQUE\s+KEY|AGGREGATE\s+KEY|DISTRIBUTED\s+BY|BUCKETS)\b",
     re.IGNORECASE,
 )
-_TMPL_TOKEN_RE = re.compile(r"\$\{[^}]+\}|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*")
+_TMPL_TOKEN_RE = re.compile(r"\$\{[^}]+\}|\$\[[^\]]+\]|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*")
 _USE_CATALOG_RE = re.compile(
     r"^\s*USE\s+CATALOG\s+[`\"']?([A-Za-z_]\w*)[`\"']?\s*;?\s*$",
     re.IGNORECASE,
@@ -49,14 +48,26 @@ _USE_DB_RE = re.compile(
     r"(?:\s*\.\s*[`\"']?([A-Za-z_]\w*)[`\"']?)?\s*;?\s*$",
     re.IGNORECASE,
 )
-_FAST_DDL_HEADER_RE = re.compile(
+_TABLE_DDL_HEADER_RE = re.compile(
     r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|REPLACE\s+)(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
     r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.$]+)",
     re.IGNORECASE | re.DOTALL,
 )
-_CTAS_KW_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.IGNORECASE)
-_LIKE_DDL_RE = re.compile(r"^\s*LIKE\b", re.IGNORECASE)
-_HAS_COL_DEF_RE = re.compile(r"[`\"']?[A-Za-z_]\w*[`\"']?\s+[A-Za-z_]")
+_DDL_AGG_RE = re.compile(
+    r"(?<=[\w)>])\s+(REPLACE_IF_NOT_NULL|REPLACE|SUM|MIN|MAX|BITMAP_UNION|HLL_UNION|QUANTILE_UNION)\b"
+    r"(?=\s*(?:,|$|NOT\b|NULL\b|DEFAULT\b|COMMENT\b))",
+    re.IGNORECASE,
+)
+_DDL_AGG_KEY_RE = re.compile(r"\bAGGREGATE(?=\s+KEY\s*\()", re.IGNORECASE)
+_DDL_PARTITION_RE = re.compile(
+    r"\b(AUTO\s+)?PARTITION\s+BY\s+(RANGE|LIST)\s*(?=\()", re.IGNORECASE
+)
+_DDL_PARTITION_VALUES_RE = re.compile(r"\bVALUES\s+(LESS\s+THAN\s+)?(?=\[|\(|MAXVALUE\b)", re.IGNORECASE)
+_DDL_PROPERTY_PAIR = r"""(?:'[^']*'|"[^"]*")\s*=\s*(?:'[^']*'|"[^"]*")"""
+_DDL_PARTITION_PROPERTIES_RE = re.compile(rf"\s*\(\s*{_DDL_PROPERTY_PAIR}(?:\s*,\s*{_DDL_PROPERTY_PAIR})*\s*\)")
+_DDL_RANGE_START_RE = re.compile(r"\[\s*(?=\()")
+_DDL_MAXVALUE_RE = re.compile(r"MAXVALUE\b", re.IGNORECASE)
+_ENGINE_COLUMN_TYPES = {"AGG_STATE", "BINARY", "IPV4", "IPV6", "OBJECT", "PERCENTILE", "QUANTILE_STATE", "VARBINARY"}
 _DDL_FILE_HINT_RE = re.compile(r"\b(?:CREATE|REPLACE|ALTER)\b", re.IGNORECASE)
 
 
@@ -148,27 +159,78 @@ def _parse_with_dialects(
     return fallback_expr, fallback_dialect, last_error
 
 
-def _can_fast_parse_ddl(sql: str) -> bool:
-    """True for structurally complete plain CREATE TABLE DDLs that regex catalog parser handles without AST."""
-    clean = blank_sql_comments(sql)
-    m = _FAST_DDL_HEADER_RE.match(clean)
-    if not m:
-        return False
-    after = clean[m.end() :]
-    if _CTAS_KW_RE.search(after):
-        return False
-    open_idx = clean.find("(", m.end())
-    if open_idx == -1:
-        return False
-    between = clean[m.end() : open_idx].strip()
-    if between and _LIKE_DDL_RE.match(between):
-        return False
-    if between:
-        return False
-    if not has_balanced_parens(clean):
-        return False
-    body, _, closed_ok = extract_balanced_parens_checked(clean, open_idx)
-    return closed_ok and bool(_HAS_COL_DEF_RE.search(body))
+def _normalize_table_ddl(sql: str, column_start: int) -> str:
+    """Translate Doris DDL extensions into syntax sqlglot can validate."""
+    _, column_end, closed = extract_balanced_parens_checked(sql, column_start)
+    if not closed:
+        return sql
+    code = "".join(
+        sql[start:end] if kind == "code" else re.sub(r"[^\n]", " ", sql[start:end])
+        for kind, start, end in iter_sql_segments(sql)
+    )
+    edits = [
+        (m.start(1), m.end(1), " " * len(m[1]))
+        for m in _DDL_AGG_RE.finditer(code, column_start + 1, column_end)
+    ]
+    # Older sqlglot versions support DUPLICATE KEY but cannot parse the equivalent key list syntax
+    # on an AGGREGATE KEY table. Catalog metadata always comes from the original SQL.
+    edits.extend((m.start(), m.end(), "DUPLICATE") for m in _DDL_AGG_KEY_RE.finditer(code, column_end + 1))
+    for part in _DDL_PARTITION_RE.finditer(code, column_end + 1):
+        _, key_end, closed = extract_balanced_parens_checked(sql, part.end())
+        if not closed:
+            continue
+        part_open = re.match(r"\s*\(", code[key_end + 1 :])
+        if part_open is None:
+            continue
+        start = key_end + part_open.end()
+        if empty := re.match(r"\s*\)", code[start + 1 :]):
+            end = start + 1 + empty.end()
+            if part[1]:
+                edits.append((part.start(1), part.end(1), re.sub(r"[^\n]", " ", part[1])))
+            edits.append((part.start(2), part.end(2), " " * len(part[2])))
+            edits.append((start, end, re.sub(r"[^\n]", " ", sql[start:end])))
+            continue
+        _, end, closed = extract_balanced_parens_checked(sql, start)
+        if not closed:
+            continue
+        for values in _DDL_PARTITION_VALUES_RE.finditer(code, start + 1, end):
+            bound_start = values.end()
+            if maxvalue := _DDL_MAXVALUE_RE.match(code, bound_start):
+                edits.append((bound_start, maxvalue.end(), "(MAXVALUE)"))
+            elif range_start := _DDL_RANGE_START_RE.match(code, bound_start):
+                _, lower_end, lower_closed = extract_balanced_parens_checked(sql, range_start.end())
+                upper = re.match(r"\s*,\s*\(", code[lower_end + 1 :]) if lower_closed else None
+                if upper is not None:
+                    _, upper_end, upper_closed = extract_balanced_parens_checked(sql, lower_end + upper.end())
+                    close = re.match(r"\s*[\])]", code[upper_end + 1 :]) if upper_closed else None
+                    if close is not None:
+                        # sqlglot accepts only LESS THAN bounds. Parse both bounds as ordinary
+                        # partition values, so malformed expressions in either still fail.
+                        edits.append((bound_start, bound_start + 1, "LESS THAN ("))
+                        edits.append((upper_end + close.end(), upper_end + close.end() + 1, ")"))
+            elif values[1] and sql[bound_start] == "(":
+                _, end, bound_closed = extract_balanced_parens_checked(sql, bound_start)
+                props = _DDL_PARTITION_PROPERTIES_RE.match(sql, end + 1) if bound_closed else None
+                if props is not None:
+                    edits.append((props.start(), props.end(), re.sub(r"[^\n]", " ", props[0])))
+
+    for start, end, replacement in sorted(set(edits), reverse=True):
+        sql = sql[:start] + replacement + sql[end:]
+    return sql
+
+
+def _table_schema_error(schema: exp.Schema, *, has_query: bool) -> str | None:
+    for data_type in schema.find_all(exp.DataType):
+        if data_type.this == exp.DType.USERDEFINED:
+            type_sql = data_type.sql()
+            base = type_sql.split("(", 1)[0].upper()
+            if base not in _ENGINE_COLUMN_TYPES and normalize_type_family(type_sql) == "UNKNOWN":
+                return f"Unsupported column type `{type_sql}`."
+    if not has_query:
+        for column in schema.expressions:
+            if isinstance(column, exp.Identifier):
+                return f"Missing column type for `{column.name}`."
+    return None
 
 
 def parse_statement(
@@ -207,39 +269,38 @@ def parse_statement(
     stored_sanitized = sql if stripped_sql == sql else stripped_sql
     candidates = _dialect_candidates(stripped_sql, dialect)
 
-    if _can_fast_parse_ddl(stripped_sql):
-        used_dialect = (candidates[0] or "generic") if candidates else "generic"
-        return ParsedStatement(
-            sql=sql,
-            expression=None,
-            file_path=file_path,
-            start_line=start_line,
-            end_line=end_line,
-            dialect=used_dialect,
-            parse_error=None,
-            used_template_preprocessing=has_tmpl,
-            used_syntax_normalization=False,
-            sanitized_sql=stored_sanitized,
-            default_catalog=default_catalog,
-            default_database=default_database,
-            dropped_template_branch_lines=branch_lines,
-        )
-
-    expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
+    table_ddl = _TABLE_DDL_HEADER_RE.match(stripped_sql)
+    ddl_check_sql = stripped_sql
+    if (
+        table_ddl
+        and (open_paren := re.match(r"\s*\(", stripped_sql[table_ddl.end() :]))
+        and (_DDL_PARTITION_RE.search(stripped_sql) or _DDL_AGG_KEY_RE.search(stripped_sql))
+    ):
+        ddl_check_sql = _normalize_table_ddl(stripped_sql, table_ddl.end() + open_paren.end() - 1)
+    expr, used_dialect, last_error = _parse_with_dialects(ddl_check_sql, candidates)
+    if ddl_check_sql != stripped_sql and not isinstance(expr, exp.Create):
+        expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
 
     used_syntax_normalization = False
-    needs_rescue = expr is None or isinstance(expr, exp.Command)
-    if needs_rescue:
+    if expr is None or isinstance(expr, exp.Command):
         normalized_sql = normalize_engine_syntax(stripped_sql)
         if normalized_sql != stripped_sql:
             n_expr, n_dialect, n_error = _parse_with_dialects(
                 normalized_sql, _dialect_candidates(normalized_sql, dialect)
             )
             if n_expr is not None and not isinstance(n_expr, exp.Command):
-                expr, used_dialect = n_expr, n_dialect
+                expr, used_dialect, last_error = n_expr, n_dialect, None
                 used_syntax_normalization = True
             elif expr is None and n_error:
                 last_error = n_error
+
+    if table_ddl and isinstance(expr, exp.Create) and isinstance(expr.this, exp.Schema):
+        last_error = _table_schema_error(expr.this, has_query=expr.expression is not None)
+        if last_error or expr.expression is None:
+            # The catalog extracts metadata from the original dialect-specific SQL.
+            expr = None
+    elif table_ddl and isinstance(expr, exp.Command):
+        expr, last_error = None, last_error or "Malformed or unsupported CREATE TABLE syntax."
 
     return ParsedStatement(
         sql=sql,
@@ -267,11 +328,19 @@ def _parse_variant_statements(
     indeterminate_lines: list[int],
     is_branch_variant: bool,
     force_templated: bool,
-    seen_spans: set[tuple[str, int, int]],
+    seen_spans: set[tuple[str, int, int, str | None, str | None]],
 ) -> list[ParsedStatement]:
     sanitized_content, _, pre_dropped = preprocess_sql_templates_detailed(variant_content)
     all_indet = sorted(set(indeterminate_lines) | set(pre_dropped))
     san_spans = split_statements(sanitized_content)
+    if all_indet and not san_spans:
+        return [
+            ParsedStatement(
+                sql="", expression=None, file_path=file_path, start_line=all_indet[0],
+                end_line=all_indet[-1], dialect=dialect, used_template_preprocessing=True,
+                dropped_template_branch_lines=tuple(all_indet),
+            )
+        ]
 
     line_touch_counts: dict[int, int] = {}
     for _, s_line, e_line in san_spans:
@@ -311,7 +380,7 @@ def _parse_variant_statements(
                 else:
                     cur_database = m_db.group(1)
 
-        span_key = (san_sql.strip(), start_line, end_line)
+        span_key = (san_sql.strip(), start_line, end_line, cur_catalog, cur_database)
         if span_key in seen_spans:
             continue
         seen_spans.add(span_key)
@@ -358,7 +427,7 @@ def parse_sql_text(
     raw_variants, indet_lines = expand_jinja_branches(content)
     orig_lines = content.splitlines()
     force_tmpl = len(raw_variants) > 1 or bool(indet_lines)
-    seen_spans: set[tuple[str, int, int]] = set()
+    seen_spans: set[tuple[str, int, int, str | None, str | None]] = set()
 
     parsed = _parse_variant_statements(
         raw_variants[0],
@@ -394,7 +463,10 @@ def _read_sql_text(path: Path) -> str:
     Legacy Chinese warehouse repositories commonly contain GBK-encoded SQL files; decoding must never
     abort an audit run.
     """
-    data = path.read_bytes()
+    return _decode_sql_text(path.read_bytes())
+
+
+def _decode_sql_text(data: bytes) -> str:
     for encoding in ("utf-8-sig", "gb18030"):
         try:
             return data.decode(encoding)
