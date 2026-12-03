@@ -271,3 +271,108 @@ def test_ddl_only_except_skips_unrelated_dml_while_preserving_catalog_and_findin
     assert [(d.rule_id, d.file_path, d.line) for d in pr_diags] == [
         (d.rule_id, d.file_path, d.line) for d in full_diags
     ]
+
+
+def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
+    tmp_path: Path, capsys
+) -> None:
+    from lakehouse_doctor.catalog import build_catalog
+    from lakehouse_doctor.cli import main
+    from lakehouse_doctor.parser import parse_sql_text
+    from lakehouse_doctor.rules import run_audit_with_report
+
+    # 1. Dropped Jinja {% else %} branch must never report complete=True
+    jinja_sql = """
+    CREATE TABLE dwd_wide (
+        order_id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(order_id) COMMENT 'wide' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+
+    SELECT order_id FROM dwd_wide
+    {% if flag %} WHERE dt = '2026-12-01' {% else %} WHERE dt IS NULL {% endif %};
+    """
+    j_stmts = parse_sql_text(jinja_sql)
+    j_diags, j_cov = run_audit_with_report(j_stmts, build_catalog(j_stmts))
+    assert j_cov.templated_statements >= 1
+    assert any(c.get("rule_id") == "TEMPLATE" for c in j_cov.indeterminate_checks)
+    assert j_cov.complete is False
+
+    # 2. Known-source SELECT * column overflow & UNION ALL multi-branch validation in LH211
+    star_union_sql = """
+    CREATE TABLE dws_agg (
+        user_id BIGINT COMMENT 'u',
+        total DECIMAL(12, 2) COMMENT 't',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(user_id) COMMENT 'agg' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(user_id) BUCKETS 4;
+
+    CREATE TABLE dwd_src (
+        order_id BIGINT COMMENT 'o',
+        user_id BIGINT COMMENT 'u',
+        pay_amount DECIMAL(12, 2) COMMENT 'p',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(order_id) COMMENT 'src' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+
+    INSERT INTO dws_agg SELECT * FROM dwd_src WHERE dt = '2026-12-01';
+
+    INSERT INTO dws_agg
+    SELECT user_id, pay_amount, dt FROM dwd_src WHERE dt = '2026-12-01'
+    UNION ALL
+    SELECT * FROM dwd_src WHERE dt = '2026-12-02';
+    """
+    su_stmts = parse_sql_text(star_union_sql)
+    su_diags, _ = run_audit_with_report(su_stmts, build_catalog(su_stmts))
+    lh211_diags = [d for d in su_diags if d.rule_id == "LH211"]
+    assert len(lh211_diags) == 2
+    assert any("UNION branch #2" in d.message for d in lh211_diags)
+
+    # 3. Baseline multiset preserves duplicate counts (new duplicate finding is NOT swallowed)
+    dup_dir = tmp_path / "dup"
+    dup_dir.mkdir()
+    dup_sql = dup_dir / "q.sql"
+    dup_sql.write_text("SELECT 1 ORDER BY 1;\n", encoding="utf-8")
+    bl_path = tmp_path / "dup_bl.json"
+    assert main(["audit", str(dup_dir), "--write-baseline", str(bl_path), "--fail-on", "none"]) == 0
+    capsys.readouterr()
+
+    dup_sql.write_text("SELECT 1 ORDER BY 1;\nSELECT 1 ORDER BY 1;\n", encoding="utf-8")
+    assert main(["audit", str(dup_dir), "--baseline", str(bl_path), "--format", "json", "--fail-on", "none"]) == 0
+    dup_out = json.loads(capsys.readouterr().out)
+    assert dup_out["coverage"]["baseline_filtered_count"] == 1
+    assert dup_out["summary"]["total"] == 1
+
+    # 4. Incremental --since detects Chinese filenames & expands DDL changes to downstream queries
+    repo = tmp_path / "inc_repo"
+    repo.mkdir()
+    ddl_f = repo / "orders.sql"
+    report_f = repo / "report.sql"
+    ddl_f.write_text(
+        "CREATE TABLE orders (id BIGINT COMMENT 'id', amount DECIMAL(10, 2) COMMENT 'amt', dt DATE COMMENT 'dt') "
+        "DUPLICATE KEY(id) COMMENT 'orders' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;\n",
+        encoding="utf-8",
+    )
+    report_f.write_text(
+        "SELECT o.amount FROM orders o WHERE o.dt = '2026-12-01';\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Rename column in DDL and also add a Chinese-named SQL file
+    ddl_f.write_text(
+        "CREATE TABLE orders (id BIGINT COMMENT 'id', total DECIMAL(10, 2) COMMENT 'total', dt DATE COMMENT 'dt') "
+        "DUPLICATE KEY(id) COMMENT 'orders' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;\n",
+        encoding="utf-8",
+    )
+    zh_f = repo / "报表.sql"
+    zh_f.write_text("SELECT bad_zh_col FROM orders WHERE dt = '2026-12-01';\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "ddl rename and zh file"], cwd=repo, check=True, capture_output=True)
+
+    assert main(["audit", str(repo), "--since", "HEAD~1", "--format", "json", "--fail-on", "none"]) == 0
+    inc_out = json.loads(capsys.readouterr().out)
+    diag_files = {d["file_path"] for d in inc_out["diagnostics"]}
+    assert "report.sql" in diag_files
+    assert "报表.sql" in diag_files

@@ -553,6 +553,10 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
         console.print(table)
         console.print("")
 
+    if not diff.comparable:
+        console.print("[dim]Findings Summary: suppressed (profiles are not reliably comparable).[/dim]")
+        return buf.getvalue()
+
     console.print(
         f"[bold]Findings Summary:[/bold] "
         f"[green]{len(diff.resolved_findings)} resolved[/green] | "

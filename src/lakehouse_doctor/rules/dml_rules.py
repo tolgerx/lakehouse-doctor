@@ -1412,6 +1412,64 @@ def _static_partition_columns(tbl_node: exp.Table) -> set[str]:
     return names
 
 
+def _collect_union_selects(expr: exp.Expression | None) -> list[exp.Select]:
+    """Flatten `SELECT` or nested `UNION` trees into ordered branch `exp.Select` nodes."""
+    branches: list[exp.Select] = []
+    stack: list[exp.Expression | None] = [expr]
+    while stack:
+        cur = stack.pop()
+        while isinstance(cur, exp.Subquery):
+            cur = cur.this
+        if isinstance(cur, exp.Select):
+            branches.append(cur)
+        elif isinstance(cur, exp.Union):
+            stack.append(cur.expression)
+            stack.append(cur.this)
+    return branches
+
+
+def _expand_select_projections(
+    select: exp.Select,
+    alias_map: dict[str, TableSchema],
+    referenced: list[tuple[str, TableSchema]],
+    unknown_src: bool,
+) -> list[tuple[str, str, exp.Expression | None]] | None:
+    """Expand known `SELECT *` / `alias.*` projections into `(name, type_family, expr_node)`.
+
+    Returns `None` if any star refers to an unknown/CTE source whose column count cannot be known.
+    """
+    expanded: list[tuple[str, str, exp.Expression | None]] = []
+    for proj in select.expressions:
+        if isinstance(proj, exp.Star):
+            if unknown_src or not referenced:
+                return None
+            for _, schema in referenced:
+                if not schema.columns:
+                    return None
+                for col in schema.columns.values():
+                    expanded.append((col.name, col.normalized_type, proj))
+        elif isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
+            qual = proj.table.lower() if proj.table else ""
+            if not qual:
+                if unknown_src or not referenced:
+                    return None
+                for _, schema in referenced:
+                    if not schema.columns:
+                        return None
+                    for col in schema.columns.values():
+                        expanded.append((col.name, col.normalized_type, proj))
+            else:
+                schema = alias_map.get(qual)
+                if schema is None or not schema.columns:
+                    return None
+                for col in schema.columns.values():
+                    expanded.append((col.name, col.normalized_type, proj))
+        else:
+            src_family = _infer_expr_type_family(proj, alias_map)
+            expanded.append((proj.alias_or_name or "", src_family, proj))
+    return expanded
+
+
 class InsertColumnMismatchRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH211",
@@ -1475,66 +1533,81 @@ class InsertColumnMismatchRule(AuditRule):
             if static_parts:
                 expected_cols = [c for c in expected_cols if c.lower() not in static_parts]
         query_expr = stmt.expression.expression
-        src_select: exp.Select | None = None
-        if isinstance(query_expr, exp.Select):
-            src_select = query_expr
-        elif isinstance(query_expr, exp.Union):
-            src_select = query_expr.find(exp.Select)
+        branches = _collect_union_selects(query_expr)
 
-        if not expected_cols or src_select is None:
-            return diagnostics
-
-        if any(
-            isinstance(p, exp.Star) or (isinstance(p, exp.Column) and isinstance(p.this, exp.Star))
-            for p in src_select.expressions
-        ):
-            return diagnostics
-
-        if len(src_select.expressions) != len(expected_cols):
-            diagnostics.append(
-                make_diagnostic(
-                    self.spec,
-                    stmt,
-                    stmt.start_line,
-                    (
-                        f"INSERT column count mismatch for `{tbl_node.name}`: "
-                        f"target expects {len(expected_cols)} column(s), SELECT produces {len(src_select.expressions)}."
-                    ),
-                    "Align the SELECT projection list with the INSERT target columns.",
-                )
-            )
-            return diagnostics
-
-        if target_schema is None or not target_schema.columns:
+        if not expected_cols or not branches:
             return diagnostics
 
         cte_names = stmt.get_ast_index().cte_names
-        alias_map, _ = _resolve_select_tables(
-            src_select,
-            catalog,
-            cte_names,
-            default_catalog=stmt.default_catalog,
-            default_database=stmt.default_database,
-        )
-        for idx, (tgt_name, proj) in enumerate(zip(expected_cols, src_select.expressions, strict=True), start=1):
-            tgt_col = target_schema.get_column(tgt_name)
-            if tgt_col is None or tgt_col.normalized_type == "UNKNOWN":
+        count_mismatch_reported = False
+        seen_type_mismatch: set[tuple[int, str]] = set()
+
+        for b_idx, branch in enumerate(branches, start=1):
+            alias_map, referenced = _resolve_select_tables(
+                branch,
+                catalog,
+                cte_names,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
+            unknown_src = _has_unknown_source(
+                branch,
+                catalog,
+                cte_names,
+                default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
+            expanded = _expand_select_projections(branch, alias_map, referenced, unknown_src)
+            if expanded is None:
                 continue
-            src_family = _infer_expr_type_family(proj, alias_map)
-            if _are_incompatible_types(src_family, tgt_col.normalized_type):
-                line = find_line_in_statement(stmt, proj.sql())
-                diag = make_diagnostic(
-                    self.spec,
-                    stmt,
-                    line,
-                    (
-                        f"Positional type mismatch at column #{idx} (`{target_schema.name}.{tgt_col.name}` "
-                        f"expects {tgt_col.data_type}, got {src_family} from `{proj.sql()}`)."
-                    ),
-                    f"Check column order or explicitly `CAST({proj.sql()} AS {tgt_col.data_type})`.",
-                )
-                diag.severity = Severity.WARNING
-                diagnostics.append(diag)
+
+            if len(expanded) != len(expected_cols):
+                if not count_mismatch_reported:
+                    count_mismatch_reported = True
+                    branch_note = f" (UNION branch #{b_idx})" if len(branches) > 1 else ""
+                    diagnostics.append(
+                        make_diagnostic(
+                            self.spec,
+                            stmt,
+                            stmt.start_line,
+                            (
+                                f"INSERT column count mismatch for `{tbl_node.name}`{branch_note}: "
+                                f"target expects {len(expected_cols)} column(s), SELECT produces {len(expanded)}."
+                            ),
+                            "Align the SELECT projection list with the INSERT target columns.",
+                        )
+                    )
+                continue
+
+            if target_schema is None or not target_schema.columns:
+                continue
+
+            for idx, (tgt_name, (src_name, src_family, proj)) in enumerate(
+                zip(expected_cols, expanded, strict=True), start=1
+            ):
+                tgt_col = target_schema.get_column(tgt_name)
+                if tgt_col is None or tgt_col.normalized_type == "UNKNOWN":
+                    continue
+                if _are_incompatible_types(src_family, tgt_col.normalized_type):
+                    proj_sql = proj.sql() if proj is not None else src_name
+                    line = find_line_in_statement(stmt, proj_sql)
+                    src_desc = f"`{src_name}` from `{proj_sql}`" if proj_sql == "*" or proj_sql.endswith(".*") else f"`{proj_sql}`"
+                    dedup_key = (idx, tgt_col.name.lower())
+                    if dedup_key in seen_type_mismatch:
+                        continue
+                    seen_type_mismatch.add(dedup_key)
+                    diag = make_diagnostic(
+                        self.spec,
+                        stmt,
+                        line,
+                        (
+                            f"Positional type mismatch at column #{idx} (`{target_schema.name}.{tgt_col.name}` "
+                            f"expects {tgt_col.data_type}, got {src_family} from {src_desc})."
+                        ),
+                        f"Check column order or explicitly `CAST({src_name or proj_sql} AS {tgt_col.data_type})`.",
+                    )
+                    diag.severity = Severity.WARNING
+                    diagnostics.append(diag)
 
         return diagnostics
 

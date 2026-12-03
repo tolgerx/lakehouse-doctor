@@ -96,3 +96,44 @@ def test_lateral_view_column_lineage_and_ambiguous_impact_error(tmp_path: Path, 
     assert main(["impact", str(ambig_file), "--column", "dwd_trade.pay_amount"]) == 2
     err = capsys.readouterr().err
     assert "Ambiguous table reference" in err
+
+
+def test_known_star_overflow_stops_without_inventing_columns_and_three_branch_union() -> None:
+    sql = """
+    CREATE TABLE dws_agg (
+        user_id BIGINT COMMENT 'u',
+        total DECIMAL(12, 2) COMMENT 't',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(user_id) COMMENT 'agg' DISTRIBUTED BY HASH(user_id) BUCKETS 4;
+
+    CREATE TABLE dwd_src (
+        order_id BIGINT COMMENT 'o',
+        user_id BIGINT COMMENT 'u',
+        pay_amount DECIMAL(12, 2) COMMENT 'p',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(order_id) COMMENT 'src' DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+
+    INSERT INTO dws_agg SELECT * FROM dwd_src;
+    """
+    stmts = parse_sql_text(sql)
+    graph = build_lineage(stmts, build_catalog(stmts))
+    targets = {e.target_column for e in graph.column_edges if e.target_table == "dws_agg"}
+    assert "pay_amount" not in targets
+    assert targets == {"user_id", "total", "dt"}
+
+    union3_sql = """
+    CREATE TABLE t1 (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    CREATE TABLE t2 (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    CREATE TABLE t3 (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    CREATE TABLE dst (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    INSERT INTO dst (a)
+    SELECT a FROM t1
+    UNION ALL
+    SELECT a FROM t2
+    UNION ALL
+    SELECT a FROM t3;
+    """
+    u_stmts = parse_sql_text(union3_sql)
+    u_graph = build_lineage(u_stmts, build_catalog(u_stmts))
+    sources = {e.source_table for e in u_graph.column_edges if e.target_table == "dst"}
+    assert sources == {"t1", "t2", "t3"}

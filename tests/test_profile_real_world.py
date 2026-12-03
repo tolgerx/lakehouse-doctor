@@ -85,6 +85,9 @@ def test_profile_diff_comparability_and_ai_json_budgets(tmp_path: Path, capsys) 
     """
     diff_tables = diff_profiles(p_orders, p_users)
     assert diff_tables.comparable is False
+    assert diff_tables.speedup_ratio is None
+    assert diff_tables.resolved_findings == []
+    assert diff_tables.new_findings == []
     assert any("No overlapping operators" in w for w in diff_tables.comparability_warnings)
     assert all(d.status in {"removed", "added"} for d in diff_tables.operator_diffs)
 

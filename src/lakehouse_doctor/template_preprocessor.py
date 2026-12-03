@@ -40,11 +40,10 @@ def _previous_code_context(out_parts: list[str]) -> str:
     return tail
 
 
-def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
-    """Sanitize scheduler & Jinja macros (`${var}`, `#{var}`, `{{ ds }}`, `{{ ref(...) }}`)
-    outside SQL string literals while preserving exact 1-based line counts.
+def preprocess_sql_templates_detailed(content: str) -> tuple[str, list[str], list[int]]:
+    """Sanitize scheduler & Jinja macros while tracking dropped conditional branch lines.
 
-    Returns `(sanitized_sql, sorted_unique_variables)`.
+    Returns `(sanitized_sql, sorted_unique_variables, sorted_dropped_branch_lines)`.
     """
     if (
         "$" not in content
@@ -53,12 +52,13 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
         and "{#" not in content
         and "#{" not in content
     ):
-        return content, []
+        return content, [], []
 
     n = len(content)
     i = 0
     out: list[str] = []
     vars_found: set[str] = set()
+    dropped_branch_lines: list[int] = []
 
     in_single = False
     in_double = False
@@ -82,7 +82,10 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
                         kw = tag_kw_m.group(1).lower()
                         if kw == "if":
                             if_stack.append(True)
-                        elif kw == "endif":
+                        elif kw in {"elif", "else"} and if_stack:
+                            if not any(if_stack[:-1]):
+                                dropped_branch_lines.append(content.count("\n", 0, i) + 1)
+                        elif kw == "endif" and if_stack:
                             if_stack.pop()
                     out.append(_preserve_newlines(raw, " "))
                     i = end + 2
@@ -214,6 +217,7 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
                         if_stack.append(False)
                     elif kw in {"elif", "else"} and if_stack:
                         if_stack[-1] = True
+                        dropped_branch_lines.append(content.count("\n", 0, i) + 1)
                     elif kw == "endif" and if_stack:
                         if_stack.pop()
                 out.append(_preserve_newlines(raw, " "))
@@ -285,7 +289,17 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
         if name:
             vars_found.add(name)
 
-    return "".join(out), sorted(vars_found)
+    return "".join(out), sorted(vars_found), sorted(set(dropped_branch_lines))
+
+
+def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
+    """Sanitize scheduler & Jinja macros (`${var}`, `#{var}`, `{{ ds }}`, `{{ ref(...) }}`)
+    outside SQL string literals while preserving exact 1-based line counts.
+
+    Returns `(sanitized_sql, sorted_unique_variables)`.
+    """
+    sanitized, vars_found, _ = preprocess_sql_templates_detailed(content)
+    return sanitized, vars_found
 
 
 # --- Engine-specific clause normalization (second-chance parsing pass) ---

@@ -266,34 +266,25 @@ def _resolve_scope_outputs(
             or getattr(scope, "union_scopes", None)
             or []
         )
-        left_cols = (
+        if not union_branches:
+            return []
+        branch_outputs = [
             _resolve_scope_outputs(
-                union_branches[0],
+                branch,
                 catalog,
                 virtual_columns,
                 default_catalog,
                 default_database,
             )
-            if union_branches
-            else []
-        )
-        right_cols = (
-            _resolve_scope_outputs(
-                union_branches[1],
-                catalog,
-                virtual_columns,
-                default_catalog,
-                default_database,
-            )
-            if len(union_branches) > 1
-            else []
-        )
+            for branch in union_branches
+        ]
         merged: list[_ProjectedCol] = []
-        for idx, (name, srcs, tx) in enumerate(left_cols):
+        for idx, (name, srcs, tx) in enumerate(branch_outputs[0]):
             combined = list(srcs)
-            if idx < len(right_cols):
-                for s in right_cols[idx][1]:
-                    _merge_source_ref(combined, s)
+            for extra_cols in branch_outputs[1:]:
+                if idx < len(extra_cols):
+                    for s in extra_cols[idx][1]:
+                        _merge_source_ref(combined, s)
             merged.append((name, combined, tx))
         return merged
 
@@ -583,7 +574,9 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                     if target_cols:
                         stop_pos = True
                     continue
-                if target_cols and not stop_pos and idx < len(target_cols):
+                if target_cols:
+                    if stop_pos or idx >= len(target_cols):
+                        break
                     cols.append(target_cols[idx])
                 else:
                     cols.append(out_name)
@@ -627,7 +620,13 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                     # Unknown `*` makes all subsequent positional offsets unreliable
                     break
                 continue
-            dest_col = target_cols[idx] if (target_cols and idx < len(target_cols)) else out_name
+            if target_cols:
+                if idx >= len(target_cols):
+                    # Stop before inventing non-existent target columns on positional overflow
+                    break
+                dest_col = target_cols[idx]
+            else:
+                dest_col = out_name
             for src_tbl, src_col, edge_type in srcs:
                 if src_tbl == target_table:
                     continue

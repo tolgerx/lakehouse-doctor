@@ -6,13 +6,16 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
+from sqlglot import exp
+
 from . import __version__
 from .cache import filter_with_baseline, load_baseline, write_baseline
-from .catalog import build_catalog
+from .catalog import build_catalog, parse_table_ddl
 from .config import CONFIG_FILENAME, DEFAULT_CONFIG_TEMPLATE, load_config
 from .dqc import generate_dqc
 from .formatters import (
@@ -29,7 +32,7 @@ from .formatters import (
 from .html_report import render_lineage_html
 from .lineage import AmbiguousTableError, analyze_impact, build_lineage, to_mermaid
 from .mcp_server import serve_stdio
-from .models import Severity
+from .models import ParsedStatement, Severity, format_table_ref
 from .online import (
     collect_missing_table_refs,
     explain_statements_online,
@@ -38,10 +41,16 @@ from .online import (
     parse_dsn,
     sanitize_dsn,
 )
-from .parser import discover_sql_files, parse_sql_files
+from .parser import _read_sql_text, discover_sql_files, parse_sql_files
 from .profile_analyzer import analyze_profile, diff_profiles
 from .profile_html import render_profile_html
 from .rules import finalize_diagnostics, run_audit_with_report
+
+_DDL_CHANGE_HINT_RE = re.compile(r"\b(?:CREATE|REPLACE|ALTER|DROP)\b", re.IGNORECASE)
+_ALTER_DROP_NAME_RE = re.compile(
+    r"^\s*(?:ALTER|DROP)\s+(?:MATERIALIZED\s+)?(?:TABLE|VIEW)\s+(?:IF\s+EXISTS\s+)?([`\w.$]+)",
+    re.IGNORECASE,
+)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -261,18 +270,30 @@ def _resolve_target_files(
             )
         git_root = Path(top_proc.stdout.strip()).resolve()
         diff_proc = subprocess.run(
-            ["git", "diff", "--name-only", "--diff-filter=ACMR", since_ref, "--", "*.sql"],
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=ACMR",
+                since_ref,
+                "--",
+                "*.sql",
+            ],
             cwd=git_root,
             capture_output=True,
             text=True,
+            encoding="utf-8",
             check=False,
         )
         if diff_proc.returncode != 0:
             raise RuntimeError(
                 f"`git diff` failed for ref `{since_ref}`: {diff_proc.stderr.strip()}"
             )
-        for line in diff_proc.stdout.splitlines():
-            rel_git = line.strip()
+        for entry in diff_proc.stdout.split("\0"):
+            rel_git = entry.strip()
             if not rel_git:
                 continue
             abs_file = (git_root / rel_git).resolve()
@@ -282,6 +303,73 @@ def _resolve_target_files(
                 continue
 
     return selected
+
+
+def _target_files_contain_ddl(
+    files: list[Path],
+    target_path: str | Path,
+    target_files: set[str],
+) -> bool:
+    tpath = Path(target_path)
+    root = tpath.parent if tpath.is_file() else tpath
+    for fp in files:
+        try:
+            rel = fp.relative_to(root).as_posix()
+        except ValueError:
+            rel = fp.as_posix()
+        if rel in target_files and _DDL_CHANGE_HINT_RE.search(_read_sql_text(fp)):
+            return True
+    return False
+
+
+def _expand_ddl_impact_targets(
+    statements: list[ParsedStatement],
+    target_files: set[str],
+) -> set[str] | None:
+    """Expand incremental `target_files` to include downstream files referencing modified DDLs."""
+    modified_names: set[str] = set()
+    for stmt in statements:
+        if stmt.file_path not in target_files:
+            continue
+        schema = parse_table_ddl(stmt)
+        if schema is not None:
+            modified_names.add(schema.name.lower())
+            modified_names.add(schema.full_name.lower())
+            if schema.database:
+                modified_names.add(f"{schema.database}.{schema.name}".lower())
+            continue
+        m_ad = _ALTER_DROP_NAME_RE.match(stmt.sanitized_sql or stmt.sql)
+        if m_ad:
+            parts = [p.strip("`\"' ").lower() for p in m_ad.group(1).split(".") if p.strip("`\"' ")]
+            if parts:
+                modified_names.add(parts[-1])
+                modified_names.add(".".join(parts))
+            continue
+        if isinstance(stmt.expression, (exp.Create, exp.Drop)):
+            target_node = stmt.expression.this
+            if isinstance(target_node, exp.Schema):
+                target_node = target_node.this
+            if isinstance(target_node, exp.Table) and target_node.name:
+                modified_names.add(target_node.name.lower())
+                modified_names.add(format_table_ref(target_node).lower())
+
+    if not modified_names:
+        return None
+
+    expanded = set(target_files)
+    for stmt in statements:
+        if stmt.file_path in expanded:
+            continue
+        for tbl in stmt.get_ast_index().tables:
+            if not tbl.name:
+                continue
+            if (
+                tbl.name.lower() in modified_names
+                or format_table_ref(tbl).lower() in modified_names
+            ):
+                expanded.add(stmt.file_path)
+                break
+    return expanded
 
 
 def _write_output(text: str, output_path: str | None) -> None:
@@ -389,23 +477,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
+    has_ddl_change = False
     try:
         files = discover_sql_files(args.path, exclude_patterns=config.audit.exclude)
         if not files:
             print(f"Error: no .sql files found under '{args.path}'", file=sys.stderr)
             return 2
+        if target_files is not None:
+            has_ddl_change = _target_files_contain_ddl(files, args.path, target_files)
         statements = parse_sql_files(
             args.path,
             dialect=effective_dialect,
             exclude_patterns=config.audit.exclude,
             jobs=getattr(args, "jobs", None),
-            ddl_only_except=target_files,
+            ddl_only_except=None if has_ddl_change else target_files,
         )
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     catalog = build_catalog(statements)
+    if target_files is not None and has_ddl_change:
+        target_files = _expand_ddl_impact_targets(statements, target_files)
     dsn = getattr(args, "dsn", None) or os.environ.get("LH_DOCTOR_DSN")
     if dsn:
         try:

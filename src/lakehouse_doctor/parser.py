@@ -22,7 +22,7 @@ from .sql_scanner import (
     split_sql_statements,
 )
 from .suppressions import parse_suppressions, strip_non_hint_comments
-from .template_preprocessor import normalize_engine_syntax, preprocess_sql_templates
+from .template_preprocessor import normalize_engine_syntax, preprocess_sql_templates_detailed
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
@@ -176,6 +176,7 @@ def parse_statement(
     used_templates: bool | None = None,
     default_catalog: str | None = None,
     default_database: str | None = None,
+    dropped_template_branch_lines: tuple[int, ...] = (),
 ) -> ParsedStatement:
     """Parse a single SQL statement with dialect fallback.
 
@@ -187,14 +188,15 @@ def parse_statement(
 
     if pre_sanitized is not None:
         sanitized_sql = pre_sanitized
+        branch_lines = dropped_template_branch_lines
         has_tmpl = (
-            used_templates
-            if used_templates is not None
-            else bool(_TMPL_TOKEN_RE.search(sql))
+            (used_templates if used_templates is not None else bool(_TMPL_TOKEN_RE.search(sql)))
+            or bool(branch_lines)
         )
     else:
-        sanitized_sql, tmpl_hits = preprocess_sql_templates(sql)
-        has_tmpl = bool(tmpl_hits)
+        sanitized_sql, tmpl_hits, dropped = preprocess_sql_templates_detailed(sql)
+        branch_lines = tuple(start_line + ln - 1 for ln in dropped)
+        has_tmpl = bool(tmpl_hits or branch_lines)
 
     stripped_sql = strip_non_hint_comments(sanitized_sql)
     stored_sanitized = sql if stripped_sql == sql else stripped_sql
@@ -215,6 +217,7 @@ def parse_statement(
             sanitized_sql=stored_sanitized,
             default_catalog=default_catalog,
             default_database=default_database,
+            dropped_template_branch_lines=branch_lines,
         )
 
     expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
@@ -246,6 +249,7 @@ def parse_statement(
         sanitized_sql=stored_sanitized,
         default_catalog=default_catalog,
         default_database=default_database,
+        dropped_template_branch_lines=branch_lines,
     )
 
 
@@ -256,7 +260,7 @@ def parse_sql_text(
 ) -> list[ParsedStatement]:
     """Parse raw SQL text into `ParsedStatement` objects (templates processed before splitting)."""
     supp = parse_suppressions(content)
-    sanitized_content, _ = preprocess_sql_templates(content)
+    sanitized_content, _, dropped_lines = preprocess_sql_templates_detailed(content)
     san_spans = split_statements(sanitized_content)
     orig_lines = content.splitlines()
 
@@ -266,11 +270,24 @@ def parse_sql_text(
         if e_line != s_line:
             line_touch_counts[e_line] = line_touch_counts.get(e_line, 0) + 1
 
+    span_dropped: list[list[int]] = [[] for _ in san_spans]
+    for ln in dropped_lines:
+        target_idx = -1
+        for idx, (_, s_line, e_line) in enumerate(san_spans):
+            if s_line <= ln <= e_line:
+                target_idx = idx
+                break
+        if target_idx == -1 and san_spans:
+            preceding = [idx for idx, (_, s_line, _) in enumerate(san_spans) if s_line <= ln]
+            target_idx = preceding[-1] if preceding else 0
+        if target_idx != -1:
+            span_dropped[target_idx].append(ln)
+
     parsed: list[ParsedStatement] = []
     cur_catalog: str | None = None
     cur_database: str | None = None
 
-    for san_sql, start_line, end_line in san_spans:
+    for idx, (san_sql, start_line, end_line) in enumerate(san_spans):
         clean_single = strip_non_hint_comments(san_sql).strip()
         m_cat = _USE_CATALOG_RE.match(clean_single)
         if m_cat:
@@ -297,6 +314,7 @@ def parse_sql_text(
         else:
             raw_sql = san_sql
 
+        stmt_dropped = tuple(span_dropped[idx])
         stmt = parse_statement(
             raw_sql,
             file_path=file_path,
@@ -304,9 +322,10 @@ def parse_sql_text(
             end_line=end_line,
             dialect=dialect,
             pre_sanitized=san_sql,
-            used_templates=bool(_TMPL_TOKEN_RE.search(raw_sql)),
+            used_templates=bool(_TMPL_TOKEN_RE.search(raw_sql)) or bool(stmt_dropped),
             default_catalog=cur_catalog,
             default_database=cur_database,
+            dropped_template_branch_lines=stmt_dropped,
         )
         stmt.suppressions = supp
         parsed.append(stmt)

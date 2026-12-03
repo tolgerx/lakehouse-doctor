@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -61,18 +61,18 @@ def diagnostic_fingerprint(diag: Diagnostic) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def load_baseline(path: Path) -> set[str]:
-    """Load baseline diagnostic fingerprints from JSON file."""
+def load_baseline(path: Path) -> Counter[str]:
+    """Load baseline diagnostic fingerprint multiset from JSON file."""
     data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     fps = data.get("fingerprints")
     if not isinstance(fps, list):
         raise ValueError(f"Invalid baseline file format: '{path}'")
-    return {str(item) for item in fps}
+    return Counter(str(item) for item in fps)
 
 
 def write_baseline(path: Path, diagnostics: list[Diagnostic]) -> None:
     """Write baseline diagnostic fingerprints deterministically to `path`."""
-    fps = sorted({diagnostic_fingerprint(d) for d in diagnostics})
+    fps = sorted(diagnostic_fingerprint(d) for d in diagnostics)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "version": 1,
@@ -84,13 +84,16 @@ def write_baseline(path: Path, diagnostics: list[Diagnostic]) -> None:
 
 def filter_with_baseline(
     diagnostics: list[Diagnostic],
-    baseline: set[str],
+    baseline: Counter[str] | set[str],
 ) -> tuple[list[Diagnostic], int]:
-    """Filter out diagnostics matching `baseline`, returning `(remaining, filtered_count)`."""
+    """Filter out diagnostics matching `baseline` by multiset count, returning `(remaining, filtered_count)`."""
+    budget: Counter[str] = Counter(baseline)
     remaining: list[Diagnostic] = []
     filtered_count = 0
     for diag in diagnostics:
-        if diagnostic_fingerprint(diag) in baseline:
+        fp = diagnostic_fingerprint(diag)
+        if budget[fp] > 0:
+            budget[fp] -= 1
             filtered_count += 1
         else:
             remaining.append(diag)

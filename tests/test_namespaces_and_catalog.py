@@ -213,3 +213,26 @@ def test_online_merge_selective_fetch_and_template_explain_guard() -> None:
     )
     assert len(explain_conn.executed) == 1
     assert "dim.users" in explain_conn.executed[0]
+
+
+def test_use_catalog_and_use_db_do_not_trigger_missing_tables() -> None:
+    from lakehouse_doctor.rules import run_audit_with_report
+
+    sql = """
+    USE CATALOG mycat;
+    USE mydb;
+    CREATE TABLE t1 (
+        id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(id) COMMENT 't1'
+    PARTITION BY RANGE(dt) ()
+    DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+    SELECT id FROM t1 WHERE dt = '2026-12-01';
+    """
+    stmts = parse_sql_text(sql)
+    cat = build_catalog(stmts)
+    diags, cov = run_audit_with_report(stmts, cat, file_count=1)
+    assert diags == []
+    assert cov.missing_tables == []
+    assert cov.complete is True

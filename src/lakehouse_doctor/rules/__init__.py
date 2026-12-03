@@ -57,7 +57,12 @@ def _collect_table_resolution_gaps(
     missing_tables: set[str],
     ambiguous_tables: set[str],
 ) -> None:
-    if stmt.expression is None or parse_table_ddl(stmt) is not None or is_create_table_statement(stmt):
+    if (
+        stmt.expression is None
+        or isinstance(stmt.expression, exp.Use)
+        or parse_table_ddl(stmt) is not None
+        or is_create_table_statement(stmt)
+    ):
         return
 
     skip_nodes: set[int] = set()
@@ -135,6 +140,15 @@ def run_audit_with_report(
             parsed_clean += 1
 
         _collect_table_resolution_gaps(stmt, catalog, missing_tables, ambiguous_tables)
+        for branch_line in stmt.dropped_template_branch_lines:
+            indeterminate_checks.append(
+                {
+                    "rule_id": "TEMPLATE",
+                    "file_path": stmt.file_path,
+                    "line": branch_line,
+                    "reason": "Skipped Jinja conditional branch (`elif`/`else`) was not statically audited; verify rendered SQL.",
+                }
+            )
         lh202_diags, lh202_indet = analyze_missing_partition_filters(stmt, catalog)
         indeterminate_checks.extend(lh202_indet)
 

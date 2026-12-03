@@ -384,6 +384,7 @@ class ParsedStatement:
     sanitized_sql: str = ""
     default_catalog: str | None = None
     default_database: str | None = None
+    dropped_template_branch_lines: tuple[int, ...] = ()
     _ast_index: StatementAstIndex | None = field(default=None, repr=False, compare=False)
 
     def get_ast_index(self) -> StatementAstIndex:

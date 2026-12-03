@@ -923,7 +923,7 @@ def diff_profiles(
     if b_sql and a_sql and b_sql != a_sql:
         warnings.append("SQL statements in baseline and tuned profiles differ; verify queries are comparable.")
 
-    if not before_rep.operators or not after_rep.operators:
+    if not comparable:
         speedup = None
         resolved: list[ProfileFinding] = []
         new: list[ProfileFinding] = []
