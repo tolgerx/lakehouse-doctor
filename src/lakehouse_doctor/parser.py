@@ -209,8 +209,8 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
                         edits.append((bound_start, bound_start + 1, "LESS THAN ("))
                         edits.append((upper_end + close.end(), upper_end + close.end() + 1, ")"))
             elif values[1] and sql[bound_start] == "(":
-                _, end, bound_closed = extract_balanced_parens_checked(sql, bound_start)
-                props = _DDL_PARTITION_PROPERTIES_RE.match(sql, end + 1) if bound_closed else None
+                _, bound_end, bound_closed = extract_balanced_parens_checked(sql, bound_start)
+                props = _DDL_PARTITION_PROPERTIES_RE.match(sql, bound_end + 1) if bound_closed else None
                 if props is not None:
                     edits.append((props.start(), props.end(), re.sub(r"[^\n]", " ", props[0])))
 
@@ -221,7 +221,7 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
 
 def _table_schema_error(schema: exp.Schema, *, has_query: bool) -> str | None:
     for data_type in schema.find_all(exp.DataType):
-        if data_type.this == exp.DType.USERDEFINED:
+        if data_type.this == exp.DataType.Type.USERDEFINED:
             type_sql = data_type.sql()
             base = type_sql.split("(", 1)[0].upper()
             if base not in _ENGINE_COLUMN_TYPES and normalize_type_family(type_sql) == "UNKNOWN":

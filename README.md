@@ -18,7 +18,7 @@
 ## 核心能力
 
 1. **为 Coding Agent 设计的只读取证接口（`mcp` + `skills/` + `ai-json`）**
-   - 一条命令启动零重依赖 stdio MCP Server（`uvx lakehouse-doctor mcp`），内置 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles` 与 `rules/catalog` resource，支持工具 `annotations`、`-32700` 畸形帧容错与常驻项目缓存。工具结果按协商的协议版本返回，`2025-06-18` 使用 `structuredContent`，早期版本使用文本 JSON。
+   - 一条命令启动零重依赖 stdio MCP Server（`uvx lakehouse-doctor mcp`），内置 `audit_sql`、`inspect_catalog`、`trace_impact`、`analyze_profile`、`compare_profiles` 与 `rules/catalog` resource，支持工具 `annotations`、`-32700` 畸形帧容错与常驻项目缓存。工具结果始终返回文本 JSON，并在协商 `2025-06-18` 协议时附带 `structuredContent`。
    - `--format ai-json` 带硬字符预算裁剪（单份 Profile、Diff 与审计通用），避免几万行 Profile 把上下文窗口打爆；配套 4 套领域 [`skills/`](skills) 与 [`.claude/commands/`](.claude/commands) 引导 Agent 按“查证 → 改 SQL → 复审”闭环工作。
    - **防幻觉 `coverage` 契约**：缺失表、歧义表、降级解析、动态模板谓词或被丢弃的 Jinja `{% elif / else %}` 分支均会显式标出 `complete = false`，防止 Agent 把“没扫全”误判成“已通过”。
 2. **Query Profile 离线诊断与对比（`profile`）**

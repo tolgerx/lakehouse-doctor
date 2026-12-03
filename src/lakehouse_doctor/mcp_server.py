@@ -438,16 +438,17 @@ class LakehouseMcpServer:
             compact = bool(arguments.get("compact", True))
             try:
                 payload = self._dispatch_tool(tool_name, arguments)
-                result: dict[str, Any] = {"content": [], "isError": False}
+                serialized = (
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    if compact
+                    else json.dumps(payload, indent=2, ensure_ascii=False)
+                )
+                result: dict[str, Any] = {
+                    "content": [{"type": "text", "text": serialized}],
+                    "isError": False,
+                }
                 if self._protocol_version >= "2025-06-18":
                     result["structuredContent"] = payload
-                else:
-                    serialized = (
-                        json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-                        if compact
-                        else json.dumps(payload, indent=2, ensure_ascii=False)
-                    )
-                    result["content"].append({"type": "text", "text": serialized})
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

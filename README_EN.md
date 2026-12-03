@@ -18,7 +18,7 @@ Lets both engineers and AI Coding Agents (Cursor / Claude Code / Codex) run sche
 ## Core Capabilities
 
 1. **Agent-Native Read-Only Evidence Interface (`mcp` + `skills/` + `ai-json`)**
-   - Launch a dependency-light stdio MCP server in one command (`uvx lakehouse-doctor mcp`). It exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and the `rules/catalog` resource, with tool `annotations`, `-32700` malformed-frame resilience, and a resident project cache. Tool results use `structuredContent` with protocol `2025-06-18` and text JSON with earlier versions.
+   - Launch a dependency-light stdio MCP server in one command (`uvx lakehouse-doctor mcp`). It exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and the `rules/catalog` resource, with tool `annotations`, `-32700` malformed-frame resilience, and a resident project cache. Tool results always return text JSON and attach `structuredContent` when `2025-06-18` is negotiated.
    - Budgeted `--format ai-json` compaction keeps 50k-line profiles within strict character limits; paired with 4 domain [`skills/`](skills) and [`.claude/commands/`](.claude/commands) for a "verify -> edit -> re-check" workflow.
    - **Anti-hallucination `coverage` contract**: missing/ambiguous tables, fallback parsing, dynamic template predicates, and dropped Jinja `{% elif / else %}` branches explicitly mark `coverage.complete = false` so Agents never confuse partial scans with a clean pass.
 2. **Offline Query Profile Triage & Honest Diffs (`profile`)**

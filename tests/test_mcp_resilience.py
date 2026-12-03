@@ -97,7 +97,8 @@ def test_mcp_tool_annotations_structured_content_and_resident_cache(monkeypatch,
         }
     )
     assert r1["result"]["structuredContent"]["coverage"]["complete"] is True
-    assert r1["result"]["content"] == []
+    assert r1["result"]["content"][0]["type"] == "text"
+    assert json.loads(r1["result"]["content"][0]["text"])["coverage"]["complete"] is True
     r2 = server.handle_message(
         {
             "jsonrpc": "2.0",
