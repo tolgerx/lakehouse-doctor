@@ -385,6 +385,7 @@ class ParsedStatement:
     default_catalog: str | None = None
     default_database: str | None = None
     dropped_template_branch_lines: tuple[int, ...] = ()
+    is_branch_variant: bool = False
     _ast_index: StatementAstIndex | None = field(default=None, repr=False, compare=False)
 
     def get_ast_index(self) -> StatementAstIndex:
@@ -598,6 +599,7 @@ class LineageGraph:
     column_edges: list[ColumnEdge] = field(default_factory=list)
     catalog: Catalog = field(default_factory=Catalog)
     views: list[str] = field(default_factory=list)
+    warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         view_set = set(self.views)
@@ -622,6 +624,7 @@ class LineageGraph:
             "nodes": nodes,
             "table_edges": [e.to_dict() for e in self.table_edges],
             "column_edges": [e.to_dict() for e in self.column_edges],
+            "warnings": self.warnings,
         }
 
 

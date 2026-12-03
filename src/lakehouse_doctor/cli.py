@@ -40,6 +40,7 @@ from .online import (
     merge_catalogs,
     parse_dsn,
     sanitize_dsn,
+    verify_online_connection,
 )
 from .parser import _read_sql_text, discover_sql_files, parse_sql_files
 from .profile_analyzer import analyze_profile, diff_profiles
@@ -120,6 +121,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Parallel worker processes for parsing uncached SQL files (default: auto)",
+    )
+    p_audit.add_argument(
+        "--strict-coverage",
+        action="store_true",
+        help="Exit non-zero (1) whenever audit coverage is incomplete (`coverage.complete == false`)",
     )
 
     # catalog
@@ -511,6 +517,12 @@ def main(argv: list[str] | None = None) -> int:
                 if missing_refs:
                     online_catalog = fetch_online_catalog(dsn, tables=missing_refs)
                     catalog = merge_catalogs(catalog, online_catalog)
+                else:
+                    verify_online_connection(dsn)
+                    print(
+                        f"Note: verified FE connection ({sanitize_dsn(dsn)}); 0 missing tables needed catalog backfill.",
+                        file=sys.stderr,
+                    )
         except Exception as exc:
             print(f"Error fetching online catalog ({sanitize_dsn(dsn)}): {exc}", file=sys.stderr)
             return 2
@@ -598,9 +610,12 @@ def main(argv: list[str] | None = None) -> int:
 
         has_critical = any(d.severity == Severity.CRITICAL for d in diagnostics)
         has_warning = any(d.severity == Severity.WARNING for d in diagnostics)
+        effective_strict = getattr(args, "strict_coverage", False) or config.audit.strict_coverage
         if effective_fail_on == "critical" and has_critical:
             return 1
         if effective_fail_on == "warning" and (has_critical or has_warning):
+            return 1
+        if effective_strict and not coverage.complete:
             return 1
         return 0
 

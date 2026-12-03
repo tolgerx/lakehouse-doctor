@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from typing import Any
 
 from .sql_scanner import extract_balanced_parens_checked, iter_sql_segments
 
@@ -300,6 +302,201 @@ def preprocess_sql_templates(content: str) -> tuple[str, list[str]]:
     """
     sanitized, vars_found, _ = preprocess_sql_templates_detailed(content)
     return sanitized, vars_found
+
+
+_JINJA_TAG_RE = re.compile(r"\{%-?\s*(.*?)\s*-?%\}", re.DOTALL)
+_JINJA_CTRL_KW_RE = re.compile(r"^(if|elif|else|endif|for|macro|call)\b", re.IGNORECASE)
+
+
+@dataclass(slots=True)
+class _JinjaCondBlock:
+    branches: list[list[Any]]
+    has_else: bool
+    start_line: int
+    raw_newlines: int
+
+
+def _count_node_newlines(nodes: list[Any]) -> int:
+    total = 0
+    for node in nodes:
+        if isinstance(node, str):
+            total += node.count("\n")
+        else:
+            total += node.raw_newlines
+    return total
+
+
+def expand_jinja_branches(content: str, max_variants: int = 16) -> tuple[list[str], list[int]]:
+    """Expand Jinja `{% if / elif / else / endif %}` blocks into all branch SQL variants.
+
+    Preserves exact 1-based line numbers in every variant by replacing unselected branches
+    with identical newline counts, ignores `{% ... %}` inside SQL strings/comments, and
+    returns `(variants, indeterminate_lines)` where unsupported constructs (`for`/`macro`/`call`)
+    or variant truncation (> `max_variants`) populate `indeterminate_lines`.
+    """
+    if "{%" not in content:
+        return [content], []
+
+    indeterminate_lines: list[int] = []
+    root_nodes: list[Any] = []
+    # Stack entries: (branches_list_of_node_lists, current_branch_nodes, has_else, start_line, raw_start_offset)
+    frame_stack: list[tuple[list[list[Any]], bool, int]] = []
+    # Also track node_list stack: root_nodes is bottom; each open frame's current branch is top
+    cur_list: list[Any] = root_nodes
+    branch_target_stack: list[list[Any]] = [root_nodes]
+
+    for kind, seg_start, seg_end in iter_sql_segments(content):
+        if kind != "code":
+            cur_list.append(content[seg_start:seg_end])
+            continue
+
+        pos = seg_start
+        while pos < seg_end:
+            m = _JINJA_TAG_RE.search(content, pos, seg_end)
+            if m is None:
+                if pos < seg_end:
+                    cur_list.append(content[pos:seg_end])
+                break
+
+            if m.start() > pos:
+                cur_list.append(content[pos : m.start()])
+
+            raw_tag = m.group(0)
+            inner = m.group(1).strip()
+            kw_m = _JINJA_CTRL_KW_RE.match(inner)
+            tag_line = content.count("\n", 0, m.start()) + 1
+            tag_nl = "\n" * raw_tag.count("\n")
+
+            if not kw_m:
+                cur_list.append(" " + tag_nl)
+                pos = m.end()
+                continue
+
+            kw = kw_m.group(1).lower()
+            if kw == "if":
+                cur_list.append(" " + tag_nl)
+                first_branch: list[Any] = []
+                frame_stack.append(([first_branch], False, tag_line))
+                branch_target_stack.append(first_branch)
+                cur_list = first_branch
+            elif kw == "elif":
+                if frame_stack:
+                    branches, has_else, st_line = frame_stack[-1]
+                    branches[-1].append(" " + tag_nl)
+                    if not has_else:
+                        next_br: list[Any] = []
+                        branches.append(next_br)
+                        branch_target_stack[-1] = next_br
+                        cur_list = next_br
+                    else:
+                        indeterminate_lines.append(tag_line)
+                else:
+                    indeterminate_lines.append(tag_line)
+                    cur_list.append(" " + tag_nl)
+            elif kw == "else":
+                if frame_stack:
+                    branches, _, st_line = frame_stack[-1]
+                    branches[-1].append(" " + tag_nl)
+                    else_br: list[Any] = []
+                    branches.append(else_br)
+                    frame_stack[-1] = (branches, True, st_line)
+                    branch_target_stack[-1] = else_br
+                    cur_list = else_br
+                else:
+                    indeterminate_lines.append(tag_line)
+                    cur_list.append(" " + tag_nl)
+            elif kw == "endif":
+                if frame_stack:
+                    branches, has_else, st_line = frame_stack.pop()
+                    branch_target_stack.pop()
+                    cur_list = branch_target_stack[-1]
+                    branches[-1].append(" " + tag_nl)
+                    # Total newlines inside block = max/sum across serialized branches:
+                    # Wait! In linear source order, total newlines across ALL branches = sum of branch newlines!
+                    # Let's pad unselected branches cleanly per-branch during rendering below.
+                    cur_list.append(
+                        _JinjaCondBlock(
+                            branches=branches,
+                            has_else=has_else,
+                            start_line=st_line,
+                            raw_newlines=sum(_count_node_newlines(b) for b in branches),
+                        )
+                    )
+                else:
+                    indeterminate_lines.append(tag_line)
+                    cur_list.append(" " + tag_nl)
+            else:  # for / macro / call
+                indeterminate_lines.append(tag_line)
+                cur_list.append(" " + tag_nl)
+
+            pos = m.end()
+
+    # Unclosed {% if %} fallback
+    if frame_stack:
+        while frame_stack:
+            branches, has_else, st_line = frame_stack.pop()
+            branch_target_stack.pop()
+            cur_list = branch_target_stack[-1]
+            indeterminate_lines.append(st_line)
+            cur_list.append(
+                _JinjaCondBlock(
+                    branches=branches,
+                    has_else=has_else,
+                    start_line=st_line,
+                    raw_newlines=sum(_count_node_newlines(b) for b in branches),
+                )
+            )
+
+    # IMPORTANT: Preserve exact 1-based line numbers when selecting branch k among [b0, b1, ...]:
+    # prefix before b_k must emit newlines of b0..b_{k-1}, and suffix after b_k must emit newlines of b_{k+1}..b_{n-1}!
+    def _render_block_variants(nodes: list[Any]) -> list[str]:
+        variants = [""]
+        for node in nodes:
+            if isinstance(node, str):
+                variants = [v + node for v in variants]
+                continue
+            assert isinstance(node, _JinjaCondBlock)
+            option_strs: list[str] = []
+            seen_opts: set[str] = set()
+            all_br = node.branches
+            br_nl_counts = [_count_node_newlines(b) for b in all_br]
+
+            for idx_b, br_nodes in enumerate(all_br):
+                prefix_blank = "\n" * sum(br_nl_counts[:idx_b])
+                suffix_blank = "\n" * sum(br_nl_counts[idx_b + 1 :])
+                expanded_inner = _render_block_variants(br_nodes)
+                for inner_s in expanded_inner:
+                    full_opt = f"{prefix_blank}{inner_s}{suffix_blank}"
+                    if not full_opt.strip():
+                        full_opt = (" " + ("\n" * sum(br_nl_counts)))
+                    if full_opt not in seen_opts:
+                        seen_opts.add(full_opt)
+                        option_strs.append(full_opt)
+
+            if not node.has_else:
+                skip_opt = " " + ("\n" * sum(br_nl_counts))
+                if skip_opt not in seen_opts:
+                    seen_opts.add(skip_opt)
+                    option_strs.append(skip_opt)
+
+            if len(variants) * len(option_strs) <= max_variants:
+                variants = [v + opt for v in variants for opt in option_strs]
+            else:
+                indeterminate_lines.append(node.start_line)
+                capped: list[str] = []
+                for opt in option_strs:
+                    if len(capped) >= max_variants:
+                        break
+                    capped.append(variants[0] + opt)
+                for v in variants[1:]:
+                    if len(capped) >= max_variants:
+                        break
+                    capped.append(v + option_strs[0])
+                variants = capped
+        return variants
+
+    variants = _render_block_variants(root_nodes)
+    return variants, sorted(set(indeterminate_lines))
 
 
 # --- Engine-specific clause normalization (second-chance parsing pass) ---

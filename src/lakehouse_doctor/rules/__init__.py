@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp
 
@@ -127,30 +127,42 @@ def run_audit_with_report(
         if target_files is not None
         else statements
     )
+    primary_count = sum(1 for s in audited_stmts if not s.is_branch_variant) or len(audited_stmts)
+    seen_diag_keys: set[tuple[str, str, int, str]] = set()
+    seen_indet_keys: set[tuple[Any, ...]] = set()
 
     for stmt in audited_stmts:
-        if stmt.used_template_preprocessing:
+        is_primary = not stmt.is_branch_variant
+        if is_primary and stmt.used_template_preprocessing:
             templated_statements += 1
 
-        if parse_checker.check(stmt, catalog, config):
+        has_parse_err = bool(parse_checker.check(stmt, catalog, config))
+        if has_parse_err:
             parse_errors += 1
         elif stmt.used_syntax_normalization:
             parsed_normalized += 1
-        else:
+        elif is_primary:
             parsed_clean += 1
 
         _collect_table_resolution_gaps(stmt, catalog, missing_tables, ambiguous_tables)
         for branch_line in stmt.dropped_template_branch_lines:
-            indeterminate_checks.append(
-                {
-                    "rule_id": "TEMPLATE",
-                    "file_path": stmt.file_path,
-                    "line": branch_line,
-                    "reason": "Skipped Jinja conditional branch (`elif`/`else`) was not statically audited; verify rendered SQL.",
-                }
-            )
+            item = {
+                "rule_id": "TEMPLATE",
+                "file_path": stmt.file_path,
+                "line": branch_line,
+                "reason": "Dynamic Jinja control flow (`for`/`macro` or >16 branch combinations) could not be statically expanded; verify rendered SQL.",
+            }
+            ik = (item["rule_id"], item["file_path"], item["line"], item["reason"])
+            if ik not in seen_indet_keys:
+                seen_indet_keys.add(ik)
+                indeterminate_checks.append(item)
+
         lh202_diags, lh202_indet = analyze_missing_partition_filters(stmt, catalog)
-        indeterminate_checks.extend(lh202_indet)
+        for ind in lh202_indet:
+            ik = (ind.get("rule_id"), ind.get("file_path"), ind.get("line"), ind.get("table"))
+            if ik not in seen_indet_keys:
+                seen_indet_keys.add(ik)
+                indeterminate_checks.append(ind)
 
         stmt_diags: list[Diagnostic] = []
         for rule in active_rules:
@@ -164,6 +176,8 @@ def run_audit_with_report(
                 if stmt.suppressions.is_suppressed(
                     d.rule_id, d.line, stmt.start_line, stmt.end_line
                 ):
+                    if not is_primary:
+                        continue
                     reason = stmt.suppressions.get_reason(
                         d.rule_id, d.line, stmt.start_line, stmt.end_line
                     )
@@ -184,11 +198,15 @@ def run_audit_with_report(
                 else:
                     kept.append(d)
             stmt_diags = kept
-        diagnostics.extend(stmt_diags)
+        for d in stmt_diags:
+            dk = (d.rule_id, d.file_path, d.line, d.message)
+            if dk not in seen_diag_keys:
+                seen_diag_keys.add(dk)
+                diagnostics.append(d)
 
     coverage = AuditCoverage(
         files_scanned=file_count or len({s.file_path for s in audited_stmts}),
-        statements_total=len(audited_stmts),
+        statements_total=primary_count,
         parsed_clean=parsed_clean,
         parsed_normalized=parsed_normalized,
         templated_statements=templated_statements,

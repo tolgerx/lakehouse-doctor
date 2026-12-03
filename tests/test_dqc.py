@@ -30,6 +30,22 @@ def test_catalog_key_columns_and_dqc_suite() -> None:
     assert len(dwd_suite.checks) == 6
 
     sql_text = dwd_suite.to_sql()
-    assert "COUNT(*) - COUNT(DISTINCT CONCAT_WS('#', order_id, dt))" in sql_text
+    assert "GROUP BY order_id, dt" in sql_text
+    assert "HAVING COUNT(*) > 1" in sql_text
+    assert "CONCAT_WS" not in sql_text
     assert "pay_amount < 0" in sql_text
+    assert "ABS(tgt.cnt - src.cnt) / CAST(src.cnt AS DOUBLE) > 0.05" in sql_text
     assert "FROM (SELECT COUNT(*) AS cnt FROM dwd_order_detail WHERE dt = '${biz_date}') tgt" in sql_text
+
+    # Token-boundary check: `discount` must NOT be mistaken for `cnt`
+    from lakehouse_doctor.parser import parse_sql_text
+
+    disc_stmts = parse_sql_text(
+        "CREATE TABLE dwd_sales (id BIGINT, discount DECIMAL(10, 2), order_cnt BIGINT) "
+        "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 4;"
+    )
+    disc_cat = build_catalog(disc_stmts)
+    disc_suite = generate_dqc(disc_cat, build_lineage(disc_stmts, disc_cat))
+    non_neg = next(c for c in disc_suite.checks if c.category == "non_negative")
+    assert "order_cnt < 0" in non_neg.sql
+    assert "discount < 0" not in non_neg.sql

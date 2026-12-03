@@ -230,3 +230,18 @@ def test_explain_statements_online_and_cli_guard(tmp_path, capsys) -> None:
     f.write_text("SELECT 1;", encoding="utf-8")
     assert main(["audit", str(f), "--explain"]) == 2
     assert "--dsn" in capsys.readouterr().err
+
+    # CLI --dsn with 0 missing tables still verifies FE connectivity (unreachable FE -> exit 2, password redacted)
+    assert main(["audit", str(f), "--dsn", "mysql://ro:top_secret_pw@127.0.0.1:1/db"]) == 2
+    err_unreach = capsys.readouterr().err
+    assert "top_secret_pw" not in err_unreach
+
+    from lakehouse_doctor.online import verify_online_connection
+
+    probe_conn = _ExplainFakeConnection()
+    verify_online_connection(
+        "mysql://ro:pwd@127.0.0.1:9030/db",
+        connection_factory=lambda **kwargs: probe_conn,
+    )
+    assert probe_conn.closed
+    assert probe_conn.executed == ["SELECT 1"]

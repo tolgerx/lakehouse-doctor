@@ -157,4 +157,4 @@ def test_audit_scorecard_computation_and_outputs() -> None:
     assert payload["summary"]["scorecard"] == sc
 
     txt = format_audit_text(diags, 1, 2)
-    assert "Health Score: 59/100 (Grade D)" in txt
+    assert "Health Score: 59/100 (Grade D) - heuristic summary" in txt

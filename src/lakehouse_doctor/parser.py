@@ -9,6 +9,7 @@ import pickle
 import re
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 import sqlglot
 from sqlglot import exp
@@ -22,7 +23,11 @@ from .sql_scanner import (
     split_sql_statements,
 )
 from .suppressions import parse_suppressions, strip_non_hint_comments
-from .template_preprocessor import normalize_engine_syntax, preprocess_sql_templates_detailed
+from .template_preprocessor import (
+    expand_jinja_branches,
+    normalize_engine_syntax,
+    preprocess_sql_templates_detailed,
+)
 
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
@@ -253,16 +258,20 @@ def parse_statement(
     )
 
 
-def parse_sql_text(
-    content: str,
-    file_path: str = "<memory>",
-    dialect: str = "auto",
+def _parse_variant_statements(
+    variant_content: str,
+    orig_lines: list[str],
+    file_path: str,
+    dialect: str,
+    supp: Any,
+    indeterminate_lines: list[int],
+    is_branch_variant: bool,
+    force_templated: bool,
+    seen_spans: set[tuple[str, int, int]],
 ) -> list[ParsedStatement]:
-    """Parse raw SQL text into `ParsedStatement` objects (templates processed before splitting)."""
-    supp = parse_suppressions(content)
-    sanitized_content, _, dropped_lines = preprocess_sql_templates_detailed(content)
+    sanitized_content, _, pre_dropped = preprocess_sql_templates_detailed(variant_content)
+    all_indet = sorted(set(indeterminate_lines) | set(pre_dropped))
     san_spans = split_statements(sanitized_content)
-    orig_lines = content.splitlines()
 
     line_touch_counts: dict[int, int] = {}
     for _, s_line, e_line in san_spans:
@@ -270,8 +279,8 @@ def parse_sql_text(
         if e_line != s_line:
             line_touch_counts[e_line] = line_touch_counts.get(e_line, 0) + 1
 
-    span_dropped: list[list[int]] = [[] for _ in san_spans]
-    for ln in dropped_lines:
+    span_indet: list[list[int]] = [[] for _ in san_spans]
+    for ln in all_indet:
         target_idx = -1
         for idx, (_, s_line, e_line) in enumerate(san_spans):
             if s_line <= ln <= e_line:
@@ -281,7 +290,7 @@ def parse_sql_text(
             preceding = [idx for idx, (_, s_line, _) in enumerate(san_spans) if s_line <= ln]
             target_idx = preceding[-1] if preceding else 0
         if target_idx != -1:
-            span_dropped[target_idx].append(ln)
+            span_indet[target_idx].append(ln)
 
     parsed: list[ParsedStatement] = []
     cur_catalog: str | None = None
@@ -302,8 +311,14 @@ def parse_sql_text(
                 else:
                     cur_database = m_db.group(1)
 
+        span_key = (san_sql.strip(), start_line, end_line)
+        if span_key in seen_spans:
+            continue
+        seen_spans.add(span_key)
+
         if (
-            orig_lines
+            not is_branch_variant
+            and orig_lines
             and 1 <= start_line <= end_line <= len(orig_lines)
             and line_touch_counts.get(start_line, 0) == 1
             and line_touch_counts.get(end_line, 0) == 1
@@ -314,7 +329,7 @@ def parse_sql_text(
         else:
             raw_sql = san_sql
 
-        stmt_dropped = tuple(span_dropped[idx])
+        stmt_dropped = tuple(span_indet[idx])
         stmt = parse_statement(
             raw_sql,
             file_path=file_path,
@@ -322,13 +337,54 @@ def parse_sql_text(
             end_line=end_line,
             dialect=dialect,
             pre_sanitized=san_sql,
-            used_templates=bool(_TMPL_TOKEN_RE.search(raw_sql)) or bool(stmt_dropped),
+            used_templates=force_templated or bool(_TMPL_TOKEN_RE.search(raw_sql)) or bool(stmt_dropped),
             default_catalog=cur_catalog,
             default_database=cur_database,
             dropped_template_branch_lines=stmt_dropped,
         )
+        stmt.is_branch_variant = is_branch_variant
         stmt.suppressions = supp
         parsed.append(stmt)
+    return parsed
+
+
+def parse_sql_text(
+    content: str,
+    file_path: str = "<memory>",
+    dialect: str = "auto",
+) -> list[ParsedStatement]:
+    """Parse raw SQL text into `ParsedStatement` objects (expanding Jinja conditional branches)."""
+    supp = parse_suppressions(content)
+    raw_variants, indet_lines = expand_jinja_branches(content)
+    orig_lines = content.splitlines()
+    force_tmpl = len(raw_variants) > 1 or bool(indet_lines)
+    seen_spans: set[tuple[str, int, int]] = set()
+
+    parsed = _parse_variant_statements(
+        raw_variants[0],
+        orig_lines,
+        file_path,
+        dialect,
+        supp,
+        indet_lines,
+        is_branch_variant=False,
+        force_templated=force_tmpl,
+        seen_spans=seen_spans,
+    )
+    for var_content in raw_variants[1:]:
+        parsed.extend(
+            _parse_variant_statements(
+                var_content,
+                orig_lines,
+                file_path,
+                dialect,
+                supp,
+                [],
+                is_branch_variant=True,
+                force_templated=True,
+                seen_spans=seen_spans,
+            )
+        )
     return parsed
 
 

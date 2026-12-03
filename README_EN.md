@@ -31,7 +31,7 @@ Lets both engineers and AI Coding Agents (Cursor / Claude Code / Codex) run sche
 - **Intended role**: Built as a **local self-check tool, read-only Agent evidence server, Profile triager, and PR advisory reviewer (`--fail-on none`)** — not a blind blocking gate; instruct Agents never to insert `-- lh-doctor: disable` just to force a green status.
 - **Metadata source**: When DDLs reside in FE rather than Git, pass a read-only test FE `--dsn` for selective table backfill.
 - **Flink SQL / Paimon**: Uses Spark/Hive dialect fallbacks + syntax normalization for structural/column checks, not native Flink planner, watermark, or state validation.
-- **Incremental auditing**: `--since` / `--changed-files` automatically expand to downstream referencing files on DDL changes, with multiset `--baseline` filtering for legacy repositories.
+- **Incremental auditing & strict coverage gate**: `--since` / `--changed-files` automatically expand to downstream referencing files on DDL changes, with multiset `--baseline` filtering for legacy repositories; pass `--strict-coverage` to fail whenever `coverage.complete` is `false`.
 
 ---
 
@@ -96,6 +96,7 @@ lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examp
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
 Coverage: clean=8, normalized=0, parse_errors=0, missing_tables=0, ambiguous=0, suppressed=0, indeterminate=0
+Health Score: 8/100 (Grade F) - heuristic summary
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id

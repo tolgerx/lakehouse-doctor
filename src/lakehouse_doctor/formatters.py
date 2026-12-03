@@ -126,7 +126,7 @@ def format_audit_text(
             cov_line += f", baseline_filtered={coverage.baseline_filtered_count}"
         console.print(cov_line)
     console.print(
-        f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']}) [heuristic summary]\n"
+        f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']}) - heuristic summary\n"
     )
 
     if not diagnostics:
@@ -375,6 +375,10 @@ def format_lineage_text(graph: LineageGraph) -> str:
             f"{cedge.target_table}.{cedge.target_column} "
             f"[magenta]{edge_badge}[/magenta] [dim]{tx_badge}[/dim]"
         )
+    if graph.warnings:
+        console.print("\n[bold yellow]Lineage Warnings:[/bold yellow]")
+        for warn in graph.warnings:
+            console.print(f"  - [yellow]{rich_escape(str(warn.get('reason', '')))}[/yellow]")
     return buf.getvalue()
 
 

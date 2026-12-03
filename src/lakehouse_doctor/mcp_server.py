@@ -21,6 +21,8 @@ from .online import (
     fetch_online_catalog,
     merge_catalogs,
     parse_dsn,
+    sanitize_dsn,
+    verify_online_connection,
 )
 from .parser import discover_sql_files, parse_sql_files, parse_sql_text
 from .profile_analyzer import analyze_profile, diff_profiles
@@ -547,12 +549,19 @@ class LakehouseMcpServer:
         if explain and not dsn:
             raise ValueError("`explain=True` requires `LH_DOCTOR_DSN` or `dsn`.")
         if dsn:
-            parse_dsn(str(dsn))
-            missing_refs = collect_missing_table_refs(statements, catalog)
-            if missing_refs:
-                catalog = merge_catalogs(
-                    catalog, fetch_online_catalog(str(dsn), tables=missing_refs)
-                )
+            try:
+                parse_dsn(str(dsn))
+                missing_refs = collect_missing_table_refs(statements, catalog)
+                if missing_refs:
+                    catalog = merge_catalogs(
+                        catalog, fetch_online_catalog(str(dsn), tables=missing_refs)
+                    )
+                else:
+                    verify_online_connection(str(dsn))
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Online FE connection failed ({sanitize_dsn(str(dsn))}): {exc}"
+                ) from exc
 
         changed_raw = args.get("changed_files")
         target_files: set[str] | None = None
@@ -641,7 +650,10 @@ class LakehouseMcpServer:
             result = analyze_impact(graph, table_arg, direction=direction)
         else:
             raise ValueError("Either `table` or `column` must be provided.")
-        return result.to_dict()
+        payload = result.to_dict()
+        if graph.warnings:
+            payload["warnings"] = graph.warnings
+        return payload
 
     def _tool_analyze_profile(self, args: dict[str, Any]) -> dict[str, Any]:
         file_path = args.get("file_path")

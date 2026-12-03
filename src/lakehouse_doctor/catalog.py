@@ -778,9 +778,21 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
     non_create_stmts: list[ParsedStatement] = []
 
     for stmt in statements:
+        if stmt.is_branch_variant:
+            continue
         schema = parse_table_ddl(stmt)
         if schema is not None:
             catalog.add(schema.clone())
+        else:
+            non_create_stmts.append(stmt)
+
+    for stmt in statements:
+        if not stmt.is_branch_variant:
+            continue
+        schema = parse_table_ddl(stmt)
+        if schema is not None:
+            if schema.full_name.lower() not in catalog.tables:
+                catalog.add(schema.clone())
         else:
             non_create_stmts.append(stmt)
 

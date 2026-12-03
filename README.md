@@ -31,7 +31,7 @@
 - **推荐用法**：建议作为**本地开发自查、Agent 只读取证工具、导出 Profile 初诊与 PR 评论模式（`--fail-on none`）**，而非唯一的强制合并阻断门禁；也请不要让 Agent 通过擅自添加 `-- lh-doctor: disable` 来强行“变绿”。
 - **元数据来源**：DDL 不在仓库里时，可配合只读测试库 `--dsn` 自动按需补齐缺失表。
 - **Flink SQL / Paimon**：基于 Spark/Hive 方言回退与语法归一化，适合表列/结构规范检查，不替代引擎原生的水位线、状态与物理计划验证。
-- **增量审计**：`--since` / `--changed-files` 遇到 DDL 变更会自动扩展重审下游关联文件，支持多重集 `--baseline` 基线过滤。
+- **增量审计与严格覆盖门禁**：`--since` / `--changed-files` 遇到 DDL 变更会自动扩展重审下游关联文件，支持多重集 `--baseline` 基线过滤；如需把任何 `coverage.complete = false` 也视作失败，可传入 `--strict-coverage`。
 
 ---
 
@@ -96,6 +96,7 @@ lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examp
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
 Coverage: clean=8, normalized=0, parse_errors=0, missing_tables=0, ambiguous=0, suppressed=0, indeterminate=0
+Health Score: 8/100 (Grade F) - heuristic summary
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id

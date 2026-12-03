@@ -78,6 +78,38 @@ def _quote_table_ref(table_name: str) -> str:
     return ".".join(f"`{part}`" for part in cleaned.split("."))
 
 
+def verify_online_connection(
+    dsn: str,
+    connection_factory: Callable[..., Any] | None = None,
+) -> None:
+    """Verify read-only connectivity to Doris/StarRocks FE even when 0 tables need backfill."""
+    info = parse_dsn(dsn)
+    if connection_factory is None:
+        try:
+            import pymysql  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Online catalog mode requires `pymysql`. Install with: pip install 'lakehouse-doctor[online]'"
+            ) from exc
+        connection_factory = pymysql.connect
+
+    conn = connection_factory(
+        host=info.host,
+        port=info.port,
+        user=info.user,
+        password=info.password,
+        database=info.database,
+        connect_timeout=5,
+        read_timeout=10,
+    )
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchall()
+    finally:
+        conn.close()
+
+
 def fetch_online_catalog(
     dsn: str,
     tables: list[str] | None = None,

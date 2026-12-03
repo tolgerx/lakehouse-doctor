@@ -64,6 +64,7 @@ class AuditConfig:
     exclude: list[str] = field(default_factory=list)
     severity_overrides: dict[str, Severity] = field(default_factory=dict)
     allow_cte_select_star: bool = False
+    strict_coverage: bool = False
 
 
 @dataclass(slots=True)
@@ -164,6 +165,7 @@ def load_config(
         exclude=[str(p).strip() for p in audit_raw.get("exclude", []) if str(p).strip()],
         severity_overrides=severity_overrides,
         allow_cte_select_star=bool(audit_raw.get("allow_cte_select_star", False)),
+        strict_coverage=bool(audit_raw.get("strict_coverage", False)),
     )
 
     profile_cfg = ProfileConfig(

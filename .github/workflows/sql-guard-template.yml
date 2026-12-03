@@ -13,6 +13,11 @@ permissions:
   pull-requests: write
   security-events: write
 
+env:
+  # Set to "true" to block merges whenever audit coverage is incomplete
+  # (missing DDLs, ambiguous tables, fallback parsing, dynamic/unexpanded templates, or suppressions)
+  STRICT_COVERAGE: "false"
+
 jobs:
   sql-audit:
     runs-on: ubuntu-latest
@@ -46,6 +51,12 @@ jobs:
             echo "lh-doctor audit aborted with configuration/runtime error (exit $rc)" >&2
             exit "$rc"
           fi
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          with open("lh-audit.json", encoding="utf-8") as fh:
+              cov = json.load(fh).get("coverage") or {}
+          print("coverage_complete=" + ("true" if cov.get("complete") else "false"))
+          PY
 
       - name: Upload SARIF report to GitHub Code Scanning
         if: always() && hashFiles('lh-audit.sarif') != ''
@@ -72,6 +83,13 @@ jobs:
               lines.push(
                 `- **Coverage**: complete=${c.complete} | clean=${c.parsed_clean} | normalized=${c.parsed_normalized} | parse_errors=${c.parse_errors} | missing_tables=${c.missing_tables.length} | ambiguous=${c.ambiguous_tables.length} | indeterminate=${(c.indeterminate_checks || []).length} | suppressed=${c.suppressed_count}`
               );
+              if (!c.complete) {
+                lines.push(
+                  '',
+                  `> [!WARNING]`,
+                  `> **Incomplete audit coverage (\`complete=false\`)**: check \`missing_tables\`, \`ambiguous_tables\`, \`normalized\` fallbacks, \`indeterminate\` template blocks, or \`suppressed\` rules before treating a green summary as exhaustive.`
+                );
+              }
             }
             lines.push('');
             for (const d of report.diagnostics.slice(0, 15)) {
@@ -104,5 +122,5 @@ jobs:
             }
 
       - name: Fail job on gating SQL issues
-        if: steps.audit.outputs.has_findings == 'true'
+        if: steps.audit.outputs.has_findings == 'true' || (env.STRICT_COVERAGE == 'true' && steps.audit.outputs.coverage_complete == 'false')
         run: exit 1

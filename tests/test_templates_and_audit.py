@@ -37,9 +37,9 @@ SELECT $$text;with;semicolons$$ AS tag, id FROM t1 WHERE dt = '2026-12-01';
     cat = build_catalog(stmts)
     diags, cov = run_audit_with_report(stmts, cat, file_count=1)
 
-    # No bogus LH001 on {% endif %}, else-branch ghost_else excluded, $$ string kept intact
+    # No bogus LH001 on {% endif %}, else-branch ghost_else IS audited across branches, $$ string kept intact
     assert not any(d.rule_id == "LH001" for d in diags)
-    assert "ghost_else" not in cov.missing_tables
+    assert "ghost_else" in cov.missing_tables
 
     # LH205 points strictly to the `INSERT INTO t1` line inside the `{% if %}` block (line 10)
     lh205 = [d for d in diags if d.rule_id == "LH205"]
@@ -281,8 +281,8 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
     from lakehouse_doctor.parser import parse_sql_text
     from lakehouse_doctor.rules import run_audit_with_report
 
-    # 1. Dropped Jinja {% else %} branch must never report complete=True
-    jinja_sql = """
+    # 1. Jinja conditional branches are ALL audited; bad {% else %} triggers real LH202 CRITICAL
+    jinja_bad_sql = """
     CREATE TABLE dwd_wide (
         order_id BIGINT COMMENT 'id',
         dt DATE COMMENT 'dt'
@@ -291,11 +291,55 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
     SELECT order_id FROM dwd_wide
     {% if flag %} WHERE dt = '2026-12-01' {% else %} WHERE dt IS NULL {% endif %};
     """
-    j_stmts = parse_sql_text(jinja_sql)
+    j_stmts = parse_sql_text(jinja_bad_sql)
     j_diags, j_cov = run_audit_with_report(j_stmts, build_catalog(j_stmts))
     assert j_cov.templated_statements >= 1
-    assert any(c.get("rule_id") == "TEMPLATE" for c in j_cov.indeterminate_checks)
-    assert j_cov.complete is False
+    assert any(d.rule_id == "LH202" for d in j_diags)
+
+    jinja_good_sql = """
+    CREATE TABLE dwd_wide (
+        order_id BIGINT COMMENT 'id',
+        dt DATE COMMENT 'dt'
+    ) DUPLICATE KEY(order_id) COMMENT 'wide' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
+
+    SELECT order_id FROM dwd_wide
+    {% if flag %} WHERE dt = '2026-12-01' {% else %} WHERE dt = '2026-12-02' {% endif %};
+    """
+    jg_stmts = parse_sql_text(jinja_good_sql)
+    jg_diags, jg_cov = run_audit_with_report(jg_stmts, build_catalog(jg_stmts))
+    assert jg_diags == []
+    assert jg_cov.complete is True
+
+    # Unsupported {% for %} loop and >16 branch truncation mark TEMPLATE indeterminate + fail under --strict-coverage
+    strict_f = tmp_path / "strict_loop.sql"
+    strict_f.write_text(
+        """
+        CREATE TABLE t_ok (id BIGINT COMMENT 'id', dt DATE COMMENT 'dt')
+        DUPLICATE KEY(id) COMMENT 'ok' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;
+
+        SELECT id FROM t_ok WHERE dt = '2026-12-01'
+        {% for x in cols %} AND id = 1 {% endfor %};
+        """,
+        encoding="utf-8",
+    )
+    assert main(["audit", str(strict_f), "--fail-on", "none"]) == 0
+    capsys.readouterr()
+    assert main(["audit", str(strict_f), "--format", "json", "--strict-coverage", "--fail-on", "none"]) == 1
+    strict_payload = json.loads(capsys.readouterr().out)
+    assert strict_payload["coverage"]["complete"] is False
+    assert any(c.get("rule_id") == "TEMPLATE" for c in strict_payload["coverage"]["indeterminate_checks"])
+
+    # >16 branch combinations (5 sequential if/else = 32) hits cap cleanly & flags indeterminate
+    cap_sql = (
+        "CREATE TABLE t_cap (id BIGINT, dt DATE) DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;\n"
+        "SELECT id FROM t_cap WHERE dt = '2026-12-01'\n"
+        + "\n".join(f"{{% if f{k} %}} AND id > {k} {{% else %}} AND id >= {k} {{% endif %}}" for k in range(5))
+        + ";\n"
+    )
+    cap_stmts = parse_sql_text(cap_sql)
+    _, cap_cov = run_audit_with_report(cap_stmts, build_catalog(cap_stmts))
+    assert cap_cov.complete is False
+    assert any(c.get("rule_id") == "TEMPLATE" for c in cap_cov.indeterminate_checks)
 
     # 2. Known-source SELECT * column overflow & UNION ALL multi-branch validation in LH211
     star_union_sql = """

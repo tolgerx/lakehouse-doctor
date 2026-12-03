@@ -117,23 +117,41 @@ def test_known_star_overflow_stops_without_inventing_columns_and_three_branch_un
     """
     stmts = parse_sql_text(sql)
     graph = build_lineage(stmts, build_catalog(stmts))
-    targets = {e.target_column for e in graph.column_edges if e.target_table == "dws_agg"}
-    assert "pay_amount" not in targets
-    assert targets == {"user_id", "total", "dt"}
+    # Known column count mismatch skips positional column lineage instead of inventing shifted/fake targets
+    assert [e for e in graph.column_edges if e.target_table == "dws_agg"] == []
+    assert any(t.source == "dwd_src" and t.target == "dws_agg" for t in graph.table_edges)
+    assert any("dws_agg" in str(w.get("reason", "")) for w in graph.warnings)
 
+    # 3-branch UNION ALL retains all sources with per-branch transform expressions
     union3_sql = """
-    CREATE TABLE t1 (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
-    CREATE TABLE t2 (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
-    CREATE TABLE t3 (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    CREATE TABLE t1 (a1 INT) DUPLICATE KEY(a1) DISTRIBUTED BY HASH(a1) BUCKETS 2;
+    CREATE TABLE t2 (a2 INT) DUPLICATE KEY(a2) DISTRIBUTED BY HASH(a2) BUCKETS 2;
+    CREATE TABLE t3 (a3 INT) DUPLICATE KEY(a3) DISTRIBUTED BY HASH(a3) BUCKETS 2;
     CREATE TABLE dst (a INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
     INSERT INTO dst (a)
-    SELECT a FROM t1
+    SELECT a1 FROM t1
     UNION ALL
-    SELECT a FROM t2
+    SELECT a2 * 2 FROM t2
     UNION ALL
-    SELECT a FROM t3;
+    SELECT a3 FROM t3;
     """
     u_stmts = parse_sql_text(union3_sql)
     u_graph = build_lineage(u_stmts, build_catalog(u_stmts))
-    sources = {e.source_table for e in u_graph.column_edges if e.target_table == "dst"}
-    assert sources == {"t1", "t2", "t3"}
+    edge_map = {e.source_table: e.transform for e in u_graph.column_edges if e.target_table == "dst"}
+    assert edge_map == {"t1": "a1", "t2": "a2 * 2", "t3": "a3"}
+
+    # Mismatched UNION ALL (3 cols vs 4 cols / 2 cols) must emit warning and ZERO cross-mismatched column edges
+    bad_union_sql = """
+    CREATE TABLE s1 (a INT, b INT, c INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    CREATE TABLE s2 (a INT, b INT, c INT, d INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    CREATE TABLE dst_u (a INT, b INT, c INT) DUPLICATE KEY(a) DISTRIBUTED BY HASH(a) BUCKETS 2;
+    INSERT INTO dst_u
+    SELECT a, b, c FROM s1
+    UNION ALL
+    SELECT * FROM s2;
+    """
+    bu_stmts = parse_sql_text(bad_union_sql)
+    bu_graph = build_lineage(bu_stmts, build_catalog(bu_stmts))
+    assert [e for e in bu_graph.column_edges if e.target_table == "dst_u"] == []
+    assert {e.source for e in bu_graph.table_edges if e.target == "dst_u"} == {"s1", "s2"}
+    assert any("UNION branches" in str(w.get("reason", "")) for w in bu_graph.warnings)
