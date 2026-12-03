@@ -30,4 +30,4 @@ Use this skill before altering/dropping any table column, when onboarding onto a
    lh-doctor dqc <project_dir> --table <target_table> --date-var '${biz_date}'
    ```
    Or via MCP: call `generate_dqc(path="<project_dir>", table="<target_table>")`.
-   Ship the generated freshness, key uniqueness, NOT NULL, and non-negative checks alongside the ETL task. Row-count reconciliation is generated for single-source full overwrites with matching key grain and partition mapping.
+   Ship the generated freshness, key uniqueness, NOT NULL, and non-negative checks alongside the ETL task.

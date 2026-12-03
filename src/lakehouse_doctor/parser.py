@@ -38,7 +38,9 @@ _DORIS_SR_HINT = re.compile(
     r"\b(DUPLICATE\s+KEY|UNIQUE\s+KEY|AGGREGATE\s+KEY|DISTRIBUTED\s+BY|BUCKETS)\b",
     re.IGNORECASE,
 )
-_TMPL_TOKEN_RE = re.compile(r"\$\{[^}]+\}|\$\[[^\]]+\]|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*")
+_TMPL_TOKEN_RE = re.compile(
+    r"\$\{[^}]+\}|\$\[[^\]]+\]|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*"
+)
 _USE_CATALOG_RE = re.compile(
     r"^\s*(?:(?:USE|SET)\s+CATALOG|SWITCH)\s+[`\"']?([A-Za-z_]\w*)[`\"']?\s*;?\s*$",
     re.IGNORECASE,
@@ -59,15 +61,26 @@ _DDL_AGG_RE = re.compile(
     re.IGNORECASE,
 )
 _DDL_AGG_KEY_RE = re.compile(r"\bAGGREGATE(?=\s+KEY\s*\()", re.IGNORECASE)
-_DDL_PARTITION_RE = re.compile(
-    r"\b(AUTO\s+)?PARTITION\s+BY\s+(RANGE|LIST)\s*(?=\()", re.IGNORECASE
+_DDL_PARTITION_RE = re.compile(r"\b(AUTO\s+)?PARTITION\s+BY\s+(RANGE|LIST)\s*(?=\()", re.IGNORECASE)
+_DDL_PARTITION_VALUES_RE = re.compile(
+    r"\bVALUES\s+(LESS\s+THAN\s+)?(?=\[|\(|MAXVALUE\b)", re.IGNORECASE
 )
-_DDL_PARTITION_VALUES_RE = re.compile(r"\bVALUES\s+(LESS\s+THAN\s+)?(?=\[|\(|MAXVALUE\b)", re.IGNORECASE)
 _DDL_PROPERTY_PAIR = r"""(?:'[^']*'|"[^"]*")\s*=\s*(?:'[^']*'|"[^"]*")"""
-_DDL_PARTITION_PROPERTIES_RE = re.compile(rf"\s*\(\s*{_DDL_PROPERTY_PAIR}(?:\s*,\s*{_DDL_PROPERTY_PAIR})*\s*\)")
+_DDL_PARTITION_PROPERTIES_RE = re.compile(
+    rf"\s*\(\s*{_DDL_PROPERTY_PAIR}(?:\s*,\s*{_DDL_PROPERTY_PAIR})*\s*\)"
+)
 _DDL_RANGE_START_RE = re.compile(r"\[\s*(?=\()")
 _DDL_MAXVALUE_RE = re.compile(r"MAXVALUE\b", re.IGNORECASE)
-_ENGINE_COLUMN_TYPES = {"AGG_STATE", "BINARY", "IPV4", "IPV6", "OBJECT", "PERCENTILE", "QUANTILE_STATE", "VARBINARY"}
+_ENGINE_COLUMN_TYPES = {
+    "AGG_STATE",
+    "BINARY",
+    "IPV4",
+    "IPV6",
+    "OBJECT",
+    "PERCENTILE",
+    "QUANTILE_STATE",
+    "VARBINARY",
+}
 _DDL_FILE_HINT_RE = re.compile(r"\b(?:CREATE|REPLACE|ALTER)\b", re.IGNORECASE)
 
 
@@ -174,7 +187,9 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
     ]
     # Older sqlglot versions support DUPLICATE KEY but cannot parse the equivalent key list syntax
     # on an AGGREGATE KEY table. Catalog metadata always comes from the original SQL.
-    edits.extend((m.start(), m.end(), "DUPLICATE") for m in _DDL_AGG_KEY_RE.finditer(code, column_end + 1))
+    edits.extend(
+        (m.start(), m.end(), "DUPLICATE") for m in _DDL_AGG_KEY_RE.finditer(code, column_end + 1)
+    )
     for part in _DDL_PARTITION_RE.finditer(code, column_end + 1):
         _, key_end, closed = extract_balanced_parens_checked(sql, part.end())
         if not closed:
@@ -201,7 +216,9 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
                 _, lower_end, lower_closed = extract_balanced_parens_checked(sql, range_start.end())
                 upper = re.match(r"\s*,\s*\(", code[lower_end + 1 :]) if lower_closed else None
                 if upper is not None:
-                    _, upper_end, upper_closed = extract_balanced_parens_checked(sql, lower_end + upper.end())
+                    _, upper_end, upper_closed = extract_balanced_parens_checked(
+                        sql, lower_end + upper.end()
+                    )
                     close = re.match(r"\s*[\])]", code[upper_end + 1 :]) if upper_closed else None
                     if close is not None:
                         # sqlglot accepts only LESS THAN bounds. Parse both bounds as ordinary
@@ -210,7 +227,9 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
                         edits.append((upper_end + close.end(), upper_end + close.end() + 1, ")"))
             elif values[1] and sql[bound_start] == "(":
                 _, bound_end, bound_closed = extract_balanced_parens_checked(sql, bound_start)
-                props = _DDL_PARTITION_PROPERTIES_RE.match(sql, bound_end + 1) if bound_closed else None
+                props = (
+                    _DDL_PARTITION_PROPERTIES_RE.match(sql, bound_end + 1) if bound_closed else None
+                )
                 if props is not None:
                     edits.append((props.start(), props.end(), re.sub(r"[^\n]", " ", props[0])))
 
@@ -257,11 +276,12 @@ def parse_statement(
         sanitized_sql = pre_sanitized
         branch_lines = dropped_template_branch_lines
         has_tmpl = (
-            (used_templates if used_templates is not None else bool(_TMPL_TOKEN_RE.search(sql)))
-            or bool(branch_lines)
-        )
+            used_templates if used_templates is not None else bool(_TMPL_TOKEN_RE.search(sql))
+        ) or bool(branch_lines)
     else:
-        sanitized_sql, tmpl_hits, dropped = preprocess_sql_templates_detailed(sql, limit_placeholder="?")
+        sanitized_sql, tmpl_hits, dropped = preprocess_sql_templates_detailed(
+            sql, limit_placeholder="?"
+        )
         branch_lines = tuple(start_line + ln - 1 for ln in dropped)
         has_tmpl = bool(tmpl_hits or branch_lines)
 
@@ -331,15 +351,21 @@ def _parse_variant_statements(
     seen_spans: set[tuple[str, int, int, str | None, str | None]],
 ) -> list[ParsedStatement]:
     sanitized_content, _, pre_dropped = preprocess_sql_templates_detailed(
-        variant_content, limit_placeholder="?",
+        variant_content,
+        limit_placeholder="?",
     )
     all_indet = sorted(set(indeterminate_lines) | set(pre_dropped))
     san_spans = split_statements(sanitized_content)
     if all_indet and not san_spans:
         return [
             ParsedStatement(
-                sql="", expression=None, file_path=file_path, start_line=all_indet[0],
-                end_line=all_indet[-1], dialect=dialect, used_template_preprocessing=True,
+                sql="",
+                expression=None,
+                file_path=file_path,
+                start_line=all_indet[0],
+                end_line=all_indet[-1],
+                dialect=dialect,
+                used_template_preprocessing=True,
                 dropped_template_branch_lines=tuple(all_indet),
             )
         ]
@@ -408,7 +434,9 @@ def _parse_variant_statements(
             end_line=end_line,
             dialect=dialect,
             pre_sanitized=san_sql,
-            used_templates=force_templated or bool(_TMPL_TOKEN_RE.search(raw_sql)) or bool(stmt_dropped),
+            used_templates=force_templated
+            or bool(_TMPL_TOKEN_RE.search(raw_sql))
+            or bool(stmt_dropped),
             default_catalog=cur_catalog,
             default_database=cur_database,
             dropped_template_branch_lines=stmt_dropped,

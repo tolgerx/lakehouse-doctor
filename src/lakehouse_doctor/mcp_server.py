@@ -12,7 +12,6 @@ from . import __version__
 from .catalog import build_catalog
 from .config import DoctorConfig, load_config
 from .dqc import generate_dqc
-from .formatters import compute_audit_scorecard
 from .lineage import analyze_impact, build_lineage
 from .models import SEVERITY_ORDER, Catalog, Severity
 from .online import (
@@ -74,13 +73,16 @@ def _render_rules_markdown() -> str:
     )
     return "\n".join(lines)
 
+
+_MAX_MESSAGE_BYTES = 10 * 1024 * 1024
+
 _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "audit_sql",
         "description": (
             "Run schema-aware syntax (LH001), DDL (LH101-LH106), and DML (LH201-LH212) static SQL audit "
             "checks against a SQL directory, file, or inline SQL snippet with optional DDL context, "
-            "respecting inline suppression comments and returning an Audit Health Scorecard (plus LE001 "
+            "respecting inline suppression comments and returning diagnostics plus coverage metadata (and LE001 "
             "when optional read-only `LH_DOCTOR_DSN` / `dsn` + `explain=True` is enabled)."
         ),
         "inputSchema": {
@@ -317,8 +319,8 @@ _TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "generate_dqc",
         "description": (
-            "Generate runnable Data Quality Check (DQC) SQL assertions (freshness, key uniqueness, "
-            "null checks, non-negative metrics, and lineage reconciliation) from DDL + lineage."
+            "Generate runnable single-table Data Quality Check (DQC) SQL templates (freshness, "
+            "key uniqueness, null checks, and non-negative metrics) from DDL."
         ),
         "inputSchema": {
             "type": "object",
@@ -512,9 +514,7 @@ class LakehouseMcpServer:
         if cached is not None and cached[0] == fp_tuple:
             return cached[1], cached[2], cached[3]
 
-        statements = parse_sql_files(
-            path_arg, dialect=dialect, exclude_patterns=list(excludes)
-        )
+        statements = parse_sql_files(path_arg, dialect=dialect, exclude_patterns=list(excludes))
         catalog = build_catalog(statements)
         self._project_cache[cache_key] = (fp_tuple, statements, catalog, len(files))
         return statements, catalog, len(files)
@@ -565,7 +565,9 @@ class LakehouseMcpServer:
         changed_raw = args.get("changed_files")
         target_files: set[str] | None = None
         if changed_raw:
-            target_files = {str(p).replace("\\", "/").lstrip("./") for p in changed_raw if str(p).strip()}
+            target_files = {
+                str(p).replace("\\", "/").lstrip("./") for p in changed_raw if str(p).strip()
+            }
             file_count = len(target_files)
 
         diagnostics, coverage = run_audit_with_report(
@@ -614,9 +616,6 @@ class LakehouseMcpServer:
                 "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
                 "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
                 "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
-                "scorecard": compute_audit_scorecard(
-                    diagnostics, statement_count=coverage.statements_total
-                ),
             },
             "coverage": coverage.to_dict(),
             "diagnostics": [d.to_dict() for d in returned],
@@ -731,9 +730,18 @@ class _MessageParseError(ValueError):
 def _read_message(stream: BinaryIO) -> tuple[Any, str | None]:
     """Read one JSON-RPC message (supporting both newline-delimited and Content-Length framing)."""
     while True:
-        line = stream.readline()
+        line = stream.readline(_MAX_MESSAGE_BYTES + 1)
         if not line:
             return None, None
+        if len(line) > _MAX_MESSAGE_BYTES:
+            while not line.endswith(b"\n"):
+                chunk = stream.readline(65536)
+                if not chunk:
+                    break
+                line = chunk
+            raise _MessageParseError(
+                ValueError(f"JSON-RPC line exceeds {_MAX_MESSAGE_BYTES} byte limit"), "ndjson"
+            )
         stripped = line.strip()
         if not stripped:
             continue
@@ -743,11 +751,16 @@ def _read_message(stream: BinaryIO) -> tuple[Any, str | None]:
             body = stripped
             if framing == "lsp":
                 raw_len = stripped.split(b":", 1)[1].strip()
-                while (header := stream.readline()) and header.strip():
-                    pass
+                while (header := stream.readline(_MAX_MESSAGE_BYTES + 1)) and header.strip():
+                    if len(header) > _MAX_MESSAGE_BYTES:
+                        raise ValueError(f"Header line exceeds {_MAX_MESSAGE_BYTES} byte limit")
                 if not raw_len.isdigit():
                     raise ValueError("Invalid Content-Length header")
                 length = int(raw_len)
+                if length > _MAX_MESSAGE_BYTES:
+                    raise ValueError(
+                        f"Content-Length {length} exceeds {_MAX_MESSAGE_BYTES} byte limit"
+                    )
                 body = stream.read(length)
                 if len(body) != length:
                     raise ValueError("Truncated Content-Length frame body")

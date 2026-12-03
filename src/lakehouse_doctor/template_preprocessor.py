@@ -46,7 +46,9 @@ def is_template_value(value: str) -> bool:
 
 
 def preprocess_sql_templates_detailed(
-    content: str, *, limit_placeholder: str = "100",
+    content: str,
+    *,
+    limit_placeholder: str = "100",
 ) -> tuple[str, list[str], list[int]]:
     """Sanitize scheduler and Jinja macros, selecting the first conditional branch."""
     if not any(token in content for token in ("$", "{{", "{%", "{#", "#{")):
@@ -92,7 +94,9 @@ def preprocess_sql_templates_detailed(
                 next_char = content[end:].lstrip()[:1]
                 if _LIMIT_KW_BEFORE_RE.search(context):
                     replacement = limit_placeholder
-                elif _TABLE_KW_BEFORE_RE.search(context) or context.endswith(".") or next_char == ".":
+                elif (
+                    _TABLE_KW_BEFORE_RE.search(context) or context.endswith(".") or next_char == "."
+                ):
                     replacement = "__lh_var__"
                 else:
                     replacement = "'__lh_var__'"
@@ -244,7 +248,7 @@ def expand_jinja_branches(content: str, max_variants: int = 16) -> tuple[list[st
                 for inner_s in expanded_inner:
                     full_opt = f"{prefix_blank}{inner_s}{suffix_blank}"
                     if not full_opt.strip():
-                        full_opt = (" " + ("\n" * sum(br_nl_counts)))
+                        full_opt = " " + ("\n" * sum(br_nl_counts))
                     if full_opt not in seen_opts:
                         seen_opts.add(full_opt)
                         option_strs.append(full_opt)
@@ -277,12 +281,20 @@ def expand_jinja_branches(content: str, max_variants: int = 16) -> tuple[list[st
 
 # --- Engine-specific clause normalization (second-chance parsing pass) ---
 
-_INSERT_HEAD_RE = re.compile(r"^\s*INSERT\s+(?:OVERWRITE\s+)?(?:TABLE\s+|INTO\s+)?[`\w.$]+", re.IGNORECASE)
-_WITH_LABEL_RE = re.compile(r"\bWITH\s+LABEL\s+(?:`[^`]+`|'[^']+'|\"[^\"]+\"|[\w$]+)", re.IGNORECASE)
+_INSERT_HEAD_RE = re.compile(
+    r"^\s*INSERT\s+(?:OVERWRITE\s+)?(?:TABLE\s+|INTO\s+)?[`\w.$]+", re.IGNORECASE
+)
+_WITH_LABEL_RE = re.compile(
+    r"\bWITH\s+LABEL\s+(?:`[^`]+`|'[^']+'|\"[^\"]+\"|[\w$]+)", re.IGNORECASE
+)
 _INSERT_PROPERTIES_RE = re.compile(r"\bPROPERTIES\s*\(", re.IGNORECASE)
 _INSERT_BODY_RE = re.compile(r"\b(SELECT|WITH|VALUES)\b", re.IGNORECASE)
-_FROM_BARE_PARTITION_RE = re.compile(r"(\b(?:FROM|JOIN)\s+[`\w.]+)\s+PARTITION\s+([`\w]+)", re.IGNORECASE)
-_ALTER_DROP_PARTITION_RE = re.compile(r"\bDROP\s+PARTITION\s+(IF\s+EXISTS\s+)?([`\w]+)", re.IGNORECASE)
+_FROM_BARE_PARTITION_RE = re.compile(
+    r"(\b(?:FROM|JOIN)\s+[`\w.]+)\s+PARTITION\s+([`\w]+)", re.IGNORECASE
+)
+_ALTER_DROP_PARTITION_RE = re.compile(
+    r"\bDROP\s+PARTITION\s+(IF\s+EXISTS\s+)?([`\w]+)", re.IGNORECASE
+)
 _STATEMENT_SET_PREFIX_RE = re.compile(r"^\s*EXECUTE\s+STATEMENT\s+SET\s+BEGIN\b", re.IGNORECASE)
 _REPLACE_TABLE_RE = re.compile(r"^(\s*)REPLACE\s+TABLE\b", re.IGNORECASE)
 _FLINK_WINDOW_TVF_RE = re.compile(
@@ -336,9 +348,14 @@ def normalize_engine_syntax(sql: str) -> str:
         props = _INSERT_PROPERTIES_RE.search(out)
         if props and (body is None or props.start() < body.start()):
             open_idx, close_idx = _balanced_paren(out, props.end() - 1)
-            out = out[: props.start()] + _blank(out[props.start() : close_idx + 1]) + out[close_idx + 1 :]
+            out = (
+                out[: props.start()]
+                + _blank(out[props.start() : close_idx + 1])
+                + out[close_idx + 1 :]
+            )
 
     if upper.startswith("ALTER"):
+
         def _paren_partition(m: re.Match[str]) -> str:
             return f"DROP PARTITION {_blank(m.group(1) or '')}({m.group(2)})"
 
@@ -352,7 +369,9 @@ def normalize_engine_syntax(sql: str) -> str:
 
     # Doris partition selection: `FROM t PARTITION p1` (bare) -> `FROM t PARTITION (p1)`
     out = _FROM_BARE_PARTITION_RE.sub(
-        lambda m: m.group(0) if m.group(2).upper() == "BY" else f"{m.group(1)} PARTITION ({m.group(2)})",
+        lambda m: (
+            m.group(0) if m.group(2).upper() == "BY" else f"{m.group(1)} PARTITION ({m.group(2)})"
+        ),
         out,
     )
 

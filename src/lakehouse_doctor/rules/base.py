@@ -59,5 +59,9 @@ def make_diagnostic(
         file_path=stmt.file_path,
         line=line,
         sql_snippet=sql_snippet,
-        baseline_context=(stmt.default_catalog or "", stmt.default_database or "", stmt.sanitized_sql or stmt.sql),
+        baseline_context=(
+            stmt.default_catalog or "",
+            stmt.default_database or "",
+            stmt.sanitized_sql or stmt.sql,
+        ),
     )

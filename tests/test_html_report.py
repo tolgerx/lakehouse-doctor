@@ -28,5 +28,11 @@ def test_html_report_is_self_contained_and_embeds_graph_json() -> None:
     assert match is not None
     payload = json.loads(match.group(1).replace("<\\/", "</"))
     node_ids = {n["id"] for n in payload["nodes"]}
-    assert {"ods_orders", "ods_users", "dwd_order_detail", "dws_user_order_1d", "ads_gmv_dashboard"} <= node_ids
+    assert {
+        "ods_orders",
+        "ods_users",
+        "dwd_order_detail",
+        "dws_user_order_1d",
+        "ads_gmv_dashboard",
+    } <= node_ids
     assert len(payload["column_edges"]) >= 10

@@ -1,4 +1,4 @@
-"""Tests for inline SQL suppressions (`lh-doctor` / `noqa`) and audit scorecard."""
+"""Tests for inline SQL suppressions (`lh-doctor` / `noqa`) and audit output formatting."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import json
 
 from lakehouse_doctor.catalog import build_catalog
 from lakehouse_doctor.formatters import (
-    compute_audit_scorecard,
     format_audit_json,
     format_audit_text,
 )
@@ -53,11 +52,7 @@ def test_disable_file_and_string_literal_guard() -> None:
     # Non-listed rule LH202 (missing partition filter) must still fire
     assert "LH202" in rids
 
-    disable_all_sql = (
-        "-- lh-doctor: disable-file\n"
-        + _BASE_DDL
-        + "\nSELECT * FROM ods_orders;"
-    )
+    disable_all_sql = "-- lh-doctor: disable-file\n" + _BASE_DDL + "\nSELECT * FROM ods_orders;"
     stmts_all = parse_sql_text(disable_all_sql)
     assert run_audit(stmts_all, build_catalog(stmts_all)) == []
 
@@ -134,7 +129,7 @@ def test_inline_standalone_next_line_noqa_and_block_comments() -> None:
     assert not any(d.rule_id == "LH204" for d in diags_mix)
 
 
-def test_audit_scorecard_computation_and_outputs() -> None:
+def test_audit_summary_outputs_without_health_score() -> None:
     diags = [
         Diagnostic("LH001", Severity.CRITICAL, "t", "m", "s", "a.sql", 1),
         Diagnostic("LH101", Severity.WARNING, "t", "m", "s", "a.sql", 2),
@@ -142,19 +137,13 @@ def test_audit_scorecard_computation_and_outputs() -> None:
         Diagnostic("LH205", Severity.INFO, "t", "m", "s", "a.sql", 4),
         Diagnostic("LE001", Severity.WARNING, "t", "m", "s", "a.sql", 5),
     ]
-    sc = compute_audit_scorecard(diags)
-    # 100 - 2*15 - 2*5 - 1*1 = 59 -> Grade D
-    assert sc["score"] == 59
-    assert sc["grade"] == "D"
-    assert sc["by_category"] == {
-        "syntax": 1,
-        "ddl_modeling": 1,
-        "dml_query": 2,
-        "online_explain": 1,
-    }
 
     payload = json.loads(format_audit_json(diags, 1, 2))
-    assert payload["summary"]["scorecard"] == sc
+    assert payload["summary"]["critical"] == 2
+    assert payload["summary"]["warning"] == 2
+    assert payload["summary"]["info"] == 1
+    assert "scorecard" not in payload["summary"]
 
     txt = format_audit_text(diags, 1, 2)
-    assert "Health Score: 59/100 (Grade D) - heuristic summary" in txt
+    assert "Summary: 2 CRITICAL | 2 WARNING | 1 INFO" in txt
+    assert "Health Score" not in txt

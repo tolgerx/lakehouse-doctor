@@ -151,7 +151,12 @@ def parse_metric_stats(raw: str, value_parser: Callable[[str], float | None]) ->
         return stats
 
     found_labeled = False
-    for label, attr in (("sum", "sum_val"), ("avg", "avg_val"), ("max", "max_val"), ("min", "min_val")):
+    for label, attr in (
+        ("sum", "sum_val"),
+        ("avg", "avg_val"),
+        ("max", "max_val"),
+        ("min", "min_val"),
+    ):
         m = re.search(rf"\b{label}\s+([^,]+)", raw, re.IGNORECASE)
         if m:
             parsed = value_parser(m.group(1))
@@ -442,15 +447,14 @@ def parse_profile(text: str) -> ProfileReport:
                 cur_op.tablets_num = int(cnt)
 
         # Auxiliary StarRocks 3.x / Doris runtime counters (tracked for metric coverage ratio)
-        elif (
-            low_key in _KNOWN_AUX_METRIC_KEYS
-            or low_key.startswith(("__max_of_", "__min_of_", "runtimefilter", "waitfor"))
+        elif low_key in _KNOWN_AUX_METRIC_KEYS or low_key.startswith(
+            ("__max_of_", "__min_of_", "runtimefilter", "waitfor")
         ):
             pass
 
         # Metadata enrichment from UniqueMetrics / CustomCounters
         elif low_key in {"table", "tablename", "table_name"} and not cur_op.table_name:
-            cur_op.table_name = val.strip("`\" ")
+            cur_op.table_name = val.strip('`" ')
         elif low_key in {"distributionmode", "joindistribution"} and not cur_op.distribution:
             upper_val = val.strip().upper()
             if upper_val in {"BROADCAST", "SHUFFLE", "BUCKET_SHUFFLE", "COLOCATE", "PARTITIONED"}:
@@ -463,9 +467,13 @@ def parse_profile(text: str) -> ProfileReport:
 
     report.recognized_format = recognized
     if not report.operators:
-        report.parse_warnings.append("No recognized Doris/StarRocks operators found in profile input.")
+        report.parse_warnings.append(
+            "No recognized Doris/StarRocks operators found in profile input."
+        )
     elif report.total_time_ms == 0.0 and report.execution_time_ms == 0.0:
-        report.parse_warnings.append("Profile summary total/execution time missing; input may be truncated.")
+        report.parse_warnings.append(
+            "Profile summary total/execution time missing; input may be truncated."
+        )
 
     # Derive time shares, skew ratios, and scan selectivity
     total_op_ms = sum(
@@ -496,21 +504,13 @@ def parse_profile(text: str) -> ProfileReport:
 
 def _bottleneck_advice(op: OperatorNode) -> str:
     if "JOIN" in op.name:
-        return (
-            "Consider SHUFFLE or COLOCATE join if the build side is large, or filter/pre-aggregate before joining."
-        )
+        return "Consider SHUFFLE or COLOCATE join if the build side is large, or filter/pre-aggregate before joining."
     if "SCAN" in op.name:
-        return (
-            "Tighten partition/range predicates, add bloom/inverted indexes, or leverage a pre-aggregated Materialized View."
-        )
+        return "Tighten partition/range predicates, add bloom/inverted indexes, or leverage a pre-aggregated Materialized View."
     if "AGG" in op.name:
-        return (
-            "Check high-cardinality GROUP BY / COUNT(DISTINCT) keys; consider two-phase aggregation or BITMAP/HLL."
-        )
+        return "Check high-cardinality GROUP BY / COUNT(DISTINCT) keys; consider two-phase aggregation or BITMAP/HLL."
     if "EXCHANGE" in op.name:
-        return (
-            "Reduce shuffled columns/rows early or align table bucket keys with join/group keys (Colocate)."
-        )
+        return "Reduce shuffled columns/rows early or align table bucket keys with join/group keys (Colocate)."
     return "Inspect operator predicates, memory limits, and upstream row fan-out."
 
 
@@ -546,7 +546,10 @@ def analyze_profile(
         if has_time_skew or has_row_skew:
             sev = (
                 Severity.CRITICAL
-                if (skew >= max(5.0, skew_thresh * 1.5) or (skew >= skew_thresh and max_ms >= 2000.0))
+                if (
+                    skew >= max(5.0, skew_thresh * 1.5)
+                    or (skew >= skew_thresh and max_ms >= 2000.0)
+                )
                 else Severity.WARNING
             )
             findings.append(
@@ -591,7 +594,11 @@ def analyze_profile(
         # LP003: Low scan filter efficiency
         read_total = op.rows_read.sum_val or op.rows_read.avg_val or 0.0
         if "SCAN" in op.name and (
-            (read_total >= 10_000_000 and op.scan_selectivity is not None and op.scan_selectivity < 0.20)
+            (
+                read_total >= 10_000_000
+                and op.scan_selectivity is not None
+                and op.scan_selectivity < 0.20
+            )
             or read_total >= 50_000_000
         ):
             sel_pct = (op.scan_selectivity * 100.0) if op.scan_selectivity is not None else 100.0
@@ -615,8 +622,10 @@ def analyze_profile(
 
         # LP004: Broadcast join memory / row explosion
         peak_max = op.peak_mem_bytes.max_val or op.peak_mem_bytes.avg_val or 0.0
-        if "JOIN" in op.name and op.distribution == "BROADCAST" and (
-            peak_max >= 512.0 * mb or read_total >= 5_000_000
+        if (
+            "JOIN" in op.name
+            and op.distribution == "BROADCAST"
+            and (peak_max >= 512.0 * mb or read_total >= 5_000_000)
         ):
             sev = Severity.CRITICAL if peak_max >= 1.0 * gb else Severity.WARNING
             findings.append(
@@ -694,7 +703,11 @@ def analyze_profile(
         # LP007: Pipeline dependency / runtime filter stall
         wait_max = op.wait_time_ms.max_val or op.wait_time_ms.avg_val or 0.0
         if wait_max >= wait_stall_ms and wait_max > 2.0 * max_ms:
-            sev = Severity.CRITICAL if wait_max >= max(5000.0, wait_stall_ms * 1.5) else Severity.WARNING
+            sev = (
+                Severity.CRITICAL
+                if wait_max >= max(5000.0, wait_stall_ms * 1.5)
+                else Severity.WARNING
+            )
             findings.append(
                 ProfileFinding(
                     rule_id="LP007",
@@ -921,10 +934,14 @@ def diff_profiles(
     b_sql = " ".join(before_rep.sql_statement.split()).lower() if before_rep.sql_statement else ""
     a_sql = " ".join(after_rep.sql_statement.split()).lower() if after_rep.sql_statement else ""
     if b_sql and a_sql and b_sql != a_sql:
-        warnings.append("SQL statements in baseline and tuned profiles differ; verify queries are comparable.")
+        warnings.append(
+            "SQL statements in baseline and tuned profiles differ; verify queries are comparable."
+        )
 
     if not comparable:
+        delta_total = None
         speedup = None
+        operator_diffs = []
         resolved: list[ProfileFinding] = []
         new: list[ProfileFinding] = []
         persisting: list[ProfileFinding] = []

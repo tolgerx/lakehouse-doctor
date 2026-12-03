@@ -60,7 +60,7 @@ class DorisUniqueMowRule(AuditRule):
                 self.spec,
                 stmt,
                 line,
-                f"Table `{schema.name}` uses UNIQUE KEY without `enable_unique_key_merge_on_write = \"true\"`.",
+                f'Table `{schema.name}` uses UNIQUE KEY without `enable_unique_key_merge_on_write = "true"`.',
                 'Add `"enable_unique_key_merge_on_write" = "true"` inside PROPERTIES for fast point/range reads.',
             )
         ]
@@ -180,7 +180,9 @@ class PaimonLakehouseConfigRule(AuditRule):
         line = find_line_in_statement(stmt, re.compile(r"\bWITH\s*\(", re.IGNORECASE))
         extra = ""
         if str(schema.bucket_count) == "-1":
-            extra = " Note: `bucket = '-1'` (dynamic bucket) also increases Flink state memory usage."
+            extra = (
+                " Note: `bucket = '-1'` (dynamic bucket) also increases Flink state memory usage."
+            )
         return [
             make_diagnostic(
                 self.spec,

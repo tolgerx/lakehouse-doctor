@@ -213,7 +213,9 @@ def test_explain_statements_online_and_cli_guard(tmp_path, capsys) -> None:
 
     # Must only run EXPLAIN, never DDL/DROP/DELETE or stacked statements
     assert all(cmd.startswith("EXPLAIN ") for cmd in fake_conn.executed)
-    assert not any("DROP" in cmd or "DELETE" in cmd or "CREATE" in cmd for cmd in fake_conn.executed)
+    assert not any(
+        "DROP" in cmd or "DELETE" in cmd or "CREATE" in cmd for cmd in fake_conn.executed
+    )
 
     # Raw semicolon inside a single statement must be rejected
     stacked = parse_sql_text("SELECT 1", file_path="bad.sql")[0]
@@ -253,7 +255,10 @@ def test_explain_uses_statement_namespace_and_keeps_plans() -> None:
             file_path="sales.sql",
         ),
         *parse_sql_text("SELECT 2;", file_path="default.sql"),
-        *parse_sql_text("SET CATALOG lakes; SELECT id FROM db.orders; SELECT id FROM orders;", file_path="lake.sql"),
+        *parse_sql_text(
+            "SET CATALOG lakes; SELECT id FROM db.orders; SELECT id FROM orders;",
+            file_path="lake.sql",
+        ),
         *parse_sql_text("USE missing_db; SELECT 3;", file_path="missing.sql"),
     ]
     connections = []
@@ -265,7 +270,9 @@ def test_explain_uses_statement_namespace_and_keeps_plans() -> None:
         return conn
 
     report = explain_statements_with_report(
-        "starrocks://ro:pwd@127.0.0.1:9030/home", statements, connection_factory=connect,
+        "starrocks://ro:pwd@127.0.0.1:9030/home",
+        statements,
+        connection_factory=connect,
     )
 
     assert [conn.executed for conn in connections] == [
@@ -288,13 +295,27 @@ def test_cli_explain_exposes_the_plan_and_skips_in_json(tmp_path, capsys, monkey
     conn = _ExplainFakeConnection()
     monkeypatch.setattr(cli, "verify_online_connection", lambda _: None)
     monkeypatch.setattr(
-        cli, "explain_statements_with_report",
-        lambda dsn, statements: explain_statements_with_report(dsn, statements, connection_factory=lambda **_: conn),
+        cli,
+        "explain_statements_with_report",
+        lambda dsn, statements: explain_statements_with_report(
+            dsn, statements, connection_factory=lambda **_: conn
+        ),
     )
-    assert main([
-        "audit", str(path), "--explain", "--format", "json", "--dsn", "mysql://ro@127.0.0.1/home",
-        "--strict-coverage",
-    ]) == 1
+    assert (
+        main(
+            [
+                "audit",
+                str(path),
+                "--explain",
+                "--format",
+                "json",
+                "--dsn",
+                "mysql://ro@127.0.0.1/home",
+                "--strict-coverage",
+            ]
+        )
+        == 1
+    )
     coverage = json.loads(capsys.readouterr().out)["coverage"]
     assert coverage["complete"] is False
     payload = coverage["online_explain"]

@@ -51,7 +51,10 @@ def test_cli_catalog_lineage_and_impact(tmp_path: Path, capsys) -> None:
     assert html_out.exists()
     assert "ods_orders" in html_out.read_text(encoding="utf-8")
 
-    assert main(["impact", _examples_dir(), "--column", "ods_orders.pay_amount", "--format", "json"]) == 0
+    assert (
+        main(["impact", _examples_dir(), "--column", "ods_orders.pay_amount", "--format", "json"])
+        == 0
+    )
     imp_payload = json.loads(capsys.readouterr().out)
     assert imp_payload["total_affected"] == 3
 
@@ -80,7 +83,10 @@ def test_cli_profile_and_dqc(tmp_path: Path, capsys) -> None:
     assert dqc_payload["total_checks"] == 4
 
     dqc_sql_out = tmp_path / "dqc.sql"
-    assert main(["dqc", _examples_dir(), "--table", "dwd_order_detail", "--output", str(dqc_sql_out)]) == 0
+    assert (
+        main(["dqc", _examples_dir(), "--table", "dwd_order_detail", "--output", str(dqc_sql_out)])
+        == 0
+    )
     capsys.readouterr()
     assert dqc_sql_out.exists()
     assert "DQC_PK_UNIQUE_DWD_ORDER_DETAIL" in dqc_sql_out.read_text(encoding="utf-8")

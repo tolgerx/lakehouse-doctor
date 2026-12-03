@@ -81,7 +81,7 @@ def infer_layer(table_name: str) -> str:
         ("dws", "DWS"),
         ("ads", "ADS"),
     )
-    parts = [p.strip("`\" ").lower() for p in table_name.split(".") if p.strip("`\" ")]
+    parts = [p.strip('`" ').lower() for p in table_name.split(".") if p.strip('`" ')]
     if len(parts) >= 2:
         db = parts[-2]
         for tag, layer in layers:
@@ -148,7 +148,7 @@ class TableSchema:
         if idx is None or len(idx) != len(self.columns):
             idx = {k.lower(): v for k, v in self.columns.items()}
             self._col_index = idx
-        return idx.get(col_name.strip("`\" ").lower())
+        return idx.get(col_name.strip('`" ').lower())
 
     def clone(self) -> TableSchema:
         """Return an independent copy so ALTER TABLE mutations never leak across caches."""
@@ -249,7 +249,9 @@ class Catalog:
             if not matches:
                 # Only match unscoped (schema-less) DDLs when no explicit-db DDL conflicts (e.g. `USE db` / dbt `source()`)
                 explicit_scoped = [
-                    s for s in self.tables.values() if s.name.lower() == tbl_part and (s.database or s.catalog_name)
+                    s
+                    for s in self.tables.values()
+                    if s.name.lower() == tbl_part and (s.database or s.catalog_name)
                 ]
                 if not explicit_scoped:
                     matches = [
@@ -322,7 +324,9 @@ class Catalog:
             matches = [
                 s
                 for s in self.tables.values()
-                if s.catalog_name and s.catalog_name.lower() == cat_low and s.name.lower() == tbl_part
+                if s.catalog_name
+                and s.catalog_name.lower() == cat_low
+                and s.name.lower() == tbl_part
             ]
             if len(matches) == 1:
                 return matches[0], "exact", [matches[0].full_name]
@@ -608,7 +612,6 @@ class LineageGraph:
     catalog: Catalog = field(default_factory=Catalog)
     views: list[str] = field(default_factory=list)
     warnings: list[dict[str, Any]] = field(default_factory=list)
-    row_preserving_overwrites: dict[str, str] = field(default_factory=dict, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         view_set = set(self.views)
@@ -845,11 +848,15 @@ class ProfileReport:
         budget = (
             max_chars
             if max_chars is not None
-            else (min(3600, max(900, int(self.raw_char_count * 0.88))) if self.raw_char_count > 0 else 3600)
+            else (
+                min(3600, max(900, int(self.raw_char_count * 0.88)))
+                if self.raw_char_count > 0
+                else 3600
+            )
         )
         top_ops = sorted(
             self.operators,
-            key=lambda o: (o.exec_time_ms.max_val or o.exec_time_ms.avg_val or 0.0),
+            key=lambda o: o.exec_time_ms.max_val or o.exec_time_ms.avg_val or 0.0,
             reverse=True,
         )[:5]
 
@@ -949,9 +956,7 @@ class ProfileReport:
         compact_len = _compact_json_len(payload)
         payload["compression_stats"]["summary_chars"] = compact_len
         payload["compression_stats"]["compression_ratio"] = (
-            round(1.0 - (compact_len / self.raw_char_count), 4)
-            if self.raw_char_count > 0
-            else 0.0
+            round(1.0 - (compact_len / self.raw_char_count), 4) if self.raw_char_count > 0 else 0.0
         )
         return payload
 
@@ -1003,7 +1008,7 @@ class ProfileDiffReport:
     engine: str = "doris"
     before_total_ms: float = 0.0
     after_total_ms: float = 0.0
-    delta_total_ms: float = 0.0
+    delta_total_ms: float | None = 0.0
     speedup_ratio: float | None = None
     comparable: bool = True
     comparability_warnings: list[str] = field(default_factory=list)
@@ -1025,8 +1030,12 @@ class ProfileDiffReport:
             "after_coverage": self.after_coverage,
             "before_total_ms": round(self.before_total_ms, 2),
             "after_total_ms": round(self.after_total_ms, 2),
-            "delta_total_ms": round(self.delta_total_ms, 2),
-            "speedup_ratio": round(self.speedup_ratio, 2) if self.speedup_ratio is not None else None,
+            "delta_total_ms": round(self.delta_total_ms, 2)
+            if self.delta_total_ms is not None
+            else None,
+            "speedup_ratio": round(self.speedup_ratio, 2)
+            if self.speedup_ratio is not None
+            else None,
             "resolved_findings": [f.to_dict() for f in self.resolved_findings],
             "new_findings": [f.to_dict() for f in self.new_findings],
             "persisting_findings": [f.to_dict() for f in self.persisting_findings],
@@ -1046,7 +1055,9 @@ class ProfileDiffReport:
 
         top_diffs = sorted(
             self.operator_diffs,
-            key=lambda d: abs(d.delta_ms) if d.delta_ms is not None else (d.after_ms or d.before_ms or 0.0),
+            key=lambda d: (
+                abs(d.delta_ms) if d.delta_ms is not None else (d.after_ms or d.before_ms or 0.0)
+            ),
             reverse=True,
         )[:8]
 
@@ -1072,8 +1083,12 @@ class ProfileDiffReport:
             "engine": self.engine,
             "before_total_ms": round(self.before_total_ms, 2),
             "after_total_ms": round(self.after_total_ms, 2),
-            "delta_total_ms": round(self.delta_total_ms, 2),
-            "speedup_ratio": round(self.speedup_ratio, 2) if self.speedup_ratio is not None else None,
+            "delta_total_ms": round(self.delta_total_ms, 2)
+            if self.delta_total_ms is not None
+            else None,
+            "speedup_ratio": round(self.speedup_ratio, 2)
+            if self.speedup_ratio is not None
+            else None,
             "findings_summary": {
                 "resolved": len(self.resolved_findings),
                 "new": len(self.new_findings),
@@ -1091,7 +1106,9 @@ class ProfileDiffReport:
         if max_chars > 0 and _compact_json_len(payload) > max_chars:
             payload["truncated"] = True
             while (
-                payload["persisting_findings"] or payload["new_findings"] or payload["resolved_findings"]
+                payload["persisting_findings"]
+                or payload["new_findings"]
+                or payload["resolved_findings"]
             ) and _compact_json_len(payload) > max_chars:
                 if payload["persisting_findings"]:
                     payload["persisting_findings"].pop()
@@ -1116,7 +1133,7 @@ class DqcCheck:
     check_id: str
     table: str
     layer: str
-    category: str  # freshness | uniqueness | null_rate | non_negative | reconciliation
+    category: str  # freshness | uniqueness | null_rate | non_negative
     title: str
     severity: Severity
     sql: str

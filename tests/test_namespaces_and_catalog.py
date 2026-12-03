@@ -79,7 +79,9 @@ def test_three_part_catalog_strict_namespace_and_infer_layer() -> None:
     assert "cat_a.sales.orders" in catalog.tables
     assert "cat_b.sales.orders" in catalog.tables
     assert catalog.resolve("cat_a.sales.orders")[0].get_column("order_id").normalized_type == "INT"
-    assert catalog.resolve("cat_b.sales.orders")[0].get_column("order_id").normalized_type == "STRING"
+    assert (
+        catalog.resolve("cat_b.sales.orders")[0].get_column("order_id").normalized_type == "STRING"
+    )
 
     schema_ambig, status_ambig, candidates = catalog.resolve("sales.orders")
     assert schema_ambig is None

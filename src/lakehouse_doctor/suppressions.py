@@ -127,13 +127,33 @@ def _extract_directives(comment_body: str) -> list[tuple[str, set[str], str | No
     """Extract ordered `(kind, rules, reason)` directives from a comment body."""
     found: list[tuple[str, set[str], str | None]] = []
     for match in _DISABLE_FILE_RE.finditer(comment_body):
-        found.append(("file", _parse_rule_list(match.group(1)), _extract_reason(comment_body, match.end())))
+        found.append(
+            ("file", _parse_rule_list(match.group(1)), _extract_reason(comment_body, match.end()))
+        )
     for match in _DISABLE_NEXT_LINE_RE.finditer(comment_body):
-        found.append(("next_line", _parse_rule_list(match.group(1)), _extract_reason(comment_body, match.end())))
+        found.append(
+            (
+                "next_line",
+                _parse_rule_list(match.group(1)),
+                _extract_reason(comment_body, match.end()),
+            )
+        )
     for match in _DISABLE_RE.finditer(comment_body):
-        found.append(("disable", _parse_rule_list(match.group(1)), _extract_reason(comment_body, match.end())))
+        found.append(
+            (
+                "disable",
+                _parse_rule_list(match.group(1)),
+                _extract_reason(comment_body, match.end()),
+            )
+        )
     for match in _NOQA_RE.finditer(comment_body):
-        found.append(("disable", _parse_rule_list(match.group(1)), _extract_reason(comment_body, match.end())))
+        found.append(
+            (
+                "disable",
+                _parse_rule_list(match.group(1)),
+                _extract_reason(comment_body, match.end()),
+            )
+        )
     return found
 
 
@@ -174,9 +194,7 @@ def parse_suppressions(content: str) -> SuppressionMap:
                     i = n
                 else:
                     block_buf.append(line[i:end_idx])
-                    line_comments.append(
-                        ("".join(block_buf), block_has_code_before, saw_semicolon)
-                    )
+                    line_comments.append(("".join(block_buf), block_has_code_before, saw_semicolon))
                     block_buf = []
                     in_block = False
                     i = end_idx + 2
@@ -240,9 +258,7 @@ def parse_suppressions(content: str) -> SuppressionMap:
                     block_buf = [line[i + 2 :]]
                     i = n
                 else:
-                    line_comments.append(
-                        (line[i + 2 : end_idx], has_code_on_line, saw_semicolon)
-                    )
+                    line_comments.append((line[i + 2 : end_idx], has_code_on_line, saw_semicolon))
                     i = end_idx + 2
                 continue
 

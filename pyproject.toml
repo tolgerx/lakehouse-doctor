@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lakehouse-doctor"
-version = "0.10.3"
-description = "Offline schema-aware SQL auditor, column impact analyzer, Query Profile profiler, and stdio MCP server for Apache Doris & StarRocks (with Paimon DDL checks)."
+version = "1.0.0"
+description = "Offline schema-aware SQL auditor, column impact analyzer, Query Profile analyzer, and stdio MCP server for Apache Doris & StarRocks (with Paimon DDL checks)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -16,14 +16,13 @@ keywords = [
     "apache-doris",
     "starrocks",
     "apache-paimon",
-    "flink-sql",
     "lakehouse",
     "sql-linter",
     "data-lineage",
     "sqlglot",
 ]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",

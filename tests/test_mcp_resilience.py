@@ -15,7 +15,8 @@ def test_mcp_lsp_parse_errors_preserve_byte_framing() -> None:
         return f"Content-Length: {len(body)}\r\n\r\n".encode() + body
 
     messages = io.BytesIO(
-        frame(b'{"broken":') + frame(b"null")
+        frame(b'{"broken":')
+        + frame(b"null")
         + frame(b'{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}')
     )
     result = io.BytesIO()
@@ -45,7 +46,9 @@ def test_mcp_stdio_survives_malformed_json_and_non_object_payloads() -> None:
     out_buf = io.BytesIO()
     serve_stdio(in_stream=in_buf, out_stream=out_buf)
 
-    lines = [json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()]
+    lines = [
+        json.loads(line) for line in out_buf.getvalue().decode("utf-8").splitlines() if line.strip()
+    ]
     assert len(lines) == 5
     assert lines[0]["error"]["code"] == -32700
     assert lines[1]["error"]["code"] == -32600
@@ -55,7 +58,9 @@ def test_mcp_stdio_survives_malformed_json_and_non_object_payloads() -> None:
     assert "LP005" in lines[4]["result"]["contents"][0]["text"]
 
 
-def test_mcp_tool_annotations_structured_content_and_resident_cache(monkeypatch, tmp_path: Path) -> None:
+def test_mcp_tool_annotations_structured_content_and_resident_cache(
+    monkeypatch, tmp_path: Path
+) -> None:
     sql_dir = tmp_path / "proj"
     sql_dir.mkdir()
     (sql_dir / "01.sql").write_text(
@@ -66,12 +71,18 @@ def test_mcp_tool_annotations_structured_content_and_resident_cache(monkeypatch,
     )
 
     server = LakehouseMcpServer()
-    init = server.handle_message({
-        "jsonrpc": "2.0", "id": 0, "method": "initialize",
-        "params": {"protocolVersion": "2025-06-18"},
-    })
+    init = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        }
+    )
     assert init["result"]["protocolVersion"] == "2025-06-18"
-    tools = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    tools = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"][
+        "tools"
+    ]
     for tool in tools:
         assert "annotations" in tool
         assert tool["annotations"]["readOnlyHint"] is True
@@ -118,3 +129,16 @@ def test_mcp_tool_annotations_structured_content_and_resident_cache(monkeypatch,
     assert r2["result"]["isError"] is False
     assert r3["result"]["structuredContent"]["table_count"] == 1
     assert parse_calls == 1
+
+
+def test_mcp_rejects_oversized_content_length_frame() -> None:
+    oversized = b"Content-Length: 20000000\r\n\r\n"
+    out = io.BytesIO()
+    serve_stdio(io.BytesIO(oversized), out)
+    out.seek(0)
+    header = out.readline()
+    assert header.startswith(b"Content-Length: ")
+    assert out.readline() == b"\r\n"
+    reply = json.loads(out.read(int(header.split(b":")[1])))
+    assert reply["error"]["code"] == -32700
+    assert "exceeds" in reply["error"]["message"]

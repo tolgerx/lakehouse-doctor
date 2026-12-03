@@ -42,58 +42,6 @@ def _make_buffer_console(width: int = 100) -> tuple[Console, io.StringIO]:
     return console, buf
 
 
-def compute_audit_scorecard(
-    diagnostics: list[Diagnostic],
-    statement_count: int = 0,
-) -> dict[str, Any]:
-    """Compute a 0-100 health scorecard and category breakdown from diagnostics."""
-    crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
-    warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
-    info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
-
-    penalty = crit * 15 + warn * 5 + info * 1
-    if statement_count > 0:
-        score = max(
-            0,
-            round(100 - min(50, crit * 8) - (penalty / max(1, statement_count)) * 6),
-        )
-    else:
-        score = max(0, 100 - penalty)
-    if score >= 90:
-        grade = "A"
-    elif score >= 75:
-        grade = "B"
-    elif score >= 60:
-        grade = "C"
-    elif score >= 40:
-        grade = "D"
-    else:
-        grade = "F"
-
-    by_category = {
-        "syntax": 0,
-        "ddl_modeling": 0,
-        "dml_query": 0,
-        "online_explain": 0,
-    }
-    for d in diagnostics:
-        rid = d.rule_id.upper()
-        if rid.startswith("LH0"):
-            by_category["syntax"] += 1
-        elif rid.startswith("LH1"):
-            by_category["ddl_modeling"] += 1
-        elif rid.startswith("LH2"):
-            by_category["dml_query"] += 1
-        elif rid.startswith("LE"):
-            by_category["online_explain"] += 1
-
-    return {
-        "score": score,
-        "grade": grade,
-        "by_category": by_category,
-    }
-
-
 def format_audit_text(
     diagnostics: list[Diagnostic],
     file_count: int,
@@ -106,11 +54,9 @@ def format_audit_text(
     crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
     warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
     info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
-    scorecard = compute_audit_scorecard(diagnostics, statement_count=statement_count)
 
     console.print(
-        f"[bold]Lakehouse Doctor Audit[/bold]  "
-        f"(files: {file_count}, catalog tables: {table_count})"
+        f"[bold]Lakehouse Doctor Audit[/bold]  (files: {file_count}, catalog tables: {table_count})"
     )
     console.print(
         f"Summary: [red]{crit} CRITICAL[/red] | [yellow]{warn} WARNING[/yellow] | [cyan]{info} INFO[/cyan]"
@@ -132,16 +78,18 @@ def format_audit_text(
                 f"{len(report['skipped'])} skipped"
             )
             for skip in report["skipped"]:
-                console.print(f"  {skip['file_path']}:{skip['line']} {skip['reason']}", markup=False)
+                console.print(
+                    f"  {skip['file_path']}:{skip['line']} {skip['reason']}", markup=False
+                )
             for plan in report["plans"]:
                 console.print(f"  {plan['file_path']}:{plan['line']}", markup=False)
                 console.print(plan["plan"], markup=False, soft_wrap=True)
-    console.print(
-        f"Health Score: {scorecard['score']}/100 (Grade {scorecard['grade']}) - heuristic summary\n"
-    )
+    console.print("")
 
     if not diagnostics:
-        if coverage is not None and not coverage.complete:
+        if file_count == 0:
+            console.print("[dim]No matching .sql files to audit.[/dim]")
+        elif coverage is not None and not coverage.complete:
             console.print(
                 "[yellow]No issues reported, but audit coverage is incomplete "
                 "(check missing/ambiguous schemas, normalized fallback, or suppressions).[/yellow]"
@@ -181,7 +129,6 @@ def format_audit_json(
             "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
             "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
             "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
-            "scorecard": compute_audit_scorecard(diagnostics, statement_count=statement_count),
         },
         "diagnostics": [d.to_dict() for d in diagnostics],
     }
@@ -461,10 +408,13 @@ def format_profile_text(report: ProfileReport) -> str:
     console.print("")
 
     if report.operators:
-        max_op_ms = max(
-            (op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0)
-            for op in report.operators
-        ) or 1.0
+        max_op_ms = (
+            max(
+                (op.exec_time_ms.max_val or op.exec_time_ms.avg_val or 0.0)
+                for op in report.operators
+            )
+            or 1.0
+        )
         table = Table(title="Execution Flame Tree")
         table.add_column("Fragment")
         table.add_column("Operator", style="bold cyan")
@@ -479,7 +429,11 @@ def format_profile_text(report: ProfileReport) -> str:
             op_avg = op.exec_time_ms.avg_val
             bar_len = max(1, min(18, int(round((op_max / max_op_ms) * 18))))
             bar = "#" * bar_len + "-" * (18 - bar_len)
-            tag = f" [{op.distribution}]" if op.distribution else (f" [{op.table_name}]" if op.table_name else "")
+            tag = (
+                f" [{op.distribution}]"
+                if op.distribution
+                else (f" [{op.table_name}]" if op.table_name else "")
+            )
             skew_val = max(op.time_skew_ratio, op.row_skew_ratio)
             skew_str = f"{skew_val:.1f}x"
             if skew_val >= 3.0:
@@ -500,7 +454,9 @@ def format_profile_text(report: ProfileReport) -> str:
     console.print("[bold]Profile Findings:[/bold]")
     if not report.findings:
         if not report.operators:
-            console.print("  [yellow]Profile input could not be parsed into operators; no reliable diagnosis.[/yellow]")
+            console.print(
+                "  [yellow]Profile input could not be parsed into operators; no reliable diagnosis.[/yellow]"
+            )
         else:
             console.print("  [green]No major bottlenecks or data skew detected.[/green]")
         return buf.getvalue()
@@ -521,15 +477,23 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
     """Format a before/after Query Profile comparison report."""
     console, buf = _make_buffer_console(width=118)
     speedup_txt = f"{diff.speedup_ratio:.2f}x" if diff.speedup_ratio is not None else "-"
-    delta_sign = "+" if diff.delta_total_ms > 0 else ""
+    if diff.delta_total_ms is None:
+        delta_txt = "-"
+    else:
+        delta_sign = "+" if diff.delta_total_ms > 0 else ""
+        delta_txt = f"{delta_sign}{_fmt_ms(diff.delta_total_ms)}"
     console.print(
         f"[bold]Lakehouse Doctor Query Profile Diff[/bold]  "
         f"(engine: {diff.engine.upper()}, before: {_fmt_ms(diff.before_total_ms)}, "
-        f"after: {_fmt_ms(diff.after_total_ms)}, delta: {delta_sign}{_fmt_ms(diff.delta_total_ms)}, "
+        f"after: {_fmt_ms(diff.after_total_ms)}, delta: {delta_txt}, "
         f"speedup: {speedup_txt})\n"
     )
     if not diff.comparable or diff.comparability_warnings:
-        tag = "[red]NOT RELIABLY COMPARABLE[/red]" if not diff.comparable else "[yellow]COMPARABILITY NOTICE[/yellow]"
+        tag = (
+            "[red]NOT RELIABLY COMPARABLE[/red]"
+            if not diff.comparable
+            else "[yellow]COMPARABILITY NOTICE[/yellow]"
+        )
         console.print(f"Comparability: {tag}")
         for warn in diff.comparability_warnings:
             console.print(f"  - {rich_escape(warn)}")
@@ -577,7 +541,9 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
         console.print("")
 
     if not diff.comparable:
-        console.print("[dim]Findings Summary: suppressed (profiles are not reliably comparable).[/dim]")
+        console.print(
+            "[dim]Findings Summary: suppressed (profiles are not reliably comparable).[/dim]"
+        )
         return buf.getvalue()
 
     console.print(

@@ -86,15 +86,33 @@ _ALLOWED_ADMIN_COMMANDS = {
 }
 # DDL/DML statements carry schema and lineage semantics, so a hard parse failure (no AST at all) must
 # still surface even though their leading keyword is in the admin list above.
-_DDL_DML_KEYWORDS = {"CREATE", "ALTER", "DROP", "INSERT", "SELECT", "MERGE", "UPDATE", "DELETE", "REPLACE", "WITH"}
+_DDL_DML_KEYWORDS = {
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "INSERT",
+    "SELECT",
+    "MERGE",
+    "UPDATE",
+    "DELETE",
+    "REPLACE",
+    "WITH",
+}
 # Paimon system / metadata columns exposed on every table
 _SYSTEM_COLUMN_PREFIXES = ("__paimon_",)
 _DATE_LITERAL_RE = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?)?")
 _PARSE_LINE_RE = re.compile(r"\bLine\s+(\d+)", re.IGNORECASE)
 _DECIMAL_SHAPE_RE = re.compile(r"\w+\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)", re.IGNORECASE)
 _INTEGER_DIGITS = {
-    "TINYINT": 3, "SMALLINT": 5, "INT2": 5, "INT": 10, "INTEGER": 10, "INT4": 10,
-    "BIGINT": 19, "INT8": 19, "LARGEINT": 39,
+    "TINYINT": 3,
+    "SMALLINT": 5,
+    "INT2": 5,
+    "INT": 10,
+    "INTEGER": 10,
+    "INT4": 10,
+    "BIGINT": 19,
+    "INT8": 19,
+    "LARGEINT": 39,
 }
 
 
@@ -261,9 +279,7 @@ class PartitionPruningDisabledRule(AuditRule):
             return []
 
         fallback_cols = (
-            set(config.audit.partition_columns)
-            if config is not None
-            else _COMMON_PARTITION_COLS
+            set(config.audit.partition_columns) if config is not None else _COMMON_PARTITION_COLS
         )
         ast_idx = stmt.get_ast_index()
         cte_names = ast_idx.cte_names
@@ -283,8 +299,9 @@ class PartitionPruningDisabledRule(AuditRule):
                 pred_anchor = r"\bWHERE\b" if isinstance(pred, exp.Where) else r"\bON\b"
                 pred_min_line = find_line_in_statement(stmt, re.compile(pred_anchor, re.IGNORECASE))
                 for node in pred.walk(
-                    prune=lambda n, root=pred: n is not root
-                    and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+                    prune=lambda n, root=pred: (
+                        n is not root and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+                    )
                 ):
                     is_scalar_func = isinstance(node, exp.Func) and not isinstance(
                         node, (exp.Connector, exp.Predicate, exp.Unary, exp.Paren)
@@ -292,8 +309,9 @@ class PartitionPruningDisabledRule(AuditRule):
                     if not (is_scalar_func or isinstance(node, arith_types)):
                         continue
                     for sub in node.walk(
-                        prune=lambda n, root=node: n is not root
-                        and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+                        prune=lambda n, root=node: (
+                            n is not root and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+                        )
                     ):
                         if not isinstance(sub, exp.Column):
                             continue
@@ -345,8 +363,9 @@ def _cols_outside_subqueries(expr: exp.Expression | None) -> list[exp.Column]:
         return []
     cols: list[exp.Column] = []
     for node in expr.walk(
-        prune=lambda n, root=expr: n is not root
-        and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+        prune=lambda n, root=expr: (
+            n is not root and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+        )
     ):
         if isinstance(node, exp.Column) and node.name:
             cols.append(node)
@@ -384,9 +403,7 @@ def _col_ref_key(
         return (referenced[0][0], col_low)
 
     owners = [
-        alias
-        for alias, s in referenced
-        if col_low in {p.lower() for p in s.partition_columns}
+        alias for alias, s in referenced if col_low in {p.lower() for p in s.partition_columns}
     ]
     if len(owners) == 1:
         return (owners[0], col_low)
@@ -437,7 +454,12 @@ def _leaf_direct_bound_cols(
     if isinstance(leaf, (exp.Like, exp.ILike)):
         target = _unwrap_bool_expr(leaf.this)
         pattern = _unwrap_bool_expr(leaf.expression)
-        if isinstance(pattern, exp.Literal) and pattern.is_string and pattern.this and not pattern.this.strip("%"):
+        if (
+            isinstance(pattern, exp.Literal)
+            and pattern.is_string
+            and pattern.this
+            and not pattern.this.strip("%")
+        ):
             return [], None
         if not _cols_outside_subqueries(pattern):
             return _cols_outside_subqueries(target), None
@@ -459,9 +481,7 @@ def _predicate_constrains_target(
     if isinstance(node, exp.And):
         return _predicate_constrains_target(
             node.this, match_col, constrained_refs, resolve_ref
-        ) or _predicate_constrains_target(
-            node.expression, match_col, constrained_refs, resolve_ref
-        )
+        ) or _predicate_constrains_target(node.expression, match_col, constrained_refs, resolve_ref)
     if isinstance(node, exp.Or):
         return _predicate_constrains_target(
             node.this, match_col, constrained_refs, resolve_ref
@@ -600,8 +620,9 @@ def _has_dynamic_where_placeholder(preds: list[exp.Expression]) -> bool:
     """True if a predicate contains a standalone template placeholder (e.g. `WHERE ${where_cond}`)."""
     for pred in preds:
         for node in pred.walk(
-            prune=lambda n, root=pred: n is not root
-            and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+            prune=lambda n, root=pred: (
+                n is not root and isinstance(n, (exp.Subquery, exp.Select, exp.Union))
+            )
         ):
             if isinstance(node, exp.Literal) and node.this == "__lh_var__":
                 parent = node.parent
@@ -771,6 +792,71 @@ class ImplicitTypeCastRule(AuditRule):
         description="Comparing incompatible column or literal types can force runtime casts and break colocate joins.",
     )
 
+    def _check_col_vs_expr(
+        self,
+        stmt: ParsedStatement,
+        cmp_node: exp.Expression,
+        left: exp.Expression | None,
+        right: exp.Expression | None,
+        alias_map: dict[str, TableSchema],
+        seen: set[tuple[int, str]],
+        diagnostics: list[Diagnostic],
+        *,
+        allow_col_pair: bool = True,
+    ) -> None:
+        if not isinstance(left, exp.Column) or right is None:
+            return
+        l_schema, l_col = _resolve_column_schema(left, alias_map)
+        if l_schema is None or l_col is None:
+            return
+        if isinstance(right, exp.Column):
+            if not allow_col_pair:
+                return
+            r_schema, r_col = _resolve_column_schema(right, alias_map)
+            if r_schema is None or r_col is None:
+                return
+            right_family = r_col.normalized_type
+            right_desc = f"`{r_schema.name}.{r_col.name}` ({r_col.data_type})"
+            suggestion = f"Align column types in DDL or explicitly `CAST({left.sql()} AS {r_col.data_type})` before joining."
+        else:
+            literal = right.this if isinstance(right, exp.Neg) else right
+            if not isinstance(literal, (exp.Literal, exp.Boolean)):
+                return
+            if isinstance(literal, exp.Literal) and literal.is_string:
+                if is_template_value(literal.this):
+                    return
+                right_family = (
+                    _infer_expr_type_family(literal, alias_map)
+                    if l_col.normalized_type in {"DATE", "TIMESTAMP"}
+                    else "STRING"
+                )
+            else:
+                right_family = _infer_expr_type_family(literal, alias_map)
+            right_desc = f"`{right.sql()}` ({right_family} literal)"
+            suggestion = (
+                f"Compare `{l_col.name}` with a {l_col.data_type} value or use an explicit cast."
+            )
+        if _are_incompatible_types(l_col.normalized_type, right_family):
+            cmp_sql = cmp_node.sql()
+            line = find_line_in_statement(stmt, cmp_sql)
+            key = (line, cmp_sql)
+            if key in seen:
+                return
+            seen.add(key)
+            diagnostics.append(
+                make_diagnostic(
+                    self.spec,
+                    stmt,
+                    line,
+                    (
+                        f"Implicit cast in `{cmp_sql}`: "
+                        f"`{l_schema.name}.{l_col.name}` ({l_col.data_type}) vs "
+                        f"{right_desc}."
+                    ),
+                    suggestion,
+                )
+            )
+
     def check(
         self,
         stmt: ParsedStatement,
@@ -784,6 +870,8 @@ class ImplicitTypeCastRule(AuditRule):
         cte_names = ast_idx.cte_names
         diagnostics: list[Diagnostic] = []
         seen: set[tuple[int, str]] = set()
+        comparisons = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
+        col_pair_ops = (exp.EQ, exp.NEQ, exp.NullSafeEQ)
 
         for select in ast_idx.selects:
             alias_map, _ = _resolve_select_tables(
@@ -796,64 +884,59 @@ class ImplicitTypeCastRule(AuditRule):
             if not alias_map:
                 continue
 
-            for pred in _predicate_roots(select):
-                comparisons = (exp.EQ, exp.NEQ, exp.NullSafeEQ, exp.GT, exp.GTE, exp.LT, exp.LTE)
-                for cmp_node in pred.walk(prune=lambda node, root=pred: node is not root and isinstance(node, exp.Query)):
-                    if not isinstance(cmp_node, comparisons):
-                        continue
-                    left = _unwrap_bool_expr(cmp_node.left)
-                    right = _unwrap_bool_expr(cmp_node.right)
-                    if not isinstance(left, exp.Column):
-                        left, right = right, left
-                    if not isinstance(left, exp.Column) or right is None:
-                        continue
-                    l_schema, l_col = _resolve_column_schema(left, alias_map)
-                    if l_schema is None or l_col is None:
-                        continue
-                    if isinstance(right, exp.Column):
-                        if not isinstance(cmp_node, (exp.EQ, exp.NEQ, exp.NullSafeEQ)):
-                            continue
-                        r_schema, r_col = _resolve_column_schema(right, alias_map)
-                        if r_schema is None or r_col is None:
-                            continue
-                        right_family = r_col.normalized_type
-                        right_desc = f"`{r_schema.name}.{r_col.name}` ({r_col.data_type})"
-                        suggestion = f"Align column types in DDL or explicitly `CAST({left.sql()} AS {r_col.data_type})` before joining."
-                    else:
-                        literal = right.this if isinstance(right, exp.Neg) else right
-                        if not isinstance(literal, (exp.Literal, exp.Boolean)):
-                            continue
-                        if isinstance(literal, exp.Literal) and literal.is_string:
-                            if is_template_value(literal.this):
-                                continue
-                            right_family = (
-                                _infer_expr_type_family(literal, alias_map)
-                                if l_col.normalized_type in {"DATE", "TIMESTAMP"} else "STRING"
-                            )
-                        else:
-                            right_family = _infer_expr_type_family(literal, alias_map)
-                        right_desc = f"`{right.sql()}` ({right_family} literal)"
-                        suggestion = f"Compare `{l_col.name}` with a {l_col.data_type} value or use an explicit cast."
-                    if _are_incompatible_types(l_col.normalized_type, right_family):
-                        cmp_sql = cmp_node.sql()
-                        line = find_line_in_statement(stmt, cmp_sql)
-                        key = (line, cmp_sql)
-                        if key in seen:
-                            continue
-                        seen.add(key)
-                        diagnostics.append(
-                            make_diagnostic(
-                                self.spec,
-                                stmt,
-                                line,
-                                (
-                                    f"Implicit cast in `{cmp_sql}`: "
-                                    f"`{l_schema.name}.{l_col.name}` ({l_col.data_type}) vs "
-                                    f"{right_desc}."
-                                ),
-                                suggestion,
-                            )
+            lh203_preds = [*_predicate_roots(select)]
+            having = select.args.get("having")
+            if having is not None:
+                lh203_preds.append(having)
+
+            for pred in lh203_preds:
+                for cmp_node in pred.walk(
+                    prune=lambda node, root=pred: node is not root and isinstance(node, exp.Query)
+                ):
+                    if isinstance(cmp_node, comparisons):
+                        left = _unwrap_bool_expr(cmp_node.left)
+                        right = _unwrap_bool_expr(cmp_node.right)
+                        if not isinstance(left, exp.Column):
+                            left, right = right, left
+                        self._check_col_vs_expr(
+                            stmt,
+                            cmp_node,
+                            left,
+                            right,
+                            alias_map,
+                            seen,
+                            diagnostics,
+                            allow_col_pair=isinstance(cmp_node, col_pair_ops),
                         )
+                    elif isinstance(cmp_node, exp.In):
+                        left = _unwrap_bool_expr(cmp_node.this)
+                        if isinstance(left, exp.Column):
+                            for item in cmp_node.expressions:
+                                self._check_col_vs_expr(
+                                    stmt,
+                                    cmp_node,
+                                    left,
+                                    _unwrap_bool_expr(item),
+                                    alias_map,
+                                    seen,
+                                    diagnostics,
+                                    allow_col_pair=True,
+                                )
+                    elif isinstance(cmp_node, exp.Between):
+                        left = _unwrap_bool_expr(cmp_node.this)
+                        if isinstance(left, exp.Column):
+                            for bound_key in ("low", "high"):
+                                bound = _unwrap_bool_expr(cmp_node.args.get(bound_key))
+                                self._check_col_vs_expr(
+                                    stmt,
+                                    cmp_node,
+                                    left,
+                                    bound,
+                                    alias_map,
+                                    seen,
+                                    diagnostics,
+                                    allow_col_pair=False,
+                                )
         return diagnostics
 
 
@@ -929,7 +1012,11 @@ class InsertWithoutColumnListRule(AuditRule):
         if isinstance(stmt.expression, exp.Insert):
             if isinstance(stmt.expression.this, exp.Schema):
                 return []
-            target_name = stmt.expression.this.name if isinstance(stmt.expression.this, exp.Table) else "target_table"
+            target_name = (
+                stmt.expression.this.name
+                if isinstance(stmt.expression.this, exp.Table)
+                else "target_table"
+            )
         else:
             # Fallback check if parsed as Command
             rest = stmt.sql[header.end() :].lstrip()
@@ -1020,7 +1107,11 @@ class UnconstrainedJoinRule(AuditRule):
                 using_expr = join.args.get("using")
                 is_cross = (join.kind or "").upper() == "CROSS"
                 trivial_on = False
-                if isinstance(on_expr, exp.EQ) and isinstance(on_expr.left, exp.Literal) and isinstance(on_expr.right, exp.Literal):
+                if (
+                    isinstance(on_expr, exp.EQ)
+                    and isinstance(on_expr.left, exp.Literal)
+                    and isinstance(on_expr.right, exp.Literal)
+                ):
                     trivial_on = on_expr.left.sql() == on_expr.right.sql()
                 elif isinstance(on_expr, exp.Boolean) and on_expr.this is True:
                     trivial_on = True
@@ -1061,7 +1152,9 @@ class OrderByWithoutLimitRule(AuditRule):
         top_select: exp.Select | None = None
         if isinstance(stmt.expression, exp.Select):
             top_select = stmt.expression
-        elif isinstance(stmt.expression, exp.Insert) and isinstance(stmt.expression.expression, exp.Select):
+        elif isinstance(stmt.expression, exp.Insert) and isinstance(
+            stmt.expression.expression, exp.Select
+        ):
             top_select = stmt.expression.expression
 
         if top_select is None:
@@ -1339,7 +1432,9 @@ class UnknownColumnRule(AuditRule):
                     continue
                 if node.name.lower().startswith(_SYSTEM_COLUMN_PREFIXES):
                     continue
-                if isinstance(node.parent, exp.Partition) and isinstance(node.parent.parent, exp.Table):
+                if isinstance(node.parent, exp.Partition) and isinstance(
+                    node.parent.parent, exp.Table
+                ):
                     continue  # partition selection (`FROM t PARTITION (p1)`), not a column reference
                 if _is_lambda_param(node, select):
                     continue
@@ -1453,7 +1548,11 @@ def _risks_numeric_loss(source: str, target: str, source_family: str, target_fam
     if target_family == "INT":
         if source_family in {"DECIMAL", "FLOAT"}:
             return True
-        return source_digits is not None and target_digits is not None and source_digits > target_digits
+        return (
+            source_digits is not None
+            and target_digits is not None
+            and source_digits > target_digits
+        )
     if target_family != "DECIMAL":
         return False
     target_shape = _DECIMAL_SHAPE_RE.fullmatch(target)
@@ -1467,7 +1566,9 @@ def _risks_numeric_loss(source: str, target: str, source_family: str, target_fam
     if source_shape is None:
         return False
     source_scale = int(source_shape[2] or 0)
-    return source_scale > target_scale or int(source_shape[1]) - source_scale > target_integral_digits
+    return (
+        source_scale > target_scale or int(source_shape[1]) - source_scale > target_integral_digits
+    )
 
 
 def _static_partition_columns(tbl_node: exp.Table) -> set[str]:
@@ -1539,7 +1640,11 @@ def _expand_select_projections(
                     expanded.append((col.name, col.normalized_type, col.data_type, proj))
         else:
             raw_type = _declared_projection_type(proj, alias_map)
-            family = normalize_type_family(raw_type) if raw_type else _infer_expr_type_family(proj, alias_map)
+            family = (
+                normalize_type_family(raw_type)
+                if raw_type
+                else _infer_expr_type_family(proj, alias_map)
+            )
             expanded.append((proj.alias_or_name or "", family, raw_type, proj))
     return expanded
 
@@ -1641,12 +1746,16 @@ class InsertColumnMismatchRule(AuditRule):
                     first_union_count = (b_idx, len(expanded))
                 elif len(expanded) != first_union_count[1]:
                     first_branch, first_count = first_union_count
-                    diagnostics.append(make_diagnostic(
-                        self.spec, stmt, stmt.start_line,
-                        f"UNION column count mismatch for `{tbl_node.name}`: branch #{first_branch} produces "
-                        f"{first_count} column(s), branch #{b_idx} produces {len(expanded)}.",
-                        "Align the SELECT projection lists across UNION branches.",
-                    ))
+                    diagnostics.append(
+                        make_diagnostic(
+                            self.spec,
+                            stmt,
+                            stmt.start_line,
+                            f"UNION column count mismatch for `{tbl_node.name}`: branch #{first_branch} produces "
+                            f"{first_count} column(s), branch #{b_idx} produces {len(expanded)}.",
+                            "Align the SELECT projection lists across UNION branches.",
+                        )
+                    )
                     break
                 continue
 
@@ -1678,11 +1787,17 @@ class InsertColumnMismatchRule(AuditRule):
                 if tgt_col is None or tgt_col.normalized_type == "UNKNOWN":
                     continue
                 mismatch = _are_incompatible_types(src_family, tgt_col.normalized_type)
-                lossy = _risks_numeric_loss(src_type, tgt_col.data_type, src_family, tgt_col.normalized_type)
+                lossy = _risks_numeric_loss(
+                    src_type, tgt_col.data_type, src_family, tgt_col.normalized_type
+                )
                 if mismatch or lossy:
                     proj_sql = proj.sql()
                     line = find_line_in_statement(stmt, proj_sql)
-                    src_desc = f"`{src_name}` from `{proj_sql}`" if proj_sql == "*" or proj_sql.endswith(".*") else f"`{proj_sql}`"
+                    src_desc = (
+                        f"`{src_name}` from `{proj_sql}`"
+                        if proj_sql == "*" or proj_sql.endswith(".*")
+                        else f"`{proj_sql}`"
+                    )
                     dedup_key = (idx, tgt_col.name.lower())
                     if dedup_key in seen_type_mismatch:
                         continue

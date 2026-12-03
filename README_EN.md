@@ -7,39 +7,42 @@
 
 [简体中文](README.md) | **English**
 
-**Offline lakehouse diagnostics (CLI + stdio MCP + Agent Skills) for Apache Doris & StarRocks, with Paimon DDL checks.**
+**Offline SQL auditor, column impact analyzer, and Query Profile analyzer for Apache Doris & StarRocks (with Paimon DDL checks), delivered as a CLI and read-only stdio MCP server.**
 
-Lets both engineers and AI Coding Agents (Cursor / Claude Code / Codex) run schema-aware SQL audits, column impact analysis, and token-budgeted Query Profile triage **without live cluster credentials** — whether SQL lives in Git PRs or web schedulers.
+Run schema-aware SQL checks, trace column-level lineage across ETL layers, and triage exported Query Profiles locally or in CI without live cluster credentials.
 
 ![Lakehouse Doctor Demo](assets/demo-overview.svg)
 
 ---
 
-## Core Capabilities
-
-1. **Agent-Native Read-Only Evidence Interface (`mcp` + `skills/` + `ai-json`)**
-   - Launch a dependency-light stdio MCP server in one command (`uvx lakehouse-doctor mcp`). It exposes `audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, and the `rules/catalog` resource, with tool `annotations`, `-32700` malformed-frame resilience, and a resident project cache. Tool results always return text JSON and attach `structuredContent` when `2025-06-18` is negotiated.
-   - Budgeted `--format ai-json` compaction keeps 50k-line profiles within strict character limits; paired with 4 domain [`skills/`](skills) and [`.claude/commands/`](.claude/commands) for a "verify -> edit -> re-check" workflow.
-   - **Anti-hallucination `coverage` contract**: missing/ambiguous tables, fallback parsing, dynamic template predicates, and dropped Jinja `{% elif / else %}` branches explicitly mark `coverage.complete = false` so Agents never confuse partial scans with a clean pass.
-2. **Offline Query Profile Triage & Honest Diffs (`profile`)**
-   - Zero setup friction (no Git, no DDL files, no cluster credentials): parse exported Doris (2.x–4.x) or StarRocks 3.x profiles to flag skew (`LP001`), bottleneck operators (`LP002`), low-selectivity scans (`LP003`), broadcast bloat (`LP004`), memory/spill (`LP005`, `HashTableMemoryUsage`), and stalls (`LP007`), while suppressing misleading speedups on non-comparable `--diff` runs.
-3. **Schema-Aware Static SQL Audit & Column Impact (`audit` / `catalog` / `impact` / `lineage`)**
-   - Builds an offline catalog from `CREATE TABLE`, CTAS, `ALTER TABLE`, and `USE CATALOG / USE db` (plus selective read-only `--dsn` FE backfill when DDLs are absent from Git) to catch implicit casts (`LH203`), broken partition pruning (`LH201`), missing partition filters (`LH202`), `SELECT *` overflows / multi-branch `UNION ALL` mismatches (`LH211`), unknown columns (`LH210`), and column lineage impact.
-
-### Scope & Limitations
-
-- **Intended role**: Built as a **local self-check tool, read-only Agent evidence server, Profile triager, and PR advisory reviewer (`--fail-on none`)** — not a blind blocking gate; instruct Agents never to insert `-- lh-doctor: disable` just to force a green status.
-- **Metadata source**: When DDLs reside in FE rather than Git, pass a read-only test FE `--dsn` for selective table backfill.
-- **Flink SQL / Paimon**: Uses Spark/Hive dialect fallbacks + syntax normalization for structural/column checks, not native Flink planner, watermark, or state validation.
-- **Incremental auditing & strict coverage gate**. DDL changes trigger re-audits across multiple downstream hops. `--since` also tracks deleted DDL in Git. Use `--baseline` to filter accepted findings and `--strict-coverage` to fail on incomplete coverage.
-
----
-
 ## Quick Start
 
-### Option 1: Connect to Coding Agents (MCP + Skills)
+### CLI Installation
 
-Register `lh-doctor mcp` in your MCP-compatible coding agent (see [`examples/mcp_config.json`](examples/mcp_config.json)):
+```bash
+pip install lakehouse-doctor
+
+# Optional: enable read-only FE schema backfill and EXPLAIN checks (--dsn / --explain)
+pip install "lakehouse-doctor[online]"
+```
+
+```bash
+# 1. Analyze an exported Doris / StarRocks Query Profile (or diff before/after runs)
+lh-doctor profile slow_profile.txt
+lh-doctor profile slow_profile.txt --format ai-json
+lh-doctor profile before.txt --diff after.txt
+
+# 2. Run a schema-aware static SQL audit on a file or directory
+lh-doctor audit ./sql --fail-on none
+
+# 3. Record a baseline, then audit PR changes + downstream DDL impact with SARIF output
+lh-doctor audit ./sql --write-baseline .lh-baseline.json
+lh-doctor audit ./sql --since origin/main --baseline .lh-baseline.json --format json --sarif-out lh-audit.sarif
+```
+
+### Coding Agent Integration (stdio MCP + Skills)
+
+Register `lh-doctor mcp` (or `uvx lakehouse-doctor mcp`) in your MCP client configuration (see [`examples/mcp_config.json`](examples/mcp_config.json)):
 
 ```json
 {
@@ -52,35 +55,14 @@ Register `lh-doctor mcp` in your MCP-compatible coding agent (see [`examples/mcp
 }
 ```
 
-### Option 2: CLI Workflows
+The repository also ships domain [`skills/`](skills) and [`.claude/commands/`](.claude/commands) built around the server's read-only tools (`audit_sql`, `inspect_catalog`, `trace_impact`, `analyze_profile`, `compare_profiles`, `generate_dqc`) and `rules/catalog` resource. Tool responses always return JSON text in `content` and attach `structuredContent` when MCP protocol `2025-06-18` is negotiated.
 
-```bash
-pip install lakehouse-doctor
-# Optional: enable read-only FE schema backfill & EXPLAIN (--dsn / --explain)
-pip install "lakehouse-doctor[online]"
-```
-
-```bash
-# 1. Zero-config Profile triage & token-budgeted summary
-lh-doctor profile slow_profile.txt
-lh-doctor profile slow_profile.txt --format ai-json
-lh-doctor profile before.txt --diff after.txt
-
-# 2. Local self-check on a SQL file or directory
-lh-doctor audit ./sql --fail-on none
-
-# 3. Baseline legacy repos, then audit PR changes + DDL downstream impact with SARIF export
-lh-doctor audit ./sql --write-baseline .lh-baseline.json
-lh-doctor audit ./sql --since origin/main --baseline .lh-baseline.json --format json --sarif-out lh-audit.sarif
-```
-
-Audits using a v1 baseline show all findings. Run `--write-baseline` against the previously accepted SQL revision to generate a v2 baseline.
-
-Try the included 4-layer Paimon + Doris demo and sample profiles:
+### Try the Sample Project
 
 ```bash
 git clone https://github.com/tolgerx/lakehouse-doctor.git
 cd lakehouse-doctor
+
 lh-doctor audit examples/ecommerce_lakehouse --fail-on none
 lh-doctor impact examples/ecommerce_lakehouse --column ods_orders.pay_amount
 lh-doctor lineage examples/ecommerce_lakehouse --format html --output lineage.html
@@ -90,15 +72,40 @@ lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examp
 
 ---
 
-## Example Outputs
+## Features
 
-### `lh-doctor audit examples/ecommerce_lakehouse`
+### 1. Schema-Aware SQL Audit & Offline Catalog (`audit` / `catalog`)
+
+- **In-memory catalog**: Parses `CREATE TABLE`, CTAS, `ALTER TABLE`, and session context (`USE CATALOG`, `USE`, `SWITCH`) across SQL files. When table definitions live outside Git, pass `--dsn` for read-only FE metadata backfill of missing tables.
+- **19 static rules + Jinja branch expansion**: Audits syntax (`LH001`), DDL modeling (`LH101`–`LH106`), and DML semantics (`LH201`–`LH212`). Expands Jinja conditional branches (`{% if / elif / else %}`) up to 16 combinations and sanitizes scheduler placeholders (`${var}`, `#{var}`, `$[...]`, `{{ ref(...) }}`).
+- **Explicit coverage reporting**: Reports `coverage.complete`, missing or ambiguous tables, duplicate DDL conflicts (`schema_conflicts`), fallback normalization counts, inline suppressions, and unexpanded dynamic template blocks (`for` / `macro` / >16 combinations). Pass `--strict-coverage` to exit non-zero whenever `coverage.complete` is `false`.
+- **Incremental audits & baselines**: `--since` and `--changed-files` rebuild the project catalog and scope findings to changed files plus transitive DDL dependents. `--baseline` filters accepted findings by statement-context fingerprints.
+
+### 2. Offline Query Profile Analysis & Diff (`profile`)
+
+- Parses exported Doris (2.x–4.x) and StarRocks 3.x text profiles to flag instance skew (`LP001`), dominant bottleneck operators (`LP002`), low-selectivity scans (`LP003`), heavy `BROADCAST` joins (`LP004`), memory/spill pressure (`LP005`), shuffle overhead (`LP006`), pipeline stalls (`LP007`), inverted hash join sides (`LP008`), and low pre-aggregation reduction (`LP009`).
+- `--diff` compares baseline and tuned profiles and sets `comparable = false` (clearing `speedup_ratio`, `delta_total_ms`, and `operator_diffs`) when engines differ or no operators match.
+- `--format ai-json` compacts output under a character budget for agent context windows.
+
+### 3. Column Lineage & Impact Analysis (`lineage` / `impact`)
+
+- Resolves table edges, view pass-throughs, and `DIRECT` / `DERIVED` / `FILTER` column edges across files, supporting both downstream impact and `--upstream` root-cause traversal.
+- Renders text, JSON, Mermaid, and self-contained interactive HTML. Skips unreliable positional edges—and emits explicit `warnings`—on mismatched `UNION` branches, `INSERT` column-count mismatches, conflicting conditional DDLs, or `SELECT *` from unknown tables.
+
+### 4. Single-Table Starter DQC Templates (`dqc`)
+
+- Generates single-table SQL assertions (partition freshness, primary/unique key duplicates, `NOT NULL`, and non-negative metrics) from discovered catalog schemas.
+
+---
+
+## Example Output
+
+### `lh-doctor audit examples/ecommerce_lakehouse --fail-on none`
 
 ```text
 Lakehouse Doctor Audit  (files: 8, catalog tables: 5)
 Summary: 3 CRITICAL | 9 WARNING | 1 INFO
 Coverage: clean=8, normalized=0, parse_errors=0, missing_tables=0, ambiguous=0, suppressed=0, indeterminate=0
-Health Score: 8/100 (Grade F) - heuristic summary
 
 [CRITICAL] LH203 dml/01_dwd_load_order_detail.sql:13 - Implicit type cast in JOIN/WHERE comparison
   SQL:  ON o.user_id = u.id
@@ -149,16 +156,16 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 
 | Rule ID | Severity | Scope | Description |
 | :--- | :--- | :--- | :--- |
-| `LH001` | `CRITICAL` | Syntax | SQL syntax error or unrecognized statement keyword |
+| `LH001` | `CRITICAL` | Syntax | SQL parse error, unknown column type, or malformed DDL/DML syntax |
 | `LH101` | `WARNING` | DDL (Doris/SR) | `UNIQUE KEY` table missing `enable_unique_key_merge_on_write = "true"` |
-| `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64` (tablet proliferation) or `BUCKETS 1` on non-`dim_` table |
+| `LH102` | `WARNING` | DDL (Doris/SR) | `BUCKETS > 64` or `BUCKETS 1` on non-`dim_` tables |
 | `LH103` | `WARNING` | DDL | Layered table (`ods_`/`dwd_`/`dws_`/`ads_`) missing partition clause |
 | `LH104` | `WARNING` | DDL (Paimon) | Missing `changelog-producer` or `snapshot.time-retained` / `snapshot.num-retained.max` |
-| `LH105` | `INFO` | DDL | Missing table `COMMENT` or >50% columns missing `COMMENT` |
-| `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` uses solely partition/date/low-cardinality columns |
-| `LH201` | `CRITICAL` | DML | Partition column wrapped in function/arithmetic inside `WHERE` or `JOIN ON` |
+| `LH105` | `INFO` | DDL | Missing table `COMMENT` or >50% of columns missing `COMMENT` |
+| `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` uses solely partition, date, or low-cardinality columns |
+| `LH201` | `CRITICAL` | DML | Partition column wrapped in function or arithmetic inside `WHERE` / `JOIN ON` |
 | `LH202` | `CRITICAL` | DML | Partitioned catalog table scanned without any partition filter |
-| `LH203` | `CRITICAL` | DML | Incompatible column or literal types in `JOIN`/`WHERE` comparisons |
+| `LH203` | `CRITICAL` | DML | Incompatible column or literal types in `WHERE` / `JOIN ON` / `HAVING` / `IN` / `BETWEEN` |
 | `LH204` | `WARNING` | DML | `SELECT *` used in ETL query (excludes `COUNT(*)`) |
 | `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` omits explicit target column list |
 | `LH206` | `CRITICAL` | DML | Unconstrained `CROSS JOIN`, missing `ON`/`USING`, or trivial `ON 1 = 1` |
@@ -166,29 +173,32 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
 | `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
 | `LH210` | `CRITICAL` | DML | Reference to an unknown column not present in resolved catalog table |
-| `LH211` | `CRITICAL`/`WARNING` | DML | Missing `INSERT` target column, `SELECT` or `UNION` column count mismatch, positional type mismatch, or potential numeric precision loss |
+| `LH211` | `CRITICAL`/`WARNING` | DML | Missing `INSERT` target column, `SELECT`/`UNION` count mismatch, positional type mismatch, or numeric precision narrowing |
 | `LH212` | `WARNING` | DML | `INSERT OVERWRITE` on a partitioned table without `PARTITION (...)` |
-| `LP001` | `CRITICAL`/`WARNING` | Profile | Instance data skew (`>=3x` time or row skew across instances) |
-| `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>=40%` time share or `>=5s`) |
-| `LP003` | `WARNING` | Profile | Heavy scan with low filter selectivity (`<20%` on `>=10M` rows) |
+| `LP001` | `CRITICAL`/`WARNING` | Profile | Instance data skew (`>= 3x` time or row skew) |
+| `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>= 40%` time share or `>= 5s`) |
+| `LP003` | `WARNING` | Profile | Large scan with low filter selectivity (`< 20%` on `>= 10M` rows) |
 | `LP004` | `CRITICAL`/`WARNING` | Profile | Heavy `BROADCAST` join memory/fan-out risk |
-| `LP005` | `CRITICAL`/`WARNING` | Profile | High operator peak memory (`>=1.5 GB`) or disk spill |
-| `LP006` | `WARNING` | Profile | Heavy network shuffle / exchange traffic (`>=1 GB` or `>=25%` time share) |
-| `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline dependency / runtime filter wait stall (`>=3s` and `>2x` exec time) |
-| `LP008` | `CRITICAL`/`WARNING` | Profile | Inverted Hash Join build/probe side (build rows `>= 500K` and `>2x` probe rows) |
-| `LP009` | `CRITICAL`/`WARNING` | Profile | Low pre-aggregation reduction ratio (`>= 1M` input rows and `>= 80%` pass-through) |
+| `LP005` | `CRITICAL`/`WARNING` | Profile | High operator peak memory (`>= 1.5 GB`) or disk spill |
+| `LP006` | `WARNING` | Profile | Heavy network shuffle / exchange traffic |
+| `LP007` | `CRITICAL`/`WARNING` | Profile | Pipeline dependency or runtime filter wait stall |
+| `LP008` | `CRITICAL`/`WARNING` | Profile | Inverted Hash Join build/probe sides |
+| `LP009` | `CRITICAL`/`WARNING` | Profile | Low pre-aggregation reduction ratio |
 | `LE001` | `CRITICAL` | Online EXPLAIN | SQL/metadata error reported by Doris/StarRocks FE under read-only `--dsn --explain` |
-
-Online `EXPLAIN` uses the catalog and database context of each statement. Unrendered templates and unbound parameters are reported as skips. JSON reports include plans and skip reasons in `coverage.online_explain`.
 
 ---
 
-## Optional Extensions & CI
+## Configuration & CI
 
-- **GitHub PR Advisory Workflow**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to upload SARIF findings and update PR comments in place.
-- **Project Config & Inline Suppressions**: Run `lh-doctor init` to create `.lh-doctor.toml` (see [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)); suppress individual lines with `-- lh-doctor: disable=LH203 -- reason: ...` or `-- noqa`.
-- **Read-only stdio MCP Server (Optional)**: Register `lh-doctor mcp` (or `uvx lakehouse-doctor mcp`, see [`examples/mcp_config.json`](examples/mcp_config.json)) as a read-only evidence tool for coding agents, paired with [`skills/`](skills) and [`.claude/commands/`](.claude/commands).
-- **Starter DQC SQL Templates (Optional)**. `lh-doctor dqc <path> --table <table>` generates SQL assertions from discovered schemas. Row-count reconciliation requires a full overwrite from a single source with matching key grain and partition mapping.
+- **Project config**: Run `lh-doctor init` to create `.lh-doctor.toml` (see [`.lh-doctor.toml.example`](examples/.lh-doctor.toml.example)).
+- **Inline suppressions**: Annotate deliberate exceptions with `-- lh-doctor: disable=LH203 -- reason: <why>`, `disable-next-line=...`, `disable-file=...`, or `-- noqa`.
+- **GitHub Actions**: Copy [`.github/workflows/sql-guard-template.yml`](.github/workflows/sql-guard-template.yml) to run incremental audits on PRs, post summary comments, and upload SARIF.
+
+## Scope & Limitations
+
+- **Intended use**: Designed for local self-checks, read-only coding agent verification, Query Profile triage, and advisory PR review comments. Enable `--strict-coverage` if you want incomplete schemas or suppressions to fail CI.
+- **Caching & incremental scope**: Parsing and MCP project caches live in-process (not persisted on disk). `--since` and `--changed-files` still parse repository DDLs to build a full catalog before filtering diagnostics to changed and downstream-impacted files.
+- **Paimon DDL & online validation**: Paimon DDLs are parsed via Spark/Hive dialect fallbacks for structural checks rather than native Flink planner, watermark, or state validation. For full optimizer checks on Doris/StarRocks, pass a read-only FE `--dsn --explain` (`coverage.online_explain` records succeeded plans and skipped statements).
 
 ---
 

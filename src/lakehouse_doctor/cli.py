@@ -173,7 +173,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--config", help="Path to .lh-doctor.toml config file")
     target_grp = p_imp.add_mutually_exclusive_group(required=True)
     target_grp.add_argument("--table", help="Target table name (e.g. ods_orders)")
-    target_grp.add_argument("--column", help="Target column in TABLE.COL format (e.g. ods_orders.pay_amount)")
+    target_grp.add_argument(
+        "--column", help="Target column in TABLE.COL format (e.g. ods_orders.pay_amount)"
+    )
     p_imp.add_argument(
         "--direction",
         choices=["downstream", "upstream"],
@@ -250,15 +252,16 @@ def _resolve_target_files(
     changed_files: list[str] | None,
     since_ref: str | None,
     exclude_patterns: list[str] | None,
-) -> tuple[set[str] | None, dict[str, str]]:
-    """Return selected paths and pre-change SQL from Git for DDL impact analysis."""
+) -> tuple[set[str] | None, dict[str, str], set[str]]:
+    """Return `(selected_paths, previous_sql, explicit_changed_paths)` for incremental audits."""
     if not changed_files and not since_ref:
-        return None, {}
+        return None, {}, set()
 
     tpath = Path(target_path).resolve()
     root = tpath.parent if tpath.is_file() else tpath
     selected: set[str] = set()
     previous_sql: dict[str, str] = {}
+    explicit_changed: set[str] = set()
 
     if changed_files:
         for entry in changed_files:
@@ -268,9 +271,11 @@ def _resolve_target_files(
                     continue
                 cand = (root / raw).resolve() if (root / raw).exists() else Path(raw).resolve()
                 try:
-                    selected.add(cand.relative_to(root).as_posix())
+                    rel = cand.relative_to(root).as_posix()
                 except ValueError:
-                    selected.add(raw.replace("\\", "/").lstrip("./"))
+                    rel = raw.replace("\\", "/").lstrip("./")
+                selected.add(rel)
+                explicit_changed.add(rel)
 
     if since_ref:
         top_proc = subprocess.run(
@@ -288,34 +293,52 @@ def _resolve_target_files(
         git_root = Path(top_proc.stdout.strip()).resolve()
         tree_proc = subprocess.run(
             ["git", "rev-parse", "--verify", "--end-of-options", f"{since_ref}^{{tree}}"],
-            cwd=git_root, capture_output=True, text=True, check=False,
+            cwd=git_root,
+            capture_output=True,
+            text=True,
+            check=False,
         )
         if tree_proc.returncode != 0:
             raise RuntimeError(f"Invalid Git ref for --since: {since_ref!r}")
         tree = tree_proc.stdout.strip()
         diff_proc = subprocess.run(
-            ["git", "diff", "--name-status", "-z", "--no-renames", "--diff-filter=ADMT",
-             tree, "--", "*.sql"],
-            cwd=git_root, capture_output=True, text=True, encoding="utf-8", check=False,
+            [
+                "git",
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                "--diff-filter=ADMT",
+                tree,
+                "--",
+                "*.sql",
+            ],
+            cwd=git_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
         )
         if diff_proc.returncode != 0:
-            raise RuntimeError(
-                f"Git diff failed for ref {since_ref!r}: {diff_proc.stderr.strip()}"
-            )
+            raise RuntimeError(f"Git diff failed for ref {since_ref!r}: {diff_proc.stderr.strip()}")
         changes = diff_proc.stdout.split("\0")[:-1]
         for status, git_path in zip(changes[::2], changes[1::2], strict=True):
             try:
                 rel_path = (git_root / git_path).relative_to(root).as_posix()
             except ValueError:
                 continue
-            if (tpath.is_file() and rel_path != tpath.name) or _is_excluded(rel_path, exclude_patterns):
+            if (tpath.is_file() and rel_path != tpath.name) or _is_excluded(
+                rel_path, exclude_patterns
+            ):
                 continue
             if status != "D":
                 selected.add(rel_path)
             if status in {"D", "M", "T"}:
                 old = subprocess.run(
                     ["git", "show", f"{tree}:{git_path}"],
-                    cwd=git_root, capture_output=True, check=False,
+                    cwd=git_root,
+                    capture_output=True,
+                    check=False,
                 )
                 if old.returncode != 0:
                     raise RuntimeError(f"Could not read {git_path!r} at Git ref {since_ref!r}.")
@@ -323,7 +346,7 @@ def _resolve_target_files(
                 if _DDL_CHANGE_HINT_RE.search(old_text):
                     previous_sql[rel_path] = old_text
 
-    return selected, previous_sql
+    return selected, previous_sql, explicit_changed
 
 
 def _target_files_contain_ddl(
@@ -374,7 +397,9 @@ def _ddl_impact_names(statements: list[ParsedStatement]) -> set[str]:
         schema = parse_table_ddl(stmt)
         if schema is not None:
             names.add(schema.full_name.lower())
-        elif isinstance(stmt.expression, (exp.Create, exp.Alter, exp.Drop)) and (target := _table_target(stmt)):
+        elif isinstance(stmt.expression, (exp.Create, exp.Alter, exp.Drop)) and (
+            target := _table_target(stmt)
+        ):
             names.add(_scoped_table_name(format_table_ref(target), stmt))
         elif match := _ALTER_DROP_NAME_RE.match(stmt.sanitized_sql or stmt.sql):
             names.add(_scoped_table_name(match[1], stmt))
@@ -407,7 +432,11 @@ def _expand_ddl_impact_targets(
         if expr is None:
             continue
         target = _table_target(stmt) if isinstance(expr, (exp.Create, exp.Insert)) else None
-        target_names = _reference_names(format_table_ref(target), stmt, catalog) if target is not None else set()
+        target_names = (
+            _reference_names(format_table_ref(target), stmt, catalog)
+            if target is not None
+            else set()
+        )
         root_scope = build_scope(expr.expression if target is not None else expr)
         if root_scope is not None:
             sources = (
@@ -467,7 +496,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         target_dir = Path(args.path)
-        cfg_file = target_dir if target_dir.name == CONFIG_FILENAME else target_dir / CONFIG_FILENAME
+        cfg_file = (
+            target_dir if target_dir.name == CONFIG_FILENAME else target_dir / CONFIG_FILENAME
+        )
         if cfg_file.exists() and not args.force:
             print(
                 f"Error: {cfg_file} already exists (pass --force to overwrite)",
@@ -540,9 +571,10 @@ def main(argv: list[str] | None = None) -> int:
 
     target_files: set[str] | None = None
     previous_sql: dict[str, str] = {}
+    explicit_changed: set[str] = set()
     if args.command == "audit":
         try:
-            target_files, previous_sql = _resolve_target_files(
+            target_files, previous_sql, explicit_changed = _resolve_target_files(
                 args.path, args.changed_files, args.since, config.audit.exclude
             )
         except RuntimeError as exc:
@@ -552,14 +584,26 @@ def main(argv: list[str] | None = None) -> int:
     has_ddl_change = False
     try:
         files = discover_sql_files(args.path, exclude_patterns=config.audit.exclude)
-        if not files and not (args.command == "audit" and args.since):
+        if not files and not (args.command == "audit" and args.since and not explicit_changed):
             print(f"Error: no .sql files found under '{args.path}'", file=sys.stderr)
             return 2
         if target_files is not None:
             target_path = Path(args.path)
             root = target_path.parent if target_path.is_file() else target_path
-            target_files.intersection_update(file.relative_to(root).as_posix() for file in files)
-            has_ddl_change = bool(previous_sql) or _target_files_contain_ddl(files, args.path, target_files)
+            discovered = {file.relative_to(root).as_posix() for file in files}
+            if explicit_changed:
+                missing_explicit = sorted(explicit_changed - discovered)
+                if missing_explicit:
+                    print(
+                        f"Error: --changed-files path(s) matched no discovered .sql files under '{args.path}': "
+                        f"{', '.join(missing_explicit)}",
+                        file=sys.stderr,
+                    )
+                    return 2
+            target_files.intersection_update(discovered)
+            has_ddl_change = bool(previous_sql) or _target_files_contain_ddl(
+                files, args.path, target_files
+            )
         statements = parse_sql_files(
             args.path,
             dialect=effective_dialect,
@@ -578,7 +622,9 @@ def main(argv: list[str] | None = None) -> int:
             for path, sql in previous_sql.items()
             for stmt in parse_sql_text(sql, file_path=path, dialect=effective_dialect)
         ]
-        target_files = _expand_ddl_impact_targets(statements, catalog, target_files, historical_statements)
+        target_files = _expand_ddl_impact_targets(
+            statements, catalog, target_files, historical_statements
+        )
     dsn = getattr(args, "dsn", None) or os.environ.get("LH_DOCTOR_DSN")
     if dsn:
         try:
@@ -646,7 +692,9 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
             else:
-                diagnostics, coverage.baseline_filtered_count = filter_with_baseline(diagnostics, baseline_fps)
+                diagnostics, coverage.baseline_filtered_count = filter_with_baseline(
+                    diagnostics, baseline_fps
+                )
 
         if args.write_baseline:
             write_baseline(Path(args.write_baseline), diagnostics)
@@ -730,7 +778,9 @@ def main(argv: list[str] | None = None) -> int:
                     print("Error: --column must use TABLE.COLUMN format", file=sys.stderr)
                     return 2
                 tbl_part, col_part = args.column.rsplit(".", 1)
-                result = analyze_impact(graph, tbl_part, target_column=col_part, direction=direction)
+                result = analyze_impact(
+                    graph, tbl_part, target_column=col_part, direction=direction
+                )
             else:
                 result = analyze_impact(graph, args.table, direction=direction)
         except AmbiguousTableError as exc:

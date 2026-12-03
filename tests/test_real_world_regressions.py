@@ -67,11 +67,16 @@ def test_doris_starrocks_insert_only_clauses_are_not_parse_errors() -> None:
     rule_ids = _rule_ids(sql)
     assert "LH001" not in rule_ids
     assert "LH205" in rule_ids  # positional INSERT is still audited once the statement parses
-    assert "LH001" in _rule_ids("INSERT INTO t SELECT FROM WHERE;")  # genuinely broken DML still fails
+    assert "LH001" in _rule_ids(
+        "INSERT INTO t SELECT FROM WHERE;"
+    )  # genuinely broken DML still fails
 
 
 def test_bare_partition_selection_and_drop_partition_are_not_parse_errors() -> None:
-    for query in ("select id, v from t partition p1 where id = 1;", "select id from t partition (p1);"):
+    for query in (
+        "select id, v from t partition p1 where id = 1;",
+        "select id from t partition (p1);",
+    ):
         rule_ids = _rule_ids(DORIS_PARTITIONED + query)
         assert "LH001" not in rule_ids
         assert "LH202" not in rule_ids
@@ -151,7 +156,9 @@ DISTRIBUTED BY HASH(`key`) BUCKETS 1;"""
     assert list(table.columns) == ["key", "create_time", "change_type", "old_data"]
     assert table.partition_columns == ["create_time"]
 
-    rule_ids = _rule_ids(sql + "SELECT `key`, old_data FROM dw.ods_order WHERE create_time = '2026-11-01';")
+    rule_ids = _rule_ids(
+        sql + "SELECT `key`, old_data FROM dw.ods_order WHERE create_time = '2026-11-01';"
+    )
     assert "LH210" not in rule_ids
     assert "LH103" not in rule_ids
 
@@ -189,7 +196,9 @@ DISTRIBUTED BY HASH(`key`) BUCKETS 1;"""
         ("CREATE TABLE t (id BIGINT, dt STRING) PARTITIONED BY dt;", ["dt"], None),
     ],
 )
-def test_partition_column_extraction_across_dialects(ddl: str, expected_partition: list[str], typed_column) -> None:
+def test_partition_column_extraction_across_dialects(
+    ddl: str, expected_partition: list[str], typed_column
+) -> None:
     catalog = build_catalog(parse_sql_text(ddl))
     table = catalog.get("t") or catalog.get("dws_uv_detail_day")
     assert table is not None
@@ -209,16 +218,21 @@ def test_hive_typed_partition_columns_are_not_unknown_columns() -> None:
 
 
 def test_static_partition_insert_excludes_partition_column_from_count() -> None:
-    ddl = "CREATE TABLE daily_orders (order_id BIGINT, price BIGINT, dt STRING) PARTITIONED BY (dt);"
+    ddl = (
+        "CREATE TABLE daily_orders (order_id BIGINT, price BIGINT, dt STRING) PARTITIONED BY (dt);"
+    )
     assert "LH211" not in _rule_ids(
-        ddl + "INSERT OVERWRITE daily_orders PARTITION (dt = '2026-09-02') SELECT CAST(3 AS BIGINT), CAST(300 AS BIGINT);"
+        ddl
+        + "INSERT OVERWRITE daily_orders PARTITION (dt = '2026-09-02') SELECT CAST(3 AS BIGINT), CAST(300 AS BIGINT);"
     )
     assert "LH211" not in _rule_ids(
         "CREATE TABLE customer_changes (id BIGINT) PARTITIONED BY (ds STRING);"
         "INSERT INTO customer_changes PARTITION (ds = '${bizdate}') SELECT 1;"
     )
     # Dynamic partition targets must still include the partition column in the projection
-    assert "LH211" in _rule_ids(ddl + "INSERT OVERWRITE daily_orders PARTITION (dt) SELECT CAST(3 AS BIGINT);")
+    assert "LH211" in _rule_ids(
+        ddl + "INSERT OVERWRITE daily_orders PARTITION (dt) SELECT CAST(3 AS BIGINT);"
+    )
 
 
 def test_date_string_literals_are_not_positional_type_mismatches() -> None:
@@ -296,7 +310,9 @@ def test_doris_v2_v3_type_families_and_subquery_where_join() -> None:
         "CREATE TABLE t2 (id BIGINT, user_id VARCHAR(32)) "
         "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 2;\n"
     )
-    sql = ddl + "SELECT a.id FROM (SELECT id FROM t1 WHERE dt = '2026-12-01') a JOIN t2 b WHERE a.id = b.id;"
+    sql = (
+        ddl
+        + "SELECT a.id FROM (SELECT id FROM t1 WHERE dt = '2026-12-01') a JOIN t2 b WHERE a.id = b.id;"
+    )
     rule_ids = _rule_ids(sql)
     assert "LH206" not in rule_ids
-

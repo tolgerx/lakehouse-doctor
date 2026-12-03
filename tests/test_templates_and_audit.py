@@ -54,12 +54,16 @@ SELECT ghost FROM orders WHERE dt = '$[yyyyMMdd-1]';
         "INSERT INTO dates(ds) SELECT '$[add_months(yyyyMMdd, -1)]';"
     )
     statements = parse_sql_text(scheduled_insert)
-    assert not any(d.rule_id in {"LH001", "LH211"} for d in run_audit(statements, build_catalog(statements)))
+    assert not any(
+        d.rule_id in {"LH001", "LH211"} for d in run_audit(statements, build_catalog(statements))
+    )
 
 
 def test_since_reaudits_transitive_ctas_and_deleted_ddl(tmp_path: Path, capsys) -> None:
     def git(*args: str) -> str:
-        return subprocess.run(["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+        return subprocess.run(
+            ["git", *args], cwd=tmp_path, check=True, capture_output=True, text=True
+        ).stdout
 
     def write(name: str, sql: str) -> None:
         (tmp_path / name).write_text(sql, encoding="utf-8")
@@ -79,7 +83,9 @@ def test_since_reaudits_transitive_ctas_and_deleted_ddl(tmp_path: Path, capsys) 
     assert main(args) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["coverage"]["files_scanned"] == 4
-    assert any(d["rule_id"] == "LH203" and d["file_path"] == "03_report.sql" for d in report["diagnostics"])
+    assert any(
+        d["rule_id"] == "LH203" and d["file_path"] == "03_report.sql" for d in report["diagnostics"]
+    )
 
     git("rm", "-f", "00_orders.sql")  # Remove the modified fixture from the temporary repository.
     assert main([*args, "--strict-coverage"]) == 1
@@ -111,7 +117,9 @@ def test_baseline_does_not_hide_same_snippet_for_new_table(tmp_path: Path, capsy
     assert any(d["rule_id"] == "LH204" and d["sql_snippet"] == "*" for d in report["diagnostics"])
 
     old_fingerprint = hashlib.sha256(b"LH204|queries.sql|*").hexdigest()[:16]
-    baseline.write_text(json.dumps({"version": 1, "fingerprints": [old_fingerprint]}), encoding="utf-8")
+    baseline.write_text(
+        json.dumps({"version": 1, "fingerprints": [old_fingerprint]}), encoding="utf-8"
+    )
     assert main([*args, "--baseline", str(baseline)]) == 0
     captured = capsys.readouterr()
     assert "baseline v1" in captured.err
@@ -161,15 +169,26 @@ def test_lh202_boolean_equivalence_and_indeterminate_template_predicate() -> Non
     cat = build_catalog(parse_sql_text(ddl))
 
     # OR 1=1 tautology -> LH202
-    assert "LH202" in {d.rule_id for d in run_audit(parse_sql_text("SELECT id FROM ods_a WHERE dt = '2026-12-01' OR 1=1;"), cat)}
+    assert "LH202" in {
+        d.rule_id
+        for d in run_audit(
+            parse_sql_text("SELECT id FROM ods_a WHERE dt = '2026-12-01' OR 1=1;"), cat
+        )
+    }
 
     # Disjunction where all branches constrain dt -> clean
     assert "LH202" not in {
-        d.rule_id for d in run_audit(parse_sql_text("SELECT id FROM ods_a WHERE dt = '2026-12-01' OR dt = '2026-12-02';"), cat)
+        d.rule_id
+        for d in run_audit(
+            parse_sql_text("SELECT id FROM ods_a WHERE dt = '2026-12-01' OR dt = '2026-12-02';"),
+            cat,
+        )
     }
 
     # Bare join equijoin a.dt = b.dt without literal/param -> flags both
-    bare_join = run_audit(parse_sql_text("SELECT a.id FROM ods_a a JOIN ods_b b ON a.id = b.id AND a.dt = b.dt;"), cat)
+    bare_join = run_audit(
+        parse_sql_text("SELECT a.id FROM ods_a a JOIN ods_b b ON a.id = b.id AND a.dt = b.dt;"), cat
+    )
     assert len([d for d in bare_join if d.rule_id == "LH202"]) == 2
 
     # Equijoin + literal filter -> clean via transitive propagation
@@ -231,10 +250,14 @@ def test_lh205_statement_set_line_suppressions_reason_and_cte_star_config(tmp_pa
     SELECT id FROM c;
     """
     cte_stmts = parse_sql_text(cte_sql)
-    assert "LH204" not in {d.rule_id for d in run_audit(cte_stmts, build_catalog(cte_stmts), config=cfg)}
+    assert "LH204" not in {
+        d.rule_id for d in run_audit(cte_stmts, build_catalog(cte_stmts), config=cfg)
+    }
 
 
-def test_incremental_changed_files_since_baseline_sarif_out_and_ai_json(tmp_path: Path, capsys) -> None:
+def test_incremental_changed_files_since_baseline_sarif_out_and_ai_json(
+    tmp_path: Path, capsys
+) -> None:
     repo = tmp_path / "repo"
     sql_dir = repo / "sql"
     sql_dir.mkdir(parents=True)
@@ -250,14 +273,19 @@ def test_incremental_changed_files_since_baseline_sarif_out_and_ai_json(tmp_path
     )
 
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
     subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "base"], cwd=repo, check=True, capture_output=True)
 
     # Create baseline on existing code, then introduce one changed file with a new issue
     baseline_file = repo / ".lh-baseline.json"
-    assert main(["audit", str(sql_dir), "--write-baseline", str(baseline_file), "--fail-on", "none"]) == 0
+    assert (
+        main(["audit", str(sql_dir), "--write-baseline", str(baseline_file), "--fail-on", "none"])
+        == 0
+    )
     capsys.readouterr()
 
     (sql_dir / "03_pr_change.sql").write_text(
@@ -294,9 +322,14 @@ def test_incremental_changed_files_since_baseline_sarif_out_and_ai_json(tmp_path
     assert "auditCoverage" in sarif["runs"][0]["properties"]
 
     # Commit PR change and verify `--since HEAD~1` picks up only the changed file
-    subprocess.run(["git", "add", "sql/03_pr_change.sql"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "add", "sql/03_pr_change.sql"], cwd=repo, check=True, capture_output=True
+    )
     subprocess.run(["git", "commit", "-m", "pr"], cwd=repo, check=True, capture_output=True)
-    assert main(["audit", str(sql_dir), "--since", "HEAD~1", "--format", "json", "--fail-on", "none"]) == 0
+    assert (
+        main(["audit", str(sql_dir), "--since", "HEAD~1", "--format", "json", "--fail-on", "none"])
+        == 0
+    )
     since_payload = json.loads(capsys.readouterr().out)
     assert since_payload["coverage"]["files_scanned"] == 1
     assert all(d["file_path"] == "03_pr_change.sql" for d in since_payload["diagnostics"])
@@ -362,9 +395,7 @@ def test_ddl_only_except_skips_unrelated_dml_while_preserving_catalog_and_findin
     )
 
     clear_parse_cache()
-    pr_stmts = parse_sql_files(
-        tmp_path, use_cache=False, ddl_only_except={"dml/target.sql"}
-    )
+    pr_stmts = parse_sql_files(tmp_path, use_cache=False, ddl_only_except={"dml/target.sql"})
     assert all(s.file_path != "dml/unrelated_bad.sql" for s in pr_stmts)
     pr_cat = build_catalog(pr_stmts)
     pr_diags, _ = run_audit_with_report(
@@ -428,16 +459,24 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
     )
     assert main(["audit", str(strict_f), "--fail-on", "none"]) == 0
     capsys.readouterr()
-    assert main(["audit", str(strict_f), "--format", "json", "--strict-coverage", "--fail-on", "none"]) == 1
+    assert (
+        main(["audit", str(strict_f), "--format", "json", "--strict-coverage", "--fail-on", "none"])
+        == 1
+    )
     strict_payload = json.loads(capsys.readouterr().out)
     assert strict_payload["coverage"]["complete"] is False
-    assert any(c.get("rule_id") == "TEMPLATE" for c in strict_payload["coverage"]["indeterminate_checks"])
+    assert any(
+        c.get("rule_id") == "TEMPLATE" for c in strict_payload["coverage"]["indeterminate_checks"]
+    )
 
     # >16 branch combinations (5 sequential if/else = 32) hits cap cleanly & flags indeterminate
     cap_sql = (
         "CREATE TABLE t_cap (id BIGINT, dt DATE) DUPLICATE KEY(id) PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(id) BUCKETS 4;\n"
         "SELECT id FROM t_cap WHERE dt = '2026-12-01'\n"
-        + "\n".join(f"{{% if f{k} %}} AND id > {k} {{% else %}} AND id >= {k} {{% endif %}}" for k in range(5))
+        + "\n".join(
+            f"{{% if f{k} %}} AND id > {k} {{% else %}} AND id >= {k} {{% endif %}}"
+            for k in range(5)
+        )
         + ";\n"
     )
     cap_stmts = parse_sql_text(cap_sql)
@@ -483,7 +522,21 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
     capsys.readouterr()
 
     dup_sql.write_text("SELECT 1 ORDER BY 1;\nSELECT 1 ORDER BY 1;\n", encoding="utf-8")
-    assert main(["audit", str(dup_dir), "--baseline", str(bl_path), "--format", "json", "--fail-on", "none"]) == 0
+    assert (
+        main(
+            [
+                "audit",
+                str(dup_dir),
+                "--baseline",
+                str(bl_path),
+                "--format",
+                "json",
+                "--fail-on",
+                "none",
+            ]
+        )
+        == 0
+    )
     dup_out = json.loads(capsys.readouterr().out)
     assert dup_out["coverage"]["baseline_filtered_count"] == 1
     assert dup_out["summary"]["total"] == 1
@@ -503,7 +556,9 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
         encoding="utf-8",
     )
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True, capture_output=True
+    )
     subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
@@ -517,9 +572,14 @@ def test_dropped_jinja_branch_baseline_counter_select_star_union_and_ddl_since(
     zh_f = repo / "报表.sql"
     zh_f.write_text("SELECT bad_zh_col FROM orders WHERE dt = '2026-12-01';\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
-    subprocess.run(["git", "commit", "-m", "ddl rename and zh file"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "ddl rename and zh file"], cwd=repo, check=True, capture_output=True
+    )
 
-    assert main(["audit", str(repo), "--since", "HEAD~1", "--format", "json", "--fail-on", "none"]) == 0
+    assert (
+        main(["audit", str(repo), "--since", "HEAD~1", "--format", "json", "--fail-on", "none"])
+        == 0
+    )
     inc_out = json.loads(capsys.readouterr().out)
     diag_files = {d["file_path"] for d in inc_out["diagnostics"]}
     assert "report.sql" in diag_files
@@ -558,7 +618,10 @@ def test_branch_variant_suppression_recorded_and_strict_coverage_fails(tmp_path,
     # Default audit returns 0, while --strict-coverage fails cleanly on suppressed else branch
     assert main(["audit", str(sql_file), "--fail-on", "none"]) == 0
     capsys.readouterr()
-    assert main(["audit", str(sql_file), "--strict-coverage", "--fail-on", "none", "--format", "json"]) == 1
+    assert (
+        main(["audit", str(sql_file), "--strict-coverage", "--fail-on", "none", "--format", "json"])
+        == 1
+    )
     payload = json.loads(capsys.readouterr().out)
     assert payload["coverage"]["suppressed_count"] == 1
     assert payload["coverage"]["complete"] is False
@@ -599,7 +662,10 @@ def test_jinja_wrapped_ddl_catalog_and_divergent_branches():
     assert set(cat1.tables["t_div1"].columns) == {"id", "dt", "amt"}
     assert not any(d.rule_id in {"LH001", "LH210"} for d in diags1)
     assert cov1.complete is False
-    assert any(c.get("rule_id") == "TEMPLATE" and c.get("table") == "t_div1" for c in cov1.indeterminate_checks)
+    assert any(
+        c.get("rule_id") == "TEMPLATE" and c.get("table") == "t_div1"
+        for c in cov1.indeterminate_checks
+    )
 
     # 2. Trailing semicolon after {% endif %}; and inline conditional column
     divergent_inline = """
@@ -617,7 +683,10 @@ def test_jinja_wrapped_ddl_catalog_and_divergent_branches():
     assert set(cat2.tables["t_div2"].columns) == {"id", "dt", "amt"}
     assert not any(d.rule_id in {"LH001", "LH210"} for d in diags2)
     assert cov2.complete is False
-    assert any(c.get("rule_id") == "TEMPLATE" and c.get("table") == "t_div2" for c in cov2.indeterminate_checks)
+    assert any(
+        c.get("rule_id") == "TEMPLATE" and c.get("table") == "t_div2"
+        for c in cov2.indeterminate_checks
+    )
 
     # 3. Same-schema conditional DDL (only properties differ) stays clean & complete=True
     same_schema = """
@@ -719,3 +788,84 @@ def test_schema_conflicts_surface_in_catalog_lineage_and_lh105_dedup(tmp_path, c
     two_stmts = parse_sql_text(two_tbl_sql)
     two_diags, _ = run_audit_with_report(two_stmts, build_catalog(two_stmts))
     assert len([d for d in two_diags if d.rule_id == "LH105"]) == 2
+
+
+def test_v1_hardening_duplicate_same_file_empty_changed_unresolved_star_and_profile_diff(
+    tmp_path: Path, capsys
+) -> None:
+    from lakehouse_doctor.cli import main
+    from lakehouse_doctor.formatters import format_profile_diff_text
+    from lakehouse_doctor.lineage import build_lineage
+    from lakehouse_doctor.parser import parse_sql_text
+    from lakehouse_doctor.profile_analyzer import diff_profiles
+    from lakehouse_doctor.rules import run_audit_with_report
+
+    # 1. Same-file duplicate CREATE TABLE flags CATALOG conflict and marks coverage.complete=False
+    dup_file = tmp_path / "dup_same_file.sql"
+    dup_file.write_text(
+        """
+        CREATE TABLE dwd.t (id BIGINT COMMENT 'id') DUPLICATE KEY(id) COMMENT 't1' DISTRIBUTED BY HASH(id) BUCKETS 4;
+        CREATE TABLE dwd.t (id VARCHAR(32) COMMENT 'id', b INT COMMENT 'b') DUPLICATE KEY(id) COMMENT 't2' DISTRIBUTED BY HASH(id) BUCKETS 4;
+        SELECT id FROM dwd.t;
+        """,
+        encoding="utf-8",
+    )
+    stmts = parse_sql_text(dup_file.read_text(encoding="utf-8"), file_path="dup_same_file.sql")
+    cat = build_catalog(stmts)
+    assert len(cat.schema_conflicts) == 1
+    assert cat.schema_conflicts[0]["rule_id"] == "CATALOG"
+    assert cat.schema_conflicts[0]["source_files"] == ["dup_same_file.sql"]
+    _, cov = run_audit_with_report(stmts, cat)
+    assert cov.complete is False
+    assert main(["audit", str(dup_file), "--strict-coverage", "--fail-on", "none"]) == 1
+    capsys.readouterr()
+
+    # 2. --changed-files with non-existent path returns rc=2; --since with 0 changed SQL avoids "All checks passed."
+    assert (
+        main(["audit", str(tmp_path), "--changed-files", "missing.sql", "--fail-on", "none"]) == 2
+    )
+    assert "matched no discovered .sql files" in capsys.readouterr().err
+
+    git_repo = tmp_path / "empty_since"
+    git_repo.mkdir()
+    (git_repo / "q.sql").write_text("SELECT 1;\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=git_repo, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "init"],
+        cwd=git_repo,
+        check=True,
+        capture_output=True,
+    )
+    capsys.readouterr()
+    assert main(["audit", str(git_repo), "--since", "HEAD", "--fail-on", "none"]) == 0
+    empty_out = capsys.readouterr().out
+    assert "No matching .sql files to audit." in empty_out
+    assert "All checks passed" not in empty_out
+
+    # 3. Unresolved SELECT * from unknown source emits explicit lineage warning
+    star_stmts = parse_sql_text(
+        "INSERT INTO dws.t SELECT * FROM ods.unknown_src;", file_path="star.sql"
+    )
+    star_graph = build_lineage(star_stmts, build_catalog(star_stmts))
+    assert any(
+        w.get("target_table") == "dws.t" and "SELECT *" in str(w.get("reason", ""))
+        for w in star_graph.warnings
+    )
+
+    # 4. Non-comparable Profile Diff clears delta_total_ms & operator_diffs
+    repo_root = Path(__file__).resolve().parents[1]
+    doris_prof = (
+        repo_root / "examples" / "profiles" / "doris_skewed_broadcast_join.txt"
+    ).read_text(encoding="utf-8")
+    sr_prof = (repo_root / "examples" / "profiles" / "starrocks_heavy_scan.txt").read_text(
+        encoding="utf-8"
+    )
+    incompat = diff_profiles(doris_prof, sr_prof)
+    assert incompat.comparable is False
+    assert incompat.delta_total_ms is None
+    assert incompat.speedup_ratio is None
+    assert incompat.operator_diffs == []
+    diff_txt = format_profile_diff_text(incompat)
+    assert "NOT RELIABLY COMPARABLE" in diff_txt
+    assert "delta: -" in diff_txt

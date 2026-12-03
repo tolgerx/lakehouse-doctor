@@ -18,6 +18,8 @@ from .sql_scanner import has_unquoted_semicolon
 from .template_preprocessor import is_template_value
 
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_$.-]+$")
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedDsn:
     """Parsed MySQL-compatible Doris/StarRocks FE connection details."""
@@ -33,9 +35,7 @@ def parse_dsn(dsn: str) -> ParsedDsn:
     """Parse `mysql://user:password@host:port/database` (default port 9030)."""
     parsed = urlparse(dsn.strip())
     if parsed.scheme.lower() not in {"mysql", "doris", "starrocks"}:
-        raise ValueError(
-            "Unsupported DSN scheme; expected `mysql://user:pass@host:9030/db`."
-        )
+        raise ValueError("Unsupported DSN scheme; expected `mysql://user:pass@host:9030/db`.")
     if not parsed.hostname:
         raise ValueError("DSN is missing hostname.")
     database = parsed.path.lstrip("/")
@@ -66,7 +66,7 @@ def sanitize_dsn(dsn: str) -> str:
 
 
 def _quote_table_ref(table_name: str) -> str:
-    cleaned = table_name.strip("`\" ")
+    cleaned = table_name.strip('`" ')
     if not _SAFE_IDENT_RE.match(cleaned):
         raise ValueError(f"Unsafe table identifier: {table_name!r}")
     return ".".join(f"`{part}`" for part in cleaned.split("."))
@@ -160,7 +160,7 @@ def fetch_online_catalog(
                 for stmt in stmts:
                     schema = parse_table_ddl(stmt)
                     if schema is not None:
-                        parts = [p.strip("`\" ") for p in tbl.split(".") if p.strip("`\" ")]
+                        parts = [p.strip('`" ') for p in tbl.split(".") if p.strip('`" ')]
                         if not schema.catalog_name and len(parts) >= 3:
                             schema.catalog_name = parts[-3]
                         if not schema.database:
@@ -263,7 +263,11 @@ def _is_explainable_readonly(stmt: ParsedStatement) -> bool:
 
 
 def _explain_skip_reason(stmt: ParsedStatement, body: str) -> str | None:
-    if not body or has_unquoted_semicolon(body) or has_unquoted_semicolon(stmt.sql.strip().removesuffix(";")):
+    if (
+        not body
+        or has_unquoted_semicolon(body)
+        or has_unquoted_semicolon(stmt.sql.strip().removesuffix(";"))
+    ):
         return "Expected a single SQL statement."
     assert stmt.expression is not None
     if stmt.dropped_template_branch_lines or any(
@@ -275,14 +279,21 @@ def _explain_skip_reason(stmt: ParsedStatement, body: str) -> str | None:
         return "Render template variables or bind parameters before requesting an online plan."
     if stmt.default_catalog and not stmt.default_database:
         ast = stmt.get_ast_index()
-        if any(not table.db and table.name.lower() not in ast.cte_names for table in ast.tables if table.name):
+        if any(
+            not table.db and table.name.lower() not in ast.cte_names
+            for table in ast.tables
+            if table.name
+        ):
             return "Select a database in the active catalog or qualify the table names."
     return None
 
 
 def _select_explain_namespace(
-    cursor: Any, dsn_scheme: str, connection_database: str,
-    catalog: str | None, database: str | None,
+    cursor: Any,
+    dsn_scheme: str,
+    connection_database: str,
+    catalog: str | None,
+    database: str | None,
 ) -> None:
     if database:
         dsn_catalog, _, _ = connection_database.rpartition(".")
@@ -320,7 +331,9 @@ def explain_statements_with_report(
         ):
             reason = "Suppressed by an LE001 directive."
         if reason:
-            report.skipped.append({"file_path": stmt.file_path, "line": stmt.start_line, "reason": reason})
+            report.skipped.append(
+                {"file_path": stmt.file_path, "line": stmt.start_line, "reason": reason}
+            )
         else:
             pending.append((stmt, body))
 
@@ -339,7 +352,9 @@ def explain_statements_with_report(
         connection_factory = pymysql.connect
 
     # Each group starts from the DSN context, including groups with no USE in their source file.
-    for (catalog, database), group in groupby(pending, key=lambda item: (item[0].default_catalog, item[0].default_database)):
+    for (catalog, database), group in groupby(
+        pending, key=lambda item: (item[0].default_catalog, item[0].default_database)
+    ):
         conn = connection_factory(
             host=info.host,
             port=info.port,
@@ -382,13 +397,18 @@ def explain_statements_with_report(
                             )
                         )
                     else:
-                        report.plans.append({
-                            "file_path": stmt.file_path,
-                            "line": stmt.start_line,
-                            "catalog": catalog,
-                            "database": database or (None if catalog else info.database),
-                            "plan": "\n".join("\t".join(str(cell) if cell is not None else "" for cell in row) for row in rows),
-                        })
+                        report.plans.append(
+                            {
+                                "file_path": stmt.file_path,
+                                "line": stmt.start_line,
+                                "catalog": catalog,
+                                "database": database or (None if catalog else info.database),
+                                "plan": "\n".join(
+                                    "\t".join(str(cell) if cell is not None else "" for cell in row)
+                                    for row in rows
+                                ),
+                            }
+                        )
         finally:
             conn.close()
 

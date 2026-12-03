@@ -153,7 +153,9 @@ def run_audit_with_report(
         elif is_primary:
             parsed_clean += 1
 
-        _collect_table_resolution_gaps(stmt, catalog, missing_tables, ambiguous_tables, resolved_tables)
+        _collect_table_resolution_gaps(
+            stmt, catalog, missing_tables, ambiguous_tables, resolved_tables
+        )
         for branch_line in stmt.dropped_template_branch_lines:
             item = {
                 "rule_id": "TEMPLATE",
@@ -235,7 +237,10 @@ def run_audit_with_report(
     for conflict in getattr(catalog, "schema_conflicts", ()):
         if target_files is not None:
             conflict_files = conflict.get("source_files", [conflict.get("file_path")])
-            if not target_files.intersection(conflict_files) and str(conflict.get("table", "")).lower() not in resolved_tables:
+            if (
+                not target_files.intersection(conflict_files)
+                and str(conflict.get("table", "")).lower() not in resolved_tables
+            ):
                 continue
         ik = (
             conflict.get("rule_id"),

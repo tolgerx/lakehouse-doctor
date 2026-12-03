@@ -57,10 +57,16 @@ def clear_parse_cache() -> None:
 def diagnostic_fingerprint(diag: Diagnostic) -> str:
     """Return a stable line-number-independent fingerprint for baseline comparisons."""
     norm_snippet = " ".join(diag.sql_snippet.split())
-    raw = json.dumps((
-        diag.rule_id.upper(), diag.file_path, norm_snippet, " ".join(diag.message.split()),
-        *(" ".join(part.split()) for part in diag.baseline_context),
-    ), ensure_ascii=False).encode()
+    raw = json.dumps(
+        (
+            diag.rule_id.upper(),
+            diag.file_path,
+            norm_snippet,
+            " ".join(diag.message.split()),
+            *(" ".join(part.split()) for part in diag.baseline_context),
+        ),
+        ensure_ascii=False,
+    ).encode()
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
@@ -69,7 +75,11 @@ def load_baseline(path: Path) -> tuple[int, Counter[str]]:
     data: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
     version = data.get("version", 1) if isinstance(data, dict) else None
     fps = data.get("fingerprints") if isinstance(data, dict) else None
-    if version not in (1, 2) or not isinstance(fps, list) or not all(isinstance(item, str) for item in fps):
+    if (
+        version not in (1, 2)
+        or not isinstance(fps, list)
+        or not all(isinstance(item, str) for item in fps)
+    ):
         raise ValueError(f"Invalid baseline file format: '{path}'")
     return version, Counter(fps)
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import deque
 from typing import Any
 
 from sqlglot import exp
@@ -212,7 +212,9 @@ def _resolve_column_in_scope(
     if qual:
         if qual in sub_lookup:
             for src_tbl, src_col, sub_type, sub_tx in sub_lookup[qual].get(col_name.lower(), []):
-                combined = "DERIVED" if (proj_type == "DERIVED" or sub_type == "DERIVED") else "DIRECT"
+                combined = (
+                    "DERIVED" if (proj_type == "DERIVED" or sub_type == "DERIVED") else "DIRECT"
+                )
                 _merge_source_ref(resolved, (src_tbl, src_col, combined, transform_sql or sub_tx))
         elif qual in table_sources:
             tbl_name = table_sources[qual]
@@ -230,7 +232,9 @@ def _resolve_column_in_scope(
         lk = src_key.lower()
         if lk in sub_lookup and col_name.lower() in sub_lookup[lk]:
             for src_tbl, src_col, sub_type, sub_tx in sub_lookup[lk][col_name.lower()]:
-                combined = "DERIVED" if (proj_type == "DERIVED" or sub_type == "DERIVED") else "DIRECT"
+                combined = (
+                    "DERIVED" if (proj_type == "DERIVED" or sub_type == "DERIVED") else "DIRECT"
+                )
                 _merge_source_ref(resolved, (src_tbl, src_col, combined, transform_sql or sub_tx))
             matched = True
             break
@@ -570,51 +574,17 @@ def _extract_target_and_query(
     return None
 
 
-def _is_single_source_overwrite(stmt: ParsedStatement, query: exp.Expression) -> bool:
-    """Recognize full overwrites whose SELECT cannot change source cardinality."""
-    expr = stmt.expression
-    if not isinstance(expr, exp.Insert) or not expr.args.get("overwrite"):
-        return False
-    if any(value for key, value in expr.args.items() if key not in {"this", "expression", "overwrite"}):
-        return False
-    target = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
-    if not isinstance(target, exp.Table) or target.args.get("partition"):
-        return False
-    if not isinstance(query, exp.Select) or any(
-        value for key, value in query.args.items() if key not in {"expressions", "from_", "from"}
-    ):
-        return False
-    from_clause = query.args.get("from_") or query.args.get("from")
-    source = from_clause.this if isinstance(from_clause, exp.From) else None
-    return (
-        isinstance(source, exp.Table)
-        and isinstance(source.this, exp.Identifier)
-        and not any(value for key, value in source.args.items() if key not in {"this", "db", "catalog", "alias"})
-        and all(isinstance(proj.unalias(), (exp.Column, exp.Star)) for proj in query.expressions)
-        and not any(any(star.args.values()) for star in query.find_all(exp.Star))
-    )
-
-
 def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> LineageGraph:
     """Build project-wide table and column-level lineage from parsed SQL statements."""
     table_set: set[str] = {s.full_name for s in catalog.all_tables()}
     view_set: set[str] = set()
     table_edges_set: set[TableEdge] = set()
     column_edges_set: set[ColumnEdge] = set()
-    row_preserving_overwrites: dict[str, str] = {}
-    writer_counts: Counter[str] = Counter()
 
     extracted_stmts: list[tuple[ParsedStatement, str, list[str] | None, exp.Expression]] = []
     for stmt in statements:
         if stmt.expression is None or parse_table_ddl(stmt) is not None:
             continue
-        if isinstance(stmt.expression, (exp.Delete, exp.Update, exp.Merge, exp.TruncateTable)):
-            node = stmt.expression.this
-            targets = stmt.expression.expressions if isinstance(stmt.expression, exp.TruncateTable) else [node]
-            for target in targets:
-                if isinstance(target, exp.Table):
-                    name = _canonical_table_name(target, catalog, stmt.default_catalog, stmt.default_database)
-                    writer_counts[name.lower()] += 1
         extracted = _extract_target_and_query(
             stmt.expression,
             catalog,
@@ -624,7 +594,6 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         if extracted is None:
             continue
         target_table, target_cols, query_expr = extracted
-        writer_counts[target_table.lower()] += 1
         if query_expr is None:
             continue
         if _is_view_or_temp_target(stmt.expression):
@@ -712,16 +681,6 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
             and not has_unresolved_star
             and len(projected) != len(target_cols)
         )
-        if (
-            writer_counts[target_table.lower()] == 1
-            and len(src_tables) == 1
-            and not has_unresolved_star
-            and not has_insert_mismatch
-            and _is_single_source_overwrite(stmt, query_expr)
-        ):
-            source_table = next(iter(src_tables))
-            if source_table.lower() != target_table.lower():
-                row_preserving_overwrites[target_table.lower()] = source_table
         if has_insert_mismatch:
             warnings_raw.append(
                 {
@@ -734,6 +693,17 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                     ),
                 }
             )
+        elif has_unresolved_star and not has_invalid_union:
+            warnings_raw.append(
+                {
+                    "file_path": stmt.file_path,
+                    "target_table": target_table,
+                    "reason": (
+                        f"Unresolved `SELECT *` writing into `{target_table}` (missing source DDL); "
+                        "column-level lineage edges for `*` were skipped."
+                    ),
+                }
+            )
 
         if not has_invalid_union and not has_insert_mismatch:
             for idx, (out_name, srcs, tx_sql) in enumerate(projected):
@@ -742,7 +712,9 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                         # Unknown `*` makes all subsequent positional offsets unreliable
                         break
                     continue
-                dest_col = target_cols[idx] if (target_cols and idx < len(target_cols)) else out_name
+                dest_col = (
+                    target_cols[idx] if (target_cols and idx < len(target_cols)) else out_name
+                )
                 for src_tbl, src_col, edge_type, src_tx in srcs:
                     if src_tbl == target_table:
                         continue
@@ -821,7 +793,6 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         catalog=catalog,
         views=sorted(view_set),
         warnings=dedup_warnings,
-        row_preserving_overwrites=row_preserving_overwrites,
     )
 
 
@@ -907,7 +878,9 @@ def _analyze_column_impact(
     start_key = (root_table.lower(), root_column.lower())
     visited: set[tuple[str, str]] = {start_key}
     start_label = f"{root_table}.{root_column}"
-    queue: deque[tuple[str, str, int, list[str]]] = deque([(root_table, root_column, 0, [start_label])])
+    queue: deque[tuple[str, str, int, list[str]]] = deque(
+        [(root_table, root_column, 0, [start_label])]
+    )
     affected: list[ImpactNode] = []
 
     while queue:

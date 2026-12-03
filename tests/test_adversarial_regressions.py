@@ -11,7 +11,6 @@ from sqlglot import exp
 
 from lakehouse_doctor.catalog import build_catalog, parse_table_ddl
 from lakehouse_doctor.cli import _write_output
-from lakehouse_doctor.formatters import compute_audit_scorecard
 from lakehouse_doctor.mcp_server import LakehouseMcpServer
 from lakehouse_doctor.models import Diagnostic, Severity, infer_layer
 from lakehouse_doctor.parser import parse_sql_text
@@ -232,7 +231,9 @@ def test_negative_corpus_eliminates_high_frequency_false_positives() -> None:
     assert "WHERE dt = '2026-12-01'" in sanitized
     assert "WHERE dt >= '2026-11-01'" not in sanitized
     stmts_j = parse_sql_text(base_ddl + jinja_sql)
-    assert not [d for d in run_audit(stmts_j, build_catalog(stmts_j)) if d.severity == Severity.CRITICAL]
+    assert not [
+        d for d in run_audit(stmts_j, build_catalog(stmts_j)) if d.severity == Severity.CRITICAL
+    ]
 
 
 def test_lh202_rejects_is_not_null_and_multi_table_unqualified_leak() -> None:
@@ -247,23 +248,22 @@ def test_lh202_rejects_is_not_null_and_multi_table_unqualified_leak() -> None:
     assert any(d.rule_id == "LH202" for d in d_null)
 
     # Single unqualified `dt = ...` in two partitioned tables cannot silently satisfy both
-    d_multi = _audit(ddl + "\nSELECT a.id FROM ods_a a JOIN ods_b b ON a.id = b.id WHERE dt = '2026-12-01';")
+    d_multi = _audit(
+        ddl + "\nSELECT a.id FROM ods_a a JOIN ods_b b ON a.id = b.id WHERE dt = '2026-12-01';"
+    )
     assert any(d.rule_id == "LH202" for d in d_multi)
 
 
 def test_normalized_scorecard_mcp_safeguards_and_broken_pipe() -> None:
-    # 800 tables with 800 INFO (missing comments) should not collapse to 0/100 F
-    info_diags = [
-        Diagnostic("LH105", Severity.INFO, "t", "m", "s", f"t{i}.sql", 1) for i in range(800)
-    ]
-    sc = compute_audit_scorecard(info_diags, statement_count=800)
-    assert sc["score"] >= 90
-    assert sc["grade"] == "A"
-
     # MCP initialize negotiates protocolVersion safely
     server = LakehouseMcpServer()
     init_resp = server.handle_message(
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2099-01-01"}}
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2099-01-01"},
+        }
     )
     assert init_resp["result"]["protocolVersion"] == "2025-03-26"
 

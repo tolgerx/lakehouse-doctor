@@ -23,16 +23,23 @@ def test_ecommerce_end_to_end_lineage_and_impact() -> None:
     assert ("dwd_order_detail", "dws_user_order_1d") in table_pairs
     assert ("dws_user_order_1d", "ads_gmv_dashboard") in table_pairs
 
-    downstream = analyze_impact(graph, "ods_orders", target_column="pay_amount", direction="downstream")
+    downstream = analyze_impact(
+        graph, "ods_orders", target_column="pay_amount", direction="downstream"
+    )
     paths = {" -> ".join(n.path) for n in downstream.affected}
     assert "ods_orders.pay_amount -> dwd_order_detail.pay_amount" in paths
-    assert "ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv" in paths
+    assert (
+        "ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv"
+        in paths
+    )
     assert (
         "ods_orders.pay_amount -> dwd_order_detail.pay_amount -> dws_user_order_1d.total_gmv -> ads_gmv_dashboard.total_gmv"
         in paths
     )
 
-    upstream = analyze_impact(graph, "ads_gmv_dashboard", target_column="total_gmv", direction="upstream")
+    upstream = analyze_impact(
+        graph, "ads_gmv_dashboard", target_column="total_gmv", direction="upstream"
+    )
     upstream_cols = {f"{n.table}.{n.column}" for n in upstream.affected}
     assert "dws_user_order_1d.total_gmv" in upstream_cols
     assert "dwd_order_detail.pay_amount" in upstream_cols

@@ -22,7 +22,9 @@ def test_agent_skills_frontmatter_and_cli_references() -> None:
         assert fm is not None, f"Missing YAML frontmatter in {sf}"
         header = fm.group(1)
         assert re.search(r"^name:\s*\S+", header, re.MULTILINE), f"Missing name in {sf}"
-        assert re.search(r"^description:\s*.+", header, re.MULTILINE), f"Missing description in {sf}"
+        assert re.search(r"^description:\s*.+", header, re.MULTILINE), (
+            f"Missing description in {sf}"
+        )
         assert "lh-doctor" in text, f"Skill {sf} should reference lh-doctor verification"
 
 

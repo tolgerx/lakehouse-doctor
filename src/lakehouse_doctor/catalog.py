@@ -406,7 +406,10 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
         return None
 
     # Skip CREATE TABLE ... AS SELECT for catalog DDL extraction unless it also defines schema
-    if re.search(r"\)\s*AS\s+SELECT\b|\bAS\s+SELECT\b", clean, re.IGNORECASE) and "(" not in clean.split("AS", 1)[0]:
+    if (
+        re.search(r"\)\s*AS\s+SELECT\b|\bAS\s+SELECT\b", clean, re.IGNORECASE)
+        and "(" not in clean.split("AS", 1)[0]
+    ):
         return None
 
     parts = _split_dotted_name(header_match.group(1))
@@ -436,7 +439,11 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
     if not columns:
         columns = _extract_columns_from_ast(stmt.expression)
 
-    if not columns and stmt.expression is None and not re.search(r"\bLIKE\b", clean[after_header_idx:], re.IGNORECASE):
+    if (
+        not columns
+        and stmt.expression is None
+        and not re.search(r"\bLIKE\b", clean[after_header_idx:], re.IGNORECASE)
+    ):
         return None
 
     # Properties from both PROPERTIES (...) and WITH (...)
@@ -462,9 +469,7 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
 
     if not key_columns and "primary-key" in properties:
         key_columns = [
-            _strip_ident(c)
-            for c in properties["primary-key"].split(",")
-            if _strip_ident(c)
+            _strip_ident(c) for c in properties["primary-key"].split(",") if _strip_ident(c)
         ]
 
     # Partition columns (expression partitioning resolves to the underlying column)
@@ -540,7 +545,7 @@ def is_create_table_statement(stmt: ParsedStatement) -> bool:
     open_idx = clean.find("(", header_match.end())
     if open_idx == -1:
         return False
-    between = clean[header_match.end():open_idx].strip()
+    between = clean[header_match.end() : open_idx].strip()
     if between and not between.upper().startswith("LIKE"):
         return False
     if not _has_balanced_parens(clean):
@@ -664,7 +669,9 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
                         name=old_info.name,
                         data_type=col_info.data_type,
                         normalized_type=col_info.normalized_type,
-                        comment=col_info.comment if col_info.comment is not None else old_info.comment,
+                        comment=col_info.comment
+                        if col_info.comment is not None
+                        else old_info.comment,
                         nullable=col_info.nullable,
                     )
                     changed = True
@@ -698,9 +705,12 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
         return None
 
     full_ref = format_table_ref(tbl_node)
-    if catalog.resolve_in_context(
-        full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database
-    )[1] != "missing":
+    if (
+        catalog.resolve_in_context(
+            full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database
+        )[1]
+        != "missing"
+    ):
         return None
 
     src_tables: dict[str, TableSchema] = {}
@@ -746,7 +756,11 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
         inferred_type = "UNKNOWN"
         if isinstance(inner, exp.Column) and inner.name:
             qual = inner.table.lower() if inner.table else ""
-            target_s = src_tables.get(qual) if qual else (next(iter(src_tables.values())) if len(src_tables) == 1 else None)
+            target_s = (
+                src_tables.get(qual)
+                if qual
+                else (next(iter(src_tables.values())) if len(src_tables) == 1 else None)
+            )
             if target_s is not None:
                 cinfo = target_s.get_column(inner.name)
                 if cinfo is not None:
@@ -780,7 +794,10 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
 
 def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
     return (
-        tuple((k.lower(), _canonical_data_type(v.data_type), v.nullable) for k, v in schema.columns.items()),
+        tuple(
+            (k.lower(), _canonical_data_type(v.data_type), v.nullable)
+            for k, v in schema.columns.items()
+        ),
         schema.table_model,
         tuple(c.lower() for c in schema.key_columns),
         tuple(c.lower() for c in schema.partition_columns),
@@ -858,7 +875,8 @@ def _record_schema_conflict(
             "branch": branch_cols[k][1].data_type,
         }
         for k in sorted(primary_cols.keys() & branch_cols.keys())
-        if _canonical_data_type(primary_cols[k][1].data_type) != _canonical_data_type(branch_cols[k][1].data_type)
+        if _canonical_data_type(primary_cols[k][1].data_type)
+        != _canonical_data_type(branch_cols[k][1].data_type)
     }
 
     for existing in catalog.schema_conflicts:
@@ -868,7 +886,9 @@ def _record_schema_conflict(
             and str(existing.get("table", "")).lower() == table_name.lower()
         ):
             merged_branch = sorted(set(existing.get("branch_only_columns", [])) | set(branch_only))
-            merged_primary = sorted(set(existing.get("primary_only_columns", [])) | set(primary_only))
+            merged_primary = sorted(
+                set(existing.get("primary_only_columns", [])) | set(primary_only)
+            )
             merged_types = {**existing.get("type_diffs", {}), **type_diffs}
             existing["branch_only_columns"] = merged_branch
             existing["primary_only_columns"] = merged_primary
@@ -905,19 +925,34 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
         schema = parse_table_ddl(stmt)
         if schema is not None:
             previous = catalog.tables.get(schema.full_name.lower())
-            if previous is not None and previous.source_file != schema.source_file:
-                catalog.schema_conflicts.append({
-                    "rule_id": "CATALOG",
-                    "file_path": schema.source_file,
-                    "line": schema.start_line,
-                    "table": schema.full_name,
-                    "source_files": [previous.source_file, schema.source_file],
-                    "reason": (
+            if previous is not None:
+                same_file = previous.source_file == schema.source_file
+                source_files = (
+                    [schema.source_file]
+                    if same_file
+                    else [previous.source_file, schema.source_file]
+                )
+                reason = (
+                    f"Duplicate CREATE TABLE for `{schema.full_name}` in `{schema.source_file}` "
+                    f"(lines {previous.start_line} and {schema.start_line}). "
+                    f"The catalog uses the later definition at line {schema.start_line}."
+                    if same_file
+                    else (
                         f"Duplicate CREATE TABLE for `{schema.full_name}` in "
                         f"`{previous.source_file}` and `{schema.source_file}`. "
                         f"The catalog uses the later definition at `{schema.source_file}:{schema.start_line}`."
-                    ),
-                })
+                    )
+                )
+                catalog.schema_conflicts.append(
+                    {
+                        "rule_id": "CATALOG",
+                        "file_path": schema.source_file,
+                        "line": schema.start_line,
+                        "table": schema.full_name,
+                        "source_files": source_files,
+                        "reason": reason,
+                    }
+                )
             catalog.add(schema.clone())
         else:
             non_create_stmts.append(stmt)

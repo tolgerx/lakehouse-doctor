@@ -13,7 +13,9 @@ _SINGLE_QUOTE_TOKEN_RE = re.compile(r"\\.|''|'")
 _DOUBLE_QUOTE_TOKEN_RE = re.compile(r'\\.|""|"')
 _TEMPLATE_QUOTED = r"'(?:\\.|[^'\\])*'" r'|"(?:\\.|[^"\\])*"'
 _TEMPLATE_END_RE = {
-    token: re.compile(rf"""(?:{_TEMPLATE_QUOTED}|(?!{re.escape(end)})[^'"])*{re.escape(end)}""", re.DOTALL)
+    token: re.compile(
+        rf"""(?:{_TEMPLATE_QUOTED}|(?!{re.escape(end)})[^'"])*{re.escape(end)}""", re.DOTALL
+    )
     for token, end in (("{%", "%}"), ("{{", "}}"), ("$[", "]"))
 }
 
@@ -151,7 +153,9 @@ def strip_non_hint_comments_scanned(text: str) -> str:
 
 def has_unquoted_semicolon(text: str) -> bool:
     """Return True if `text` contains `;` in an active SQL code segment."""
-    return any(";" in text[start:end] for kind, start, end in iter_sql_segments(text) if kind == "code")
+    return any(
+        ";" in text[start:end] for kind, start, end in iter_sql_segments(text) if kind == "code"
+    )
 
 
 def extract_balanced_parens_checked(text: str, open_idx: int) -> tuple[str, int, bool]:

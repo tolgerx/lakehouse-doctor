@@ -137,7 +137,9 @@ def test_known_star_overflow_stops_without_inventing_columns_and_three_branch_un
     """
     u_stmts = parse_sql_text(union3_sql)
     u_graph = build_lineage(u_stmts, build_catalog(u_stmts))
-    edge_map = {e.source_table: e.transform for e in u_graph.column_edges if e.target_table == "dst"}
+    edge_map = {
+        e.source_table: e.transform for e in u_graph.column_edges if e.target_table == "dst"
+    }
     assert edge_map == {"t1": "a1", "t2": "a2 * 2", "t3": "a3"}
 
     # Mismatched UNION ALL (3 cols vs 4 cols / 2 cols) must emit warning and ZERO cross-mismatched column edges

@@ -19,7 +19,12 @@ def test_mcp_lifecycle_and_all_tools() -> None:
     profile_file = str(_repo_root() / "examples" / "profiles" / "doris_skewed_broadcast_join.txt")
 
     init_resp = server.handle_message(
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"},
+        }
     )
     assert init_resp["result"]["serverInfo"]["name"] == "lakehouse-doctor"
     assert server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
@@ -49,8 +54,7 @@ def test_mcp_lifecycle_and_all_tools() -> None:
     assert "structuredContent" not in r_audit["result"]
     audit_data = json.loads(r_audit["result"]["content"][0]["text"])
     assert audit_data["summary"]["critical"] == 3
-    assert "scorecard" in audit_data["summary"]
-    assert "grade" in audit_data["summary"]["scorecard"]
+    assert "scorecard" not in audit_data["summary"]
 
     r_inline = server.handle_message(
         {
@@ -144,7 +148,12 @@ def test_mcp_lifecycle_and_all_tools() -> None:
 
     # Error handling & unknown method
     err_tool = server.handle_message(
-        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "nope", "arguments": {}}}
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {"name": "nope", "arguments": {}},
+        }
     )
     assert err_tool["result"]["isError"] is True
 
@@ -161,7 +170,11 @@ def test_mcp_stdio_ndjson_and_content_length_framing() -> None:
     )
     ndjson_out = io.BytesIO()
     serve_stdio(ndjson_in, ndjson_out)
-    lines = [json.loads(line) for line in ndjson_out.getvalue().decode("utf-8").splitlines() if line.strip()]
+    lines = [
+        json.loads(line)
+        for line in ndjson_out.getvalue().decode("utf-8").splitlines()
+        if line.strip()
+    ]
     assert len(lines) == 2
     assert lines[0]["id"] == 1
     assert len(lines[1]["result"]["tools"]) == 6

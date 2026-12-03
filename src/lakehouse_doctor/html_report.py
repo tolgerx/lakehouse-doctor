@@ -336,7 +336,4 @@ def render_lineage_html(graph: LineageGraph, title: str = "Lakehouse Doctor - Li
     graph_json = json.dumps(graph.to_dict(), ensure_ascii=False)
     # Prevent accidental `</script>` breakouts in embedded JSON
     safe_json = graph_json.replace("</", "<\\/")
-    return (
-        _HTML_TEMPLATE.replace("__TITLE__", escape(title))
-        .replace("__GRAPH_JSON__", safe_json)
-    )
+    return _HTML_TEMPLATE.replace("__TITLE__", escape(title)).replace("__GRAPH_JSON__", safe_json)

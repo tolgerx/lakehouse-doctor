@@ -248,7 +248,6 @@ def render_profile_html(
 ) -> str:
     """Render a zero-CDN interactive HTML flame-tree report for a Query Profile."""
     report_json = json.dumps(report.to_dict(), ensure_ascii=False).replace("</", "<\\/")
-    return (
-        _PROFILE_HTML_TEMPLATE.replace("__TITLE__", escape(title))
-        .replace("__REPORT_JSON__", report_json)
+    return _PROFILE_HTML_TEMPLATE.replace("__TITLE__", escape(title)).replace(
+        "__REPORT_JSON__", report_json
     )

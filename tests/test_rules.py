@@ -46,7 +46,12 @@ def test_lh203_checks_comparisons_against_literals() -> None:
     ddl = "CREATE TABLE orders (id BIGINT, user_id VARCHAR(30), dt DATE);"
     for predicate in ("id = 'abc'", "123 = user_id", "user_id > -123"):
         assert "LH203" in _rule_ids(f"SELECT id FROM orders WHERE {predicate};", ddl)
-    for predicate in ("id = -123", "user_id = '2026-12-03'", "dt = '2026-12-03'", "id = CAST('12' AS BIGINT)"):
+    for predicate in (
+        "id = -123",
+        "user_id = '2026-12-03'",
+        "dt = '2026-12-03'",
+        "id = CAST('12' AS BIGINT)",
+    ):
         assert "LH203" not in _rule_ids(f"SELECT id FROM orders WHERE {predicate};", ddl)
 
 
@@ -274,8 +279,12 @@ def test_lh210_unknown_columns() -> None:
     )
     DUPLICATE KEY(order_id) COMMENT 'ods' PARTITION BY RANGE(dt) () DISTRIBUTED BY HASH(order_id) BUCKETS 4;
     """
-    assert "LH210" in _rule_ids("SELECT order_id, dtt, pay_amount FROM ods_order WHERE dt = '2026-11-01';", ddl)
-    assert "LH210" in _rule_ids("SELECT o.order_id, o.bad_col FROM ods_order o WHERE o.dt = '2026-11-01';", ddl)
+    assert "LH210" in _rule_ids(
+        "SELECT order_id, dtt, pay_amount FROM ods_order WHERE dt = '2026-11-01';", ddl
+    )
+    assert "LH210" in _rule_ids(
+        "SELECT o.order_id, o.bad_col FROM ods_order o WHERE o.dt = '2026-11-01';", ddl
+    )
     assert "LH210" not in _rule_ids(
         "SELECT order_id, SUM(pay_amount) AS gmv FROM ods_order WHERE dt = '2026-11-01' GROUP BY order_id ORDER BY gmv DESC LIMIT 10;",
         ddl,
@@ -346,3 +355,14 @@ def test_lh212_unpartitioned_insert_overwrite() -> None:
     assert "LH212" in _rule_ids(bad, ddl)
     assert "LH212" not in _rule_ids(good_part, ddl)
     assert "LH212" not in _rule_ids(good_into, ddl)
+
+
+def test_lh203_checks_in_between_and_having() -> None:
+    ddl = "CREATE TABLE orders (id BIGINT, dt DATE, name VARCHAR(30));"
+    assert "LH203" in _rule_ids("SELECT id FROM orders WHERE id IN (1, 'a');", ddl)
+    assert "LH203" in _rule_ids("SELECT id FROM orders WHERE id BETWEEN 1 AND 'x';", ddl)
+    assert "LH203" in _rule_ids("SELECT id FROM orders GROUP BY id HAVING id = 'x';", ddl)
+    assert "LH203" not in _rule_ids(
+        "SELECT id FROM orders WHERE id IN (1, 2) AND dt BETWEEN '2026-12-01' AND '2026-12-07' GROUP BY id HAVING id > 0;",
+        ddl,
+    )

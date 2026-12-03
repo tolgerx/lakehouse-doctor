@@ -86,10 +86,11 @@ def test_profile_diff_comparability_and_ai_json_budgets(tmp_path: Path, capsys) 
     diff_tables = diff_profiles(p_orders, p_users)
     assert diff_tables.comparable is False
     assert diff_tables.speedup_ratio is None
+    assert diff_tables.delta_total_ms is None
     assert diff_tables.resolved_findings == []
     assert diff_tables.new_findings == []
     assert any("No overlapping operators" in w for w in diff_tables.comparability_warnings)
-    assert all(d.status in {"removed", "added"} for d in diff_tables.operator_diffs)
+    assert diff_tables.operator_diffs == []
 
     diff_garbage = diff_profiles(p_orders, "not a query profile at all\njust noise")
     assert diff_garbage.comparable is False
@@ -100,9 +101,9 @@ def test_profile_diff_comparability_and_ai_json_budgets(tmp_path: Path, capsys) 
     raw_doris = (repo_root / "examples" / "profiles" / "doris_skewed_broadcast_join.txt").read_text(
         encoding="utf-8"
     )
-    tuned = (repo_root / "examples" / "profiles" / "doris_skewed_broadcast_join_tuned.txt").read_text(
-        encoding="utf-8"
-    )
+    tuned = (
+        repo_root / "examples" / "profiles" / "doris_skewed_broadcast_join_tuned.txt"
+    ).read_text(encoding="utf-8")
     report = analyze_profile(raw_doris)
     ai_default = report.to_ai_summary_dict()
     assert ai_default["compression_stats"]["summary_chars"] < report.raw_char_count
