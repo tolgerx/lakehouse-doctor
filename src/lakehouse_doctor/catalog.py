@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
+from itertools import chain
 from typing import Any
 
 from sqlglot import exp
@@ -16,52 +18,66 @@ from .models import (
     normalize_type_family,
 )
 from .sql_scanner import (
+    TABLE_DDL_HEADER_RE,
+    blank_non_newlines,
     blank_sql_comments,
     extract_balanced_parens_checked,
     has_balanced_parens,
+    iter_sql_segments,
 )
 
-_CREATE_TABLE_RE = re.compile(
-    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|REPLACE\s+)(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.$]+)",
-    re.IGNORECASE | re.DOTALL,
-)
 _MODEL_KEY_RE = re.compile(
-    r"\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(([^)]*)\)",
-    re.IGNORECASE | re.DOTALL,
+    r"\b(DUPLICATE|UNIQUE|AGGREGATE|PRIMARY)\s+KEY\s*\(([^)]*)\)", re.IGNORECASE | re.DOTALL,
 )
 _PARTITION_BY_KW_RE = re.compile(r"\bPARTITION(?:ED)?\s+BY\b", re.IGNORECASE)
 _PARTITION_RANGE_LIST_RE = re.compile(r"^\s*(?:RANGE|LIST)\b\s*", re.IGNORECASE)
 _PARTITION_DATE_TRUNC_RE = re.compile(r"^\s*DATE_TRUNC\b\s*", re.IGNORECASE)
 _IDENT_RE = re.compile(r"^[`\w.]+$")
-_GENERIC_TYPE_BEFORE_ANGLE_RE = re.compile(
-    r"\b(?:ARRAY|MAP|STRUCT|ROW|MULTISET|LIST)\s*$",
-    re.IGNORECASE,
+_DDL_DELIMITER_RE = re.compile(
+    r"\b(?:ARRAY|MAP|STRUCT|ROW|MULTISET|LIST)\s*<|[(),>]", re.IGNORECASE,
 )
 _DISTRIBUTED_HASH_RE = re.compile(
     r"\bDISTRIBUTED\s+BY\s+HASH\s*\(([^)]+)\)(?:\s*BUCKETS\s+(AUTO|\d+))?",
     re.IGNORECASE | re.DOTALL,
 )
 _DISTRIBUTED_RANDOM_RE = re.compile(
-    r"\bDISTRIBUTED\s+BY\s+RANDOM\s*BUCKETS\s+(AUTO|\d+)",
-    re.IGNORECASE | re.DOTALL,
+    r"\bDISTRIBUTED\s+BY\s+RANDOM\b(?:\s+BUCKETS\s+(AUTO|\d+))?", re.IGNORECASE | re.DOTALL,
 )
 _KV_PAIR_RE = re.compile(
-    r"""['"]([^'"]+)['"]\s*=\s*['"]([^'"]*)['"]""",
-    re.DOTALL,
+    r"""['"]([^'"]+)['"]\s*=\s*['"]([^'"]*)['"]""", re.DOTALL,
 )
 _TABLE_COMMENT_RE = re.compile(
-    r"\bCOMMENT\s*=?\s*(['\"])((?:\\.|(?!\1).)*)\1",
-    re.IGNORECASE | re.DOTALL,
+    r"\bCOMMENT\s*=?\s*(['\"])((?:\\.|\1\1|(?!\1).)*)\1", re.IGNORECASE | re.DOTALL,
 )
 _COL_COMMENT_RE = re.compile(
-    r"\bCOMMENT\s+(['\"])((?:\\.|(?!\1).)*)\1",
-    re.IGNORECASE | re.DOTALL,
+    r"\bCOMMENT\s+(['\"])((?:\\.|\1\1|(?!\1).)*)\1", re.IGNORECASE | re.DOTALL,
 )
+_COMMENT_KW_RE = re.compile(r"\bCOMMENT\b", re.IGNORECASE)
+_WITH_PROPERTIES_RE = re.compile(r"\bWITH\s*\(", re.IGNORECASE)
+_TABLE_PROPERTIES_RE = re.compile(r"\b(?:TBL)?PROPERTIES\s*\(", re.IGNORECASE)
+_CONSTRAINT_RE = re.compile(
+    r"^\s*(?:PRIMARY|UNIQUE|CONSTRAINT|FOREIGN|CHECK|WATERMARK|PERIOD)\b|^\s*(?:KEY|INDEX)\s+(?:\w+\s+)?\(",
+    re.IGNORECASE,
+)
+_COLUMN_DEF_RE = re.compile(r'^\s*(`(?:``|[^`])+`|"(?:""|[^"])+"|\w+)\s+(.+)$', re.DOTALL)
+_COLUMN_TYPE_RE = re.compile(
+    r"^(?:(DOUBLE)\s+PRECISION|(NATIONAL\s+CHARACTER|CHARACTER|CHAR|BIT)\s+VARYING|([A-Za-z_]\w*))\b",
+    re.IGNORECASE,
+)
+_TYPE_ARGUMENTS_RE = re.compile(r"\s*([(<])")
+_TYPE_SUFFIX_RE = re.compile(r"\s+(?:UNSIGNED|SIGNED|(?:WITH(?:\s+LOCAL)?|WITHOUT)\s+TIME\s+ZONE)\b", re.IGNORECASE)
+_ANGLE_RE = re.compile(r"[<>]")
+_PAREN_RE = re.compile(r"[()]")
+_NOT_NULL_RE = re.compile(r"\bNOT\s+NULL\b", re.IGNORECASE)
+_COLUMN_BLOCK_RE = re.compile(r"\s*(?:LIKE\s*)?\(", re.IGNORECASE)
+_AS_QUERY_RE = re.compile(r"\bAS\s+(?:SELECT|WITH)\b", re.IGNORECASE)
 
 
 def _strip_ident(name: str) -> str:
-    return name.strip("`\"' ")
+    name = name.strip()
+    if len(name) >= 2 and name[0] == name[-1] and name[0] in "`\"'":
+        return name[1:-1].replace(name[0] * 2, name[0])
+    return name.strip("`\"'")
 
 
 def _split_dotted_name(raw: str) -> list[str]:
@@ -69,9 +85,14 @@ def _split_dotted_name(raw: str) -> list[str]:
     return [_strip_ident(part) for part in raw.split(".")]
 
 
-def _blank_sql_comments(text: str) -> str:
-    """Replace `--`, `#`, and `/* */` comments with spaces, preserving length and newlines."""
-    return blank_sql_comments(text, keep_hints=False)
+def _blank_string_literals(text: str) -> str:
+    if "'" not in text and '"' not in text and "$$" not in text:
+        return text
+    return "".join(
+        blank_non_newlines(text[start:end]) if kind in {"single", "double", "dollar"}
+        else text[start:end]
+        for kind, start, end in iter_sql_segments(text)
+    )
 
 
 def _first_bare_identifier(args_text: str) -> str | None:
@@ -87,7 +108,7 @@ def _partition_columns_from_expression(expr_text: str) -> list[str]:
     """Resolve the partition column from `date_trunc(c2, 'day')` / `date_trunc('day', ts)` style specs."""
     func = re.match(r"^\s*[A-Za-z_]\w*\s*\(", expr_text)
     if func:
-        inner, _ = _extract_balanced_parens(expr_text, func.end() - 1)
+        inner, _, _ = extract_balanced_parens_checked(expr_text, func.end() - 1)
         col = _first_bare_identifier(inner)
     else:
         col = _first_bare_identifier(expr_text)
@@ -115,7 +136,7 @@ def _partition_spec(text: str) -> list[tuple[str, str | None]]:
         ident = re.match(r"^\s*([`\w]+)", rest)
         return [(_strip_ident(ident.group(1)), None)] if ident else []
 
-    inner, _ = _extract_balanced_parens(rest, rest.index("("))
+    inner, _, _ = extract_balanced_parens_checked(rest, rest.index("("))
     spec: list[tuple[str, str | None]] = []
     for item in _split_top_level_commas(inner):
         item = item.strip()
@@ -130,80 +151,65 @@ def _partition_spec(text: str) -> list[tuple[str, str | None]]:
     return spec
 
 
-def _extract_balanced_parens_checked(text: str, open_idx: int) -> tuple[str, int, bool]:
-    """Extract content inside `(...)` starting at `open_idx`; return `(inner, close_idx, closed_ok)`."""
-    return extract_balanced_parens_checked(text, open_idx)
-
-
-def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int]:
-    """Extract content inside balanced `(...)` starting at `open_idx`."""
-    inner, close_idx, _ = extract_balanced_parens_checked(text, open_idx)
-    return inner, close_idx
-
-
-def _has_balanced_parens(text: str) -> bool:
-    """Return True if all parentheses in `text` (outside quotes and comments) are balanced."""
-    return has_balanced_parens(text)
-
-
 def _split_top_level_commas(text: str) -> list[str]:
-    """Split a comma-separated DDL body respecting parentheses, angle brackets, and quotes."""
+    """Split a comma-separated DDL body respecting parentheses, generic types, and quotes."""
     parts: list[str] = []
-    paren_depth = 0
-    angle_depth = 0
-    in_single = False
-    in_double = False
-    start = 0
-    n = len(text)
-    i = 0
-
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_single:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
+    paren_depth = angle_depth = start = 0
+    for kind, segment_start, segment_end in iter_sql_segments(text):
+        if kind != "code":
             continue
-        if in_double:
-            if ch == "\\" and nxt:
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "(":
-            paren_depth += 1
-        elif ch == ")":
-            paren_depth = max(0, paren_depth - 1)
-        elif ch == "<":
-            if _GENERIC_TYPE_BEFORE_ANGLE_RE.search(text[:i]):
+        for token in _DDL_DELIMITER_RE.finditer(text, segment_start, segment_end):
+            delimiter = text[token.end() - 1]
+            if delimiter == "(":
+                paren_depth += 1
+            elif delimiter == ")":
+                paren_depth = max(0, paren_depth - 1)
+            elif delimiter == "<":
                 angle_depth += 1
-        elif ch == ">":
-            if angle_depth > 0:
-                angle_depth -= 1
-        elif ch == "," and paren_depth == 0 and angle_depth == 0:
-            chunk = text[start:i].strip()
-            if chunk:
-                parts.append(chunk)
-            start = i + 1
-        i += 1
-
-    tail = text[start:].strip()
-    if tail:
+            elif delimiter == ">":
+                angle_depth = max(0, angle_depth - 1)
+            elif paren_depth == angle_depth == 0:
+                if part := text[start : token.start()].strip():
+                    parts.append(part)
+                start = token.end()
+    if tail := text[start:].strip():
         parts.append(tail)
     return parts
+
+
+def _column_type(rest: str) -> tuple[str, str]:
+    match = _COLUMN_TYPE_RE.match(rest)
+    if not match:
+        return rest.split()[0], "UNKNOWN"
+    end = match.end()
+    if args := _TYPE_ARGUMENTS_RE.match(rest, end):
+        open_idx = args.end() - 1
+        if args[1] == "(":
+            _, close_idx, closed = extract_balanced_parens_checked(rest, open_idx)
+            if closed:
+                end = close_idx + 1
+        else:
+            depth = 0
+            for kind, start, stop in iter_sql_segments(rest, start_pos=open_idx):
+                if kind != "code":
+                    continue
+                for angle in _ANGLE_RE.finditer(rest, start, stop):
+                    depth += 1 if angle[0] == "<" else -1
+                    if depth == 0:
+                        end = angle.end()
+                        break
+                if end > open_idx:
+                    break
+    if suffix := _TYPE_SUFFIX_RE.match(rest, end):
+        end = suffix.end()
+    raw_type = " ".join(rest[:end].split())
+    if match[1]:
+        family = "FLOAT"
+    elif match[2]:
+        family = "STRING" if match[2].upper() != "BIT" else "UNKNOWN"
+    else:
+        family = normalize_type_family(match[3])
+    return ("COMPUTED" if raw_type.upper() == "AS" else raw_type), family
 
 
 def _parse_columns_from_body(body: str) -> dict[str, ColumnInfo]:
@@ -211,56 +217,36 @@ def _parse_columns_from_body(body: str) -> dict[str, ColumnInfo]:
     columns: dict[str, ColumnInfo] = {}
     # Table-level constraints only: a column literally named `key` / `index` must stay a column
     # (`key VARCHAR(10)` is a column, `KEY idx_name (col)` is an index definition).
-    constraint_re = re.compile(
-        r"^\s*(?:PRIMARY|UNIQUE|CONSTRAINT|FOREIGN|CHECK|WATERMARK|PERIOD)\b|^\s*(?:KEY|INDEX)\s+(?:\w+\s+)?\(",
-        re.IGNORECASE,
-    )
-
     for item in _split_top_level_commas(body):
-        if constraint_re.match(item):
+        if _CONSTRAINT_RE.match(item):
             continue
 
         # Extract column name and remainder
-        col_match = re.match(r"^\s*(`[^`]+`|\"[^\"]+\"|\w+)\s+(.+)$", item, re.DOTALL)
+        col_match = _COLUMN_DEF_RE.match(item)
         if not col_match:
             continue
 
         col_name = _strip_ident(col_match.group(1))
         rest = col_match.group(2).strip()
 
-        comment_match = _COL_COMMENT_RE.search(rest)
-        comment = comment_match.group(2) if comment_match else None
-        nullable = "NOT NULL" not in rest.upper()
-
-        # Extract data type (e.g., DECIMAL(18, 2), ARRAY<STRING>, VARCHAR(64), BIGINT)
-        type_match = re.match(
-            r"^([A-Za-z_]\w*(?:\s*\([^)]*\)|\s*<[^>]*>)?)",
-            rest,
-            re.DOTALL,
-        )
-        raw_type = type_match.group(1).strip() if type_match else rest.split()[0]
-        raw_type = re.sub(r"\s+", " ", raw_type)
-        if raw_type.upper() == "AS":
-            raw_type = "COMPUTED"
+        code = _blank_string_literals(rest)
+        comment = _find_comment(rest, code, _COL_COMMENT_RE)
+        nullable = not _NOT_NULL_RE.search(code)
+        raw_type, normalized_type = _column_type(rest)
 
         columns[col_name] = ColumnInfo(
-            name=col_name,
-            data_type=raw_type,
-            normalized_type=normalize_type_family(raw_type),
-            comment=comment,
+            name=col_name, data_type=raw_type, normalized_type=normalized_type, comment=comment,
             nullable=nullable,
         )
 
     return columns
 
 
-def _extract_properties_block(sql: str, keyword: str) -> dict[str, str]:
-    """Extract key/value pairs from `PROPERTIES (...)` or `WITH (...)`."""
+def _extract_properties_block(sql: str, code: str, pattern: re.Pattern[str]) -> dict[str, str]:
+    """Extract key/value pairs from a table properties clause."""
     props: dict[str, str] = {}
-    pattern = re.compile(rf"\b{keyword}\s*\(", re.IGNORECASE)
-    for match in pattern.finditer(sql):
-        open_idx = match.end() - 1
-        block, _ = _extract_balanced_parens(sql, open_idx)
+    for match in pattern.finditer(code):
+        block, _, _ = extract_balanced_parens_checked(sql, match.end() - 1)
         for k, v in _KV_PAIR_RE.findall(block):
             props[k] = v
     return props
@@ -310,78 +296,47 @@ def _extract_columns_from_ast(expr: exp.Expression | None) -> dict[str, ColumnIn
             elif isinstance(kind, exp.NotNullColumnConstraint):
                 nullable = not kind.args.get("allow_null", False)
         columns[col_name] = ColumnInfo(
-            name=col_name,
-            data_type=raw_type,
-            normalized_type=normalize_type_family(raw_type),
-            comment=comment,
-            nullable=nullable,
+            name=col_name, data_type=raw_type, normalized_type=normalize_type_family(raw_type),
+            comment=comment, nullable=nullable,
         )
     return columns
 
 
 def _strip_parenthesized_blocks(text: str) -> str:
-    """Replace top-level `(...)` blocks with spaces so table-option COMMENT scans stay exact."""
+    """Replace top-level parenthesized blocks with spaces, respecting SQL quoting."""
     parts: list[str] = []
-    i = 0
-    n = len(text)
-    in_single = False
-    in_double = False
-
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if in_single:
-            parts.append(ch)
-            if ch == "\\" and nxt:
-                parts.append(nxt)
-                i += 2
-                continue
-            if ch == "'" and nxt == "'":
-                parts.append(nxt)
-                i += 2
-                continue
-            if ch == "'":
-                in_single = False
-            i += 1
+    depth = last_end = 0
+    for kind, start, end in iter_sql_segments(text):
+        if kind != "code":
             continue
-        if in_double:
-            parts.append(ch)
-            if ch == "\\" and nxt:
-                parts.append(nxt)
-                i += 2
-                continue
-            if ch == '"':
-                in_double = False
-            i += 1
-            continue
-        if ch == "'":
-            in_single = True
-            parts.append(ch)
-            i += 1
-            continue
-        if ch == '"':
-            in_double = True
-            parts.append(ch)
-            i += 1
-            continue
-        if ch == "(":
-            _, close_idx = _extract_balanced_parens(text, i)
-            parts.append(" ")
-            i = close_idx + 1
-            continue
-        parts.append(ch)
-        i += 1
+        for paren in _PAREN_RE.finditer(text, start, end):
+            if paren[0] == "(":
+                if depth == 0:
+                    parts.extend((text[last_end : paren.start()], " "))
+                depth += 1
+            elif depth:
+                depth -= 1
+                if depth == 0:
+                    last_end = paren.end()
+    if depth == 0:
+        parts.append(text[last_end:])
     return "".join(parts)
+
+
+def _find_comment(text: str, code: str, pattern: re.Pattern[str]) -> str | None:
+    for keyword in _COMMENT_KW_RE.finditer(code):
+        if match := pattern.match(text, keyword.start()):
+            return match[2]
+    return None
 
 
 def _extract_table_comment(after_cols_sql: str) -> str | None:
     stripped = _strip_parenthesized_blocks(after_cols_sql)
-    match = _TABLE_COMMENT_RE.search(stripped)
-    return match.group(2) if match else None
+    return _find_comment(stripped, _blank_string_literals(stripped), _TABLE_COMMENT_RE)
 
 
 def _ddl_source_sql(stmt: ParsedStatement) -> str:
-    return stmt.sanitized_sql if stmt.sanitized_sql is not None else stmt.sql
+    return stmt.sanitized_sql or stmt.sql
 
 
 def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
@@ -392,6 +347,7 @@ def parse_table_ddl(stmt: ParsedStatement) -> TableSchema | None:
     result = _parse_table_ddl_impl(stmt, src_sql)
     stmt._ddl_cache_sql = src_sql
     stmt._ddl_cache_val = result
+    stmt._is_create_tbl_cache = None
     return result
 
 
@@ -400,16 +356,9 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
         return None
     # Comments are blanked (same length) so `IF NOT EXISTS /* c */ t` and column lists with
     # `-- a, b, c` comments are parsed from their code tokens only.
-    clean = _blank_sql_comments(src_sql)
-    header_match = _CREATE_TABLE_RE.match(clean)
+    clean = blank_sql_comments(src_sql)
+    header_match = TABLE_DDL_HEADER_RE.match(clean)
     if not header_match:
-        return None
-
-    # Skip CREATE TABLE ... AS SELECT for catalog DDL extraction unless it also defines schema
-    if (
-        re.search(r"\)\s*AS\s+SELECT\b|\bAS\s+SELECT\b", clean, re.IGNORECASE)
-        and "(" not in clean.split("AS", 1)[0]
-    ):
         return None
 
     parts = _split_dotted_name(header_match.group(1))
@@ -422,41 +371,37 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
 
     # Locate column definition block `( ... )` right after table name
     after_header_idx = header_match.end()
-    open_paren_idx = clean.find("(", after_header_idx)
     columns: dict[str, ColumnInfo] = {}
-    after_cols_sql = clean[after_header_idx:]
-
-    if open_paren_idx != -1:
-        # Ensure nothing like AS SELECT precedes the first '('
-        between = clean[after_header_idx:open_paren_idx].strip()
-        if not between or between.upper().startswith("LIKE"):
-            body, close_idx, closed_ok = _extract_balanced_parens_checked(clean, open_paren_idx)
-            if not closed_ok:
-                return None
-            columns = _parse_columns_from_body(body)
-            after_cols_sql = clean[close_idx + 1 :]
+    after_cols_idx = after_header_idx
+    if opening := _COLUMN_BLOCK_RE.match(clean, after_header_idx):
+        body, close_idx, closed_ok = extract_balanced_parens_checked(clean, opening.end() - 1)
+        if not closed_ok:
+            return None
+        columns = _parse_columns_from_body(body)
+        after_cols_idx = close_idx + 1
 
     if not columns:
         columns = _extract_columns_from_ast(stmt.expression)
 
-    if (
-        not columns
-        and stmt.expression is None
-        and not re.search(r"\bLIKE\b", clean[after_header_idx:], re.IGNORECASE)
-    ):
-        return None
+    code = _blank_string_literals(clean)
+    if not columns:
+        # Let CTAS inference handle query output when no column definitions were supplied.
+        expr = stmt.expression
+        if isinstance(expr, exp.Create) and expr.expression is not None:
+            return None
+        if _AS_QUERY_RE.search(_strip_parenthesized_blocks(code[after_cols_idx:])):
+            return None
+        if expr is None and not re.search(r"\bLIKE\b", code[after_header_idx:], re.IGNORECASE):
+            return None
 
-    # Properties from both PROPERTIES (...) and WITH (...)
-    properties: dict[str, str] = {}
-    properties.update(_extract_properties_block(clean, "WITH"))
-    properties.update(_extract_properties_block(clean, "PROPERTIES"))
-
-    engine = _detect_engine(clean, properties, stmt.dialect)
+    properties = _extract_properties_block(clean, code, _WITH_PROPERTIES_RE)
+    properties.update(_extract_properties_block(clean, code, _TABLE_PROPERTIES_RE))
+    engine = _detect_engine(code, properties, stmt.dialect)
 
     # Table model and key columns
     table_model = "UNKNOWN"
     key_columns: list[str] = []
-    model_match = _MODEL_KEY_RE.search(clean)
+    model_match = _MODEL_KEY_RE.search(code)
     if model_match:
         table_model = model_match.group(1).upper()
         key_columns = [
@@ -473,7 +418,7 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
         ]
 
     # Partition columns (expression partitioning resolves to the underlying column)
-    partition_spec = _partition_spec(after_cols_sql) or _partition_spec(clean)
+    partition_spec = _partition_spec(code[after_cols_idx:]) or _partition_spec(code)
     partition_columns = [col for col, _ in partition_spec if col]
 
     # Hive/MaxCompute/Spark declare partition columns with a type outside the column list
@@ -481,8 +426,7 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
     for col, declared_type in partition_spec:
         if declared_type and col and col.lower() not in existing:
             columns[col] = ColumnInfo(
-                name=col,
-                data_type=declared_type,
+                name=col, data_type=declared_type,
                 normalized_type=normalize_type_family(declared_type),
             )
             existing.add(col.lower())
@@ -491,15 +435,15 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
     bucket_columns: list[str] = []
     bucket_count: int | str | None = None
 
-    dist_hash = _DISTRIBUTED_HASH_RE.search(clean)
+    dist_hash = _DISTRIBUTED_HASH_RE.search(code)
     if dist_hash:
         bucket_columns = [_strip_ident(c) for c in dist_hash.group(1).split(",") if _strip_ident(c)]
         raw_b = dist_hash.group(2).upper() if dist_hash.group(2) else "AUTO"
         bucket_count = "AUTO" if raw_b == "AUTO" else int(raw_b)
     else:
-        dist_rand = _DISTRIBUTED_RANDOM_RE.search(clean)
+        dist_rand = _DISTRIBUTED_RANDOM_RE.search(code)
         if dist_rand:
-            raw_b = dist_rand.group(1).upper()
+            raw_b = (dist_rand[1] or "AUTO").upper()
             bucket_count = "AUTO" if raw_b == "AUTO" else int(raw_b)
         elif "bucket" in properties:
             raw_b = properties["bucket"].strip()
@@ -513,70 +457,61 @@ def _parse_table_ddl_impl(stmt: ParsedStatement, src_sql: str) -> TableSchema | 
                 ]
 
     # Table-level comment (valid anywhere in table options after columns)
-    table_comment = _extract_table_comment(after_cols_sql)
+    table_comment = _extract_table_comment(clean[after_cols_idx:])
 
     return TableSchema(
-        name=table_name,
-        database=database,
-        engine=engine,
-        table_model=table_model,
-        columns=columns,
-        key_columns=key_columns,
-        partition_columns=partition_columns,
-        bucket_columns=bucket_columns,
-        bucket_count=bucket_count,
-        properties=properties,
-        comment=table_comment,
-        source_file=stmt.file_path,
-        start_line=stmt.start_line,
-        raw_sql=stmt.sql,
+        name=table_name, database=database, engine=engine, table_model=table_model, columns=columns,
+        key_columns=key_columns, partition_columns=partition_columns, bucket_columns=bucket_columns,
+        bucket_count=bucket_count, properties=properties, comment=table_comment,
+        source_file=stmt.file_path, start_line=stmt.start_line, raw_sql=stmt.sql,
         catalog_name=catalog_name,
     )
 
 
 def is_create_table_statement(stmt: ParsedStatement) -> bool:
     """True for a validated column DDL, including those with template table names."""
+    if parse_table_ddl(stmt) is not None:
+        return True
+    if stmt._is_create_tbl_cache is None:
+        stmt._is_create_tbl_cache = _is_column_ddl(stmt)
+    return stmt._is_create_tbl_cache
+
+
+def _is_column_ddl(stmt: ParsedStatement) -> bool:
     if stmt.parse_error:
         return False
-    clean = _blank_sql_comments(_ddl_source_sql(stmt))
-    header_match = _CREATE_TABLE_RE.match(clean)
+    clean = blank_sql_comments(_ddl_source_sql(stmt))
+    header_match = TABLE_DDL_HEADER_RE.match(clean)
     if not header_match:
         return False
-    open_idx = clean.find("(", header_match.end())
-    if open_idx == -1:
+    opening = _COLUMN_BLOCK_RE.match(clean, header_match.end())
+    if opening is None or not has_balanced_parens(clean):
         return False
-    between = clean[header_match.end() : open_idx].strip()
-    if between and not between.upper().startswith("LIKE"):
-        return False
-    if not _has_balanced_parens(clean):
-        return False
-    body, _, closed_ok = _extract_balanced_parens_checked(clean, open_idx)
+    body, _, closed_ok = extract_balanced_parens_checked(clean, opening.end() - 1)
     return closed_ok and bool(_parse_columns_from_body(body))
 
 
 _ALTER_TABLE_RE = re.compile(
-    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([`\w.]+)\s+(.+)$",
-    re.IGNORECASE | re.DOTALL,
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([`\w.]+)\s+(.+)$", re.IGNORECASE | re.DOTALL,
 )
+_ALTER_OR_COMMENT_START_RE = re.compile(r"^\s*(?:ALTER\b|/\*|--|#)", re.IGNORECASE)
 _ALTER_ADD_PARENS_RE = re.compile(
-    r"^\s*ADD\s+(?:COLUMNS?\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\(",
-    re.IGNORECASE,
+    r"^\s*ADD\s+(?:COLUMNS?\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\(", re.IGNORECASE,
 )
 _ALTER_ADD_SINGLE_RE = re.compile(
-    r"^\s*ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$",
+    r"^\s*ADD\s+(?!(?:PARTITION|ROLLUP|TEMPORARY\s+PARTITION)\b)"
+    r"(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(.+)$",
     re.IGNORECASE | re.DOTALL,
 )
 _ALTER_DROP_COL_RE = re.compile(
-    r"^\s*DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(`[^`]+`|\"[^\"]+\"|\w+)\s*$",
-    re.IGNORECASE,
+    r"^\s*DROP\s+(?:COLUMN\s+)?(?:IF\s+EXISTS\s+)?(`[^`]+`|\"[^\"]+\"|\w+)\s*$", re.IGNORECASE,
 )
 _ALTER_RENAME_COL_RE = re.compile(
     r"^\s*RENAME\s+COLUMN\s+(`[^`]+`|\"[^\"]+\"|\w+)\s+(?:TO\s+)?(`[^`]+`|\"[^\"]+\"|\w+)\s*$",
     re.IGNORECASE,
 )
 _ALTER_MODIFY_COL_RE = re.compile(
-    r"^\s*MODIFY\s+(?:COLUMN\s+)?(.+)$",
-    re.IGNORECASE | re.DOTALL,
+    r"^\s*MODIFY\s+(?:COLUMN\s+)?(.+)$", re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -599,21 +534,25 @@ def _sync_metadata_col_lists(schema: TableSchema, old_col: str, new_col: str | N
             setattr(schema, attr, [new_col if c.lower() == old_low else c for c in cols])
 
 
+def _match_alter_table(stmt: ParsedStatement) -> re.Match[str] | None:
+    sql = _ddl_source_sql(stmt)
+    if not _ALTER_OR_COMMENT_START_RE.match(sql):
+        return None
+    clean = blank_sql_comments(sql).rstrip().removesuffix(";").rstrip()
+    return _ALTER_TABLE_RE.match(clean)
+
+
 def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
     """Apply `ALTER TABLE ADD/DROP/RENAME/MODIFY COLUMN` mutations to an existing `Catalog` table."""
-    clean = _blank_sql_comments(_ddl_source_sql(stmt)).rstrip()
-    if clean.endswith(";"):
-        clean = clean[:-1].rstrip()
-    match = _ALTER_TABLE_RE.match(clean)
-    if not match:
-        return False
+    match = _match_alter_table(stmt)
+    return _apply_alter_table(stmt, catalog, match) if match else False
 
+
+def _apply_alter_table(stmt: ParsedStatement, catalog: Catalog, match: re.Match[str]) -> bool:
     parts = _split_dotted_name(match.group(1))
     full_ref = ".".join(parts)
     schema, _, _ = catalog.resolve_in_context(
-        full_ref,
-        default_catalog=stmt.default_catalog,
-        default_database=stmt.default_database,
+        full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database,
     )
     if schema is None:
         return False
@@ -626,7 +565,7 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
 
         add_parens = _ALTER_ADD_PARENS_RE.match(item)
         if add_parens:
-            inner, _ = _extract_balanced_parens(item, add_parens.end() - 1)
+            inner, _, _ = extract_balanced_parens_checked(item, add_parens.end() - 1)
             for col_name, col_info in _parse_columns_from_body(inner).items():
                 if _find_col_key(schema.columns, col_name) is None:
                     schema.columns[col_name] = col_info
@@ -649,10 +588,8 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
             if old_key is not None and new_name:
                 old_info = schema.columns.pop(old_key)
                 schema.columns[new_name] = ColumnInfo(
-                    name=new_name,
-                    data_type=old_info.data_type,
-                    normalized_type=old_info.normalized_type,
-                    comment=old_info.comment,
+                    name=new_name, data_type=old_info.data_type,
+                    normalized_type=old_info.normalized_type, comment=old_info.comment,
                     nullable=old_info.nullable,
                 )
                 _sync_metadata_col_lists(schema, old_key, new_name)
@@ -666,8 +603,7 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
                 if existing_key is not None:
                     old_info = schema.columns[existing_key]
                     schema.columns[existing_key] = ColumnInfo(
-                        name=old_info.name,
-                        data_type=col_info.data_type,
+                        name=old_info.name, data_type=col_info.data_type,
                         normalized_type=col_info.normalized_type,
                         comment=col_info.comment
                         if col_info.comment is not None
@@ -694,12 +630,6 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
     expr = stmt.expression
     if not isinstance(expr, exp.Create) or (expr.kind or "").upper() != "TABLE":
         return None
-    query = expr.expression
-    while isinstance(query, (exp.Subquery, exp.Union)):
-        query = query.this if isinstance(query, exp.Subquery) else query.left
-    if not isinstance(query, exp.Select):
-        return None
-
     tbl_node = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
     if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
         return None
@@ -713,6 +643,37 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
     ):
         return None
 
+    columns = _infer_query_columns(expr.expression, stmt, catalog)
+    if not columns:
+        return None
+
+    return TableSchema(
+        name=tbl_node.name, catalog_name=tbl_node.catalog or stmt.default_catalog,
+        database=tbl_node.db or stmt.default_database, engine=stmt.dialect or "generic",
+        table_model="UNKNOWN", columns=columns, source_file=stmt.file_path,
+        start_line=stmt.start_line, raw_sql=stmt.sql,
+    )
+
+
+def _infer_query_columns(
+    query: exp.Expression | None, stmt: ParsedStatement, catalog: Catalog,
+    cte_sources: dict[str, TableSchema] | None = None,
+) -> dict[str, ColumnInfo]:
+    while isinstance(query, exp.Query):
+        if query.ctes:
+            cte_sources = dict(cte_sources or {})
+            for cte in query.ctes:
+                cols = _infer_query_columns(cte.this, stmt, catalog, cte_sources)
+                aliases = cte.alias_column_names
+                if aliases and len(aliases) == len(cols):
+                    cols = {name: replace(col, name=name) for name, col in zip(aliases, cols.values(), strict=True)}
+                cte_sources[cte.alias.lower()] = TableSchema(name=cte.alias, columns=cols)
+        if not isinstance(query, (exp.Subquery, exp.Union)):
+            break
+        query = query.this if isinstance(query, exp.Subquery) else query.left
+    if not isinstance(query, exp.Select):
+        return {}
+
     src_tables: dict[str, TableSchema] = {}
     from_clause = query.args.get("from_") or query.args.get("from")
     tbl_nodes: list[exp.Table] = []
@@ -724,16 +685,18 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
     for t in tbl_nodes:
         if not t.name:
             continue
-        s, _, _ = catalog.resolve_in_context(
-            format_table_ref(t),
-            default_catalog=stmt.default_catalog,
-            default_database=stmt.default_database,
-        )
+        s = cte_sources.get(t.name.lower()) if cte_sources and not (t.catalog or t.db) else None
+        if s is None:
+            s, _, _ = catalog.resolve_in_context(
+                format_table_ref(t), default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
         if s is not None:
             alias = (t.alias or t.name).lower()
             src_tables[alias] = s
             src_tables.setdefault(t.name.lower(), s)
 
+    single_source = next(iter(src_tables.values())) if len({id(s) for s in src_tables.values()}) == 1 else None
     columns: dict[str, ColumnInfo] = {}
     for proj in query.expressions:
         if isinstance(proj, exp.Star):
@@ -754,42 +717,26 @@ def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema |
             continue
         inner = proj.this if isinstance(proj, exp.Alias) else proj
         inferred_type = "UNKNOWN"
+        inferred_family = None
         if isinstance(inner, exp.Column) and inner.name:
             qual = inner.table.lower() if inner.table else ""
-            target_s = (
-                src_tables.get(qual)
-                if qual
-                else (next(iter(src_tables.values())) if len(src_tables) == 1 else None)
-            )
+            target_s = src_tables.get(qual) if qual else single_source
             if target_s is not None:
                 cinfo = target_s.get_column(inner.name)
                 if cinfo is not None:
                     inferred_type = cinfo.data_type
+                    inferred_family = cinfo.normalized_type
         elif isinstance(inner, exp.Cast) and inner.to is not None:
             inferred_type = inner.to.sql()
         elif isinstance(inner, exp.Count):
             inferred_type = "BIGINT"
 
         columns[col_name] = ColumnInfo(
-            name=col_name,
-            data_type=inferred_type,
-            normalized_type=normalize_type_family(inferred_type),
+            name=col_name, data_type=inferred_type,
+            normalized_type=inferred_family or normalize_type_family(inferred_type),
         )
 
-    if not columns:
-        return None
-
-    return TableSchema(
-        name=tbl_node.name,
-        catalog_name=tbl_node.catalog or stmt.default_catalog,
-        database=tbl_node.db or stmt.default_database,
-        engine=stmt.dialect or "generic",
-        table_model="UNKNOWN",
-        columns=columns,
-        source_file=stmt.file_path,
-        start_line=stmt.start_line,
-        raw_sql=stmt.sql,
-    )
+    return columns
 
 
 def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
@@ -798,8 +745,7 @@ def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
             (k.lower(), _canonical_data_type(v.data_type), v.nullable)
             for k, v in schema.columns.items()
         ),
-        schema.table_model,
-        tuple(c.lower() for c in schema.key_columns),
+        schema.table_model, tuple(c.lower() for c in schema.key_columns),
         tuple(c.lower() for c in schema.partition_columns),
         tuple(c.lower() for c in schema.bucket_columns),
     )
@@ -810,9 +756,7 @@ def _canonical_data_type(data_type: str) -> str:
 
 
 def _format_conflict_reason(
-    table_name: str,
-    branch_only: list[str],
-    primary_only: list[str],
+    table_name: str, branch_only: list[str], primary_only: list[str],
     type_diffs: dict[str, dict[str, str]],
 ) -> str:
     details: list[str] = []
@@ -835,9 +779,7 @@ def _format_conflict_reason(
 
 
 def _record_schema_conflict(
-    catalog: Catalog,
-    stmt: ParsedStatement,
-    primary_schema: TableSchema,
+    catalog: Catalog, stmt: ParsedStatement, primary_schema: TableSchema,
     branch_schema: TableSchema | None = None,
 ) -> None:
     table_name = primary_schema.full_name
@@ -851,12 +793,8 @@ def _record_schema_conflict(
                 return
         catalog.schema_conflicts.append(
             {
-                "rule_id": "TEMPLATE",
-                "file_path": stmt.file_path,
-                "line": stmt.start_line,
-                "table": table_name,
-                "branch_only_columns": [],
-                "primary_only_columns": [],
+                "rule_id": "TEMPLATE", "file_path": stmt.file_path, "line": stmt.start_line,
+                "table": table_name, "branch_only_columns": [], "primary_only_columns": [],
                 "reason": (
                     f"Conditional Jinja ALTER TABLE mutates `{table_name}` inside a non-primary branch; "
                     "catalog uses primary branch schema."
@@ -871,8 +809,7 @@ def _record_schema_conflict(
     primary_only = sorted(primary_cols[k][0] for k in primary_cols if k not in branch_cols)
     type_diffs = {
         primary_cols[k][0]: {
-            "primary": primary_cols[k][1].data_type,
-            "branch": branch_cols[k][1].data_type,
+            "primary": primary_cols[k][1].data_type, "branch": branch_cols[k][1].data_type,
         }
         for k in sorted(primary_cols.keys() & branch_cols.keys())
         if _canonical_data_type(primary_cols[k][1].data_type)
@@ -900,11 +837,8 @@ def _record_schema_conflict(
             return
 
     entry: dict[str, Any] = {
-        "rule_id": "TEMPLATE",
-        "file_path": stmt.file_path,
-        "line": stmt.start_line,
-        "table": table_name,
-        "branch_only_columns": branch_only,
+        "rule_id": "TEMPLATE", "file_path": stmt.file_path, "line": stmt.start_line,
+        "table": table_name, "branch_only_columns": branch_only,
         "primary_only_columns": primary_only,
         "reason": _format_conflict_reason(table_name, branch_only, primary_only, type_diffs),
     }
@@ -945,12 +879,9 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
                 )
                 catalog.schema_conflicts.append(
                     {
-                        "rule_id": "CATALOG",
-                        "file_path": schema.source_file,
-                        "line": schema.start_line,
-                        "table": schema.full_name,
-                        "source_files": source_files,
-                        "reason": reason,
+                        "rule_id": "CATALOG", "file_path": schema.source_file,
+                        "line": schema.start_line, "table": schema.full_name,
+                        "source_files": source_files, "reason": reason,
                     }
                 )
             catalog.add(schema.clone())
@@ -972,16 +903,30 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
         else:
             branch_non_create_stmts.append(stmt)
 
-    deferred_alters: list[ParsedStatement] = []
-    for stmt in non_create_stmts:
-        if not apply_alter_table(stmt, catalog):
-            deferred_alters.append(stmt)
+    alter_stmts: list[tuple[ParsedStatement, re.Match[str]]] = []
+    branch_alters: list[tuple[ParsedStatement, re.Match[str]]] = []
+    ctas_stmts: list[ParsedStatement] = []
+    for stmt in chain(non_create_stmts, branch_non_create_stmts):
+        if match := _match_alter_table(stmt):
+            alters = branch_alters if stmt.is_branch_variant else alter_stmts
+            alters.append((stmt, match))
+        elif (
+            isinstance(stmt.expression, exp.Create)
+            and (stmt.expression.kind or "").upper() == "TABLE"
+            and stmt.expression.expression is not None
+        ):
+            ctas_stmts.append(stmt)
+
+    deferred_alters = [
+        (stmt, match)
+        for stmt, match in alter_stmts
+        if not _apply_alter_table(stmt, catalog, match)
+    ]
 
     # Infer CTAS table schemas to fixpoint so chained CTAS see upstream & altered columns
-    ctas_candidates = [*deferred_alters, *branch_non_create_stmts]
-    for _ in range(max(len(ctas_candidates) + 1, 8)):
+    for _ in range(len(ctas_stmts)):
         added_any = False
-        for stmt in ctas_candidates:
+        for stmt in ctas_stmts:
             ctas_schema = _infer_ctas_schema(stmt, catalog)
             if ctas_schema is not None:
                 catalog.add(ctas_schema)
@@ -989,22 +934,15 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
         if not added_any:
             break
 
-    for stmt in deferred_alters:
-        apply_alter_table(stmt, catalog)
+    for stmt, match in deferred_alters:
+        _apply_alter_table(stmt, catalog, match)
 
-    for stmt in branch_non_create_stmts:
-        clean = _blank_sql_comments(_ddl_source_sql(stmt)).rstrip()
-        if clean.endswith(";"):
-            clean = clean[:-1].rstrip()
-        match = _ALTER_TABLE_RE.match(clean)
-        if match:
-            full_ref = ".".join(_split_dotted_name(match.group(1)))
-            existing, _, _ = catalog.resolve_in_context(
-                full_ref,
-                default_catalog=stmt.default_catalog,
-                default_database=stmt.default_database,
-            )
-            if existing is not None:
-                _record_schema_conflict(catalog, stmt, existing)
+    for stmt, match in branch_alters:
+        full_ref = ".".join(_split_dotted_name(match.group(1)))
+        existing, _, _ = catalog.resolve_in_context(
+            full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database,
+        )
+        if existing is not None:
+            _record_schema_conflict(catalog, stmt, existing)
 
     return catalog

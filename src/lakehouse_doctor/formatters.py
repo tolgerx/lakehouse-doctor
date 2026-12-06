@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import io
 import json
-from typing import Any
-
-from rich.console import Console
-from rich.markup import escape as rich_escape
-from rich.table import Table
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from . import __version__
+from ._service import _count_severities, audit_summary
 from .models import (
     AuditCoverage,
     Catalog,
@@ -20,40 +18,39 @@ from .models import (
     ProfileDiffReport,
     ProfileReport,
     Severity,
+    _truncate_str,
 )
-from .rules import RULE_SPECS
+
+if TYPE_CHECKING:
+    from rich.console import Console
 
 _SEVERITY_STYLES = {
-    Severity.CRITICAL: "bold red",
-    Severity.WARNING: "bold yellow",
-    Severity.INFO: "bold cyan",
+    Severity.CRITICAL: "bold red", Severity.WARNING: "bold yellow", Severity.INFO: "bold cyan",
 }
 
 _SARIF_LEVEL = {
-    Severity.CRITICAL: "error",
-    Severity.WARNING: "warning",
-    Severity.INFO: "note",
+    Severity.CRITICAL: "error", Severity.WARNING: "warning", Severity.INFO: "note",
 }
 
 
 def _make_buffer_console(width: int = 100) -> tuple[Console, io.StringIO]:
+    from rich.console import Console
+
     buf = io.StringIO()
     console = Console(file=buf, force_terminal=False, width=width, no_color=False)
     return console, buf
 
 
 def format_audit_text(
-    diagnostics: list[Diagnostic],
-    file_count: int,
-    table_count: int,
-    statement_count: int = 0,
+    diagnostics: list[Diagnostic], file_count: int, table_count: int, statement_count: int = 0,
     coverage: AuditCoverage | None = None,
 ) -> str:
     """Format audit diagnostics as readable terminal text."""
+    from rich.markup import escape as rich_escape
+
     console, buf = _make_buffer_console()
-    crit = sum(1 for d in diagnostics if d.severity == Severity.CRITICAL)
-    warn = sum(1 for d in diagnostics if d.severity == Severity.WARNING)
-    info = sum(1 for d in diagnostics if d.severity == Severity.INFO)
+    counts = _count_severities(diagnostics)
+    crit, warn, info = (counts[key] for key in ("critical", "warning", "info"))
 
     console.print(
         f"[bold]Lakehouse Doctor Audit[/bold]  (files: {file_count}, catalog tables: {table_count})"
@@ -102,7 +99,7 @@ def format_audit_text(
         style = _SEVERITY_STYLES[diag.severity]
         console.print(
             f"[{style}][{diag.severity.value}][/{style}] "
-            f"[bold]{diag.rule_id}[/bold] {diag.file_path}:{diag.line} - {diag.title}"
+            f"[bold]{rich_escape(diag.rule_id)}[/bold] {rich_escape(diag.file_path)}:{diag.line} - {rich_escape(diag.title)}"
         )
         if diag.sql_snippet:
             console.print(f"  SQL:  {rich_escape(diag.sql_snippet)}")
@@ -113,23 +110,13 @@ def format_audit_text(
 
 
 def format_audit_json(
-    diagnostics: list[Diagnostic],
-    file_count: int,
-    table_count: int,
-    statement_count: int = 0,
+    diagnostics: list[Diagnostic], file_count: int, table_count: int, statement_count: int = 0,
     coverage: AuditCoverage | None = None,
 ) -> str:
     """Format audit diagnostics as structured JSON."""
     payload: dict[str, Any] = {
         "version": __version__,
-        "summary": {
-            "files_scanned": file_count,
-            "catalog_tables": table_count,
-            "total": len(diagnostics),
-            "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
-            "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
-            "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
-        },
+        "summary": audit_summary(diagnostics, file_count, table_count, statement_count),
         "diagnostics": [d.to_dict() for d in diagnostics],
     }
     if coverage is not None:
@@ -137,19 +124,9 @@ def format_audit_json(
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
-def _trim_text(text: str, limit: int) -> str:
-    if len(text) <= limit:
-        return text
-    return text[: limit - 3] + "..." if limit > 3 else text[:limit]
-
-
 def format_audit_ai_json(
-    diagnostics: list[Diagnostic],
-    file_count: int,
-    table_count: int,
-    statement_count: int = 0,
-    coverage: AuditCoverage | None = None,
-    max_findings: int = 50,
+    diagnostics: list[Diagnostic], file_count: int, table_count: int, statement_count: int = 0,
+    coverage: AuditCoverage | None = None, max_findings: int = 50,
 ) -> str:
     """Format audit diagnostics as compact budgeted JSON tailored for coding agents."""
     returned = diagnostics[:max_findings] if max_findings > 0 else diagnostics
@@ -160,26 +137,17 @@ def format_audit_ai_json(
     payload: dict[str, Any] = {
         "version": __version__,
         "summary": {
-            "files_scanned": file_count,
-            "statements_scanned": statement_count,
-            "catalog_tables": table_count,
-            "total": len(diagnostics),
+            **audit_summary(diagnostics, file_count, table_count, statement_count),
             "returned": len(returned),
             "truncated": len(diagnostics) > len(returned),
-            "critical": sum(1 for d in diagnostics if d.severity == Severity.CRITICAL),
-            "warning": sum(1 for d in diagnostics if d.severity == Severity.WARNING),
-            "info": sum(1 for d in diagnostics if d.severity == Severity.INFO),
             "by_rule": by_rule,
         },
         "diagnostics": [
             {
-                "rule_id": d.rule_id,
-                "severity": d.severity.value,
-                "file_path": d.file_path,
-                "line": d.line,
-                "message": _trim_text(d.message, 140),
-                "suggestion": _trim_text(d.suggestion, 120),
-                "sql_snippet": _trim_text(d.sql_snippet, 90),
+                "rule_id": d.rule_id, "severity": d.severity.value, "file_path": d.file_path,
+                "line": d.line, "message": _truncate_str(d.message, 140),
+                "suggestion": _truncate_str(d.suggestion, 120),
+                "sql_snippet": _truncate_str(d.sql_snippet, 90),
             }
             for d in returned
         ],
@@ -190,68 +158,47 @@ def format_audit_ai_json(
 
 
 def format_audit_sarif(
-    diagnostics: list[Diagnostic],
-    coverage: AuditCoverage | None = None,
+    diagnostics: list[Diagnostic], coverage: AuditCoverage | None = None,
 ) -> str:
     """Format audit diagnostics as SARIF 2.1.0 for GitHub Code Scanning."""
-    rules_meta = []
-    known_ids: set[str] = set()
-    for spec in sorted(RULE_SPECS.values(), key=lambda r: r.rule_id):
-        known_ids.add(spec.rule_id)
-        rules_meta.append(
-            {
-                "id": spec.rule_id,
-                "name": spec.title,
-                "shortDescription": {"text": spec.title},
-                "fullDescription": {"text": spec.description},
-                "defaultConfiguration": {"level": _SARIF_LEVEL[spec.severity]},
-            }
-        )
+    from .cache import diagnostic_fingerprint
+    from .rules import RULE_SPECS
 
-    for diag in diagnostics:
-        if diag.rule_id not in known_ids:
-            known_ids.add(diag.rule_id)
-            if diag.rule_id == "LE001":
-                title = "Online FE EXPLAIN validation failed"
-                desc = "Read-only Doris/StarRocks FE EXPLAIN optimizer validation failed for a SQL statement."
-            else:
-                title = diag.title
-                desc = diag.title
-            rules_meta.append(
-                {
-                    "id": diag.rule_id,
-                    "name": title,
-                    "shortDescription": {"text": title},
-                    "fullDescription": {"text": desc},
-                    "defaultConfiguration": {"level": _SARIF_LEVEL[diag.severity]},
-                }
-            )
+    def descriptor(rule_id: str, title: str, description: str, severity: Severity) -> dict:
+        return {
+            "id": rule_id, "name": title, "shortDescription": {"text": title},
+            "fullDescription": {"text": description},
+            "defaultConfiguration": {"level": _SARIF_LEVEL[severity]},
+        }
 
+    rules = {
+        spec.rule_id: descriptor(spec.rule_id, spec.title, spec.description, spec.severity)
+        for spec in sorted(RULE_SPECS.values(), key=lambda spec: spec.rule_id)
+    }
     results = []
     for diag in diagnostics:
-        results.append(
-            {
-                "ruleId": diag.rule_id,
-                "level": _SARIF_LEVEL[diag.severity],
-                "message": {"text": f"{diag.message} Suggestion: {diag.suggestion}"},
-                "locations": [
-                    {
-                        "physicalLocation": {
-                            "artifactLocation": {"uri": diag.file_path},
-                            "region": {"startLine": max(1, diag.line)},
-                        }
-                    }
-                ],
-            }
-        )
+        if diag.rule_id not in rules:
+            title = description = diag.title
+            if diag.rule_id == "LE001":
+                title = "Online FE EXPLAIN validation failed"
+                description = "Read-only Doris/StarRocks FE EXPLAIN optimizer validation failed for a SQL statement."
+            rules[diag.rule_id] = descriptor(diag.rule_id, title, description, diag.severity)
+        results.append({
+            "ruleId": diag.rule_id, "level": _SARIF_LEVEL[diag.severity],
+            "message": {"text": f"{diag.message} Suggestion: {diag.suggestion}"},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": quote(diag.file_path, safe="/")},
+                "region": {"startLine": max(1, diag.line)},
+            }}],
+            "partialFingerprints": {"lakehouseDoctor/v1": diagnostic_fingerprint(diag)},
+        })
 
     run_obj: dict[str, Any] = {
         "tool": {
             "driver": {
-                "name": "lakehouse-doctor",
-                "version": __version__,
+                "name": "lakehouse-doctor", "version": __version__,
                 "informationUri": "https://github.com/tolgerx/lakehouse-doctor",
-                "rules": rules_meta,
+                "rules": list(rules.values()),
             }
         },
         "results": results,
@@ -261,14 +208,16 @@ def format_audit_sarif(
 
     sarif: dict[str, Any] = {
         "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [run_obj],
+        "version": "2.1.0", "runs": [run_obj],
     }
     return json.dumps(sarif, indent=2, ensure_ascii=False)
 
 
 def format_catalog_text(catalog: Catalog) -> str:
     """Format the offline schema catalog as a Rich table."""
+    from rich.markup import escape as rich_escape
+    from rich.table import Table
+
     console, buf = _make_buffer_console(width=120)
     tables = catalog.all_tables()
     if not tables:
@@ -293,16 +242,9 @@ def format_catalog_text(catalog: Catalog) -> str:
             buckets = str(schema.bucket_count)
         else:
             buckets = "-"
-        table.add_row(
-            schema.full_name,
-            schema.layer,
-            schema.engine,
-            schema.table_model,
-            str(len(schema.columns)),
-            parts,
-            buckets,
-            schema.source_file,
-        )
+        cells = (schema.full_name, schema.layer, schema.engine, schema.table_model,
+                 str(len(schema.columns)), parts, buckets, schema.source_file)
+        table.add_row(*(rich_escape(cell) for cell in cells))
 
     console.print(table)
     if catalog.schema_conflicts:
@@ -318,6 +260,8 @@ def format_catalog_text(catalog: Catalog) -> str:
 
 def format_lineage_text(graph: LineageGraph) -> str:
     """Format table and column lineage edges as readable text."""
+    from rich.markup import escape as rich_escape
+
     console, buf = _make_buffer_console(width=120)
     console.print(
         f"[bold]Lakehouse Lineage[/bold]  "
@@ -328,7 +272,7 @@ def format_lineage_text(graph: LineageGraph) -> str:
     if not graph.table_edges:
         console.print("  (none)")
     for edge in graph.table_edges:
-        console.print(f"  {edge.source} -> {edge.target}  [dim]({edge.file_path})[/dim]")
+        console.print(f"  {rich_escape(edge.source)} -> {rich_escape(edge.target)}  [dim]({rich_escape(edge.file_path)})[/dim]")
 
     console.print("\n[bold]Column Mappings:[/bold]")
     if not graph.column_edges:
@@ -336,9 +280,10 @@ def format_lineage_text(graph: LineageGraph) -> str:
     for cedge in graph.column_edges:
         edge_badge = rich_escape(f"[{cedge.edge_type}]")
         tx_badge = rich_escape(f"[{cedge.transform}]")
+        source = f"{cedge.source_table}.{cedge.source_column}"
+        target = f"{cedge.target_table}.{cedge.target_column}"
         console.print(
-            f"  {cedge.source_table}.{cedge.source_column} -> "
-            f"{cedge.target_table}.{cedge.target_column} "
+            f"  {rich_escape(source)} -> {rich_escape(target)} "
             f"[magenta]{edge_badge}[/magenta] [dim]{tx_badge}[/dim]"
         )
     if graph.warnings:
@@ -350,10 +295,12 @@ def format_lineage_text(graph: LineageGraph) -> str:
 
 def format_impact_text(result: ImpactResult) -> str:
     """Format impact analysis results as readable text."""
+    from rich.markup import escape as rich_escape
+
     console, buf = _make_buffer_console(width=120)
     target = f"{result.root}.{result.column}" if result.column else result.root
     console.print(
-        f"[bold]Impact Analysis[/bold] ({result.direction}): [cyan]{target}[/cyan] "
+        f"[bold]Impact Analysis[/bold] ({rich_escape(result.direction)}): [cyan]{rich_escape(target)}[/cyan] "
         f"-> {len(result.affected)} affected target(s)\n"
     )
     if not result.affected:
@@ -374,7 +321,7 @@ def format_impact_text(result: ImpactResult) -> str:
 def _fmt_ms(val: float | None) -> str:
     if val is None:
         return "-"
-    return f"{val / 1000.0:.2f}s" if val >= 1000.0 else f"{val:.1f}ms"
+    return f"{val / 1000.0:.2f}s" if abs(val) >= 1000.0 else f"{val:.1f}ms"
 
 
 def _fmt_bytes(val: float | None) -> str:
@@ -391,18 +338,21 @@ def _fmt_bytes(val: float | None) -> str:
 
 def format_profile_text(report: ProfileReport) -> str:
     """Format parsed Query Profile operators, skew bars, and findings as terminal text."""
+    from rich.markup import escape as rich_escape
+    from rich.table import Table
+
     console, buf = _make_buffer_console(width=116)
     total_ms = report.total_time_ms or report.execution_time_ms
     console.print(
         f"[bold]Lakehouse Doctor Query Profile[/bold]  "
-        f"(engine: {report.engine.upper()}, total: {_fmt_ms(total_ms)}, "
+        f"(engine: {rich_escape(report.engine.upper())}, total: {_fmt_ms(total_ms)}, "
         f"operators: {len(report.operators)}, findings: {len(report.findings)})"
     )
     if report.query_id:
-        console.print(f"Query ID: {report.query_id}")
+        console.print(f"Query ID: {rich_escape(report.query_id)}")
     if report.sql_statement:
         snippet = report.sql_statement[:140] + ("..." if len(report.sql_statement) > 140 else "")
-        console.print(f"SQL:      {snippet}")
+        console.print(f"SQL:      {rich_escape(snippet)}")
     for warn in report.parse_warnings:
         console.print(f"[yellow]Warning:  {rich_escape(warn)}[/yellow]")
     console.print("")
@@ -440,12 +390,8 @@ def format_profile_text(report: ProfileReport) -> str:
                 skew_str = f"[red]{skew_str}[/red]"
             mem = _fmt_bytes(op.peak_mem_bytes.max_val or op.peak_mem_bytes.avg_val)
             table.add_row(
-                op.fragment,
-                f"{op.name}{tag}",
-                bar,
-                f"{_fmt_ms(op_avg)} / {_fmt_ms(op_max)}",
-                f"{op.time_share_pct:.1f}%",
-                skew_str,
+                rich_escape(op.fragment), rich_escape(f"{op.name}{tag}"), bar,
+                f"{_fmt_ms(op_avg)} / {_fmt_ms(op_max)}", f"{op.time_share_pct:.1f}%", skew_str,
                 mem,
             )
         console.print(table)
@@ -465,7 +411,7 @@ def format_profile_text(report: ProfileReport) -> str:
         style = _SEVERITY_STYLES[finding.severity]
         console.print(
             f"[{style}][{finding.severity.value}][/{style}] "
-            f"[bold]{finding.rule_id}[/bold] {rich_escape(finding.fragment)} / {rich_escape(finding.operator)} - {rich_escape(finding.title)}"
+            f"[bold]{rich_escape(finding.rule_id)}[/bold] {rich_escape(finding.fragment)} / {rich_escape(finding.operator)} - {rich_escape(finding.title)}"
         )
         console.print(f"  Why: {rich_escape(finding.message)}")
         console.print(f"  Fix: {rich_escape(finding.suggestion)}\n")
@@ -475,6 +421,9 @@ def format_profile_text(report: ProfileReport) -> str:
 
 def format_profile_diff_text(diff: ProfileDiffReport) -> str:
     """Format a before/after Query Profile comparison report."""
+    from rich.markup import escape as rich_escape
+    from rich.table import Table
+
     console, buf = _make_buffer_console(width=118)
     speedup_txt = f"{diff.speedup_ratio:.2f}x" if diff.speedup_ratio is not None else "-"
     if diff.delta_total_ms is None:
@@ -484,7 +433,7 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
         delta_txt = f"{delta_sign}{_fmt_ms(diff.delta_total_ms)}"
     console.print(
         f"[bold]Lakehouse Doctor Query Profile Diff[/bold]  "
-        f"(engine: {diff.engine.upper()}, before: {_fmt_ms(diff.before_total_ms)}, "
+        f"(engine: {rich_escape(diff.engine.upper())}, before: {_fmt_ms(diff.before_total_ms)}, "
         f"after: {_fmt_ms(diff.after_total_ms)}, delta: {delta_txt}, "
         f"speedup: {speedup_txt})\n"
     )
@@ -510,10 +459,7 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
         table.add_column("Status")
 
         status_styles = {
-            "improved": "green",
-            "regressed": "red",
-            "added": "cyan",
-            "removed": "yellow",
+            "improved": "green", "regressed": "red", "added": "cyan", "removed": "yellow",
             "unchanged": "dim",
         }
         for op in diff.operator_diffs:
@@ -529,13 +475,9 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
             if op.table_name:
                 op_label = f"{op_label} [{op.table_name}]"
             table.add_row(
-                rich_escape(op.fragment),
-                rich_escape(op_label),
-                _fmt_ms(op.before_ms),
-                _fmt_ms(op.after_ms),
-                rich_escape(delta_str),
-                f"{b_sk} -> {a_sk}",
-                f"[{st_style}]{op.status.upper()}[/{st_style}]",
+                rich_escape(op.fragment), rich_escape(op_label), _fmt_ms(op.before_ms),
+                _fmt_ms(op.after_ms), rich_escape(delta_str), f"{b_sk} -> {a_sk}",
+                f"[{st_style}]{rich_escape(op.status.upper())}[/{st_style}]",
             )
         console.print(table)
         console.print("")
@@ -552,20 +494,13 @@ def format_profile_diff_text(diff: ProfileDiffReport) -> str:
         f"[red]{len(diff.new_findings)} new[/red] | "
         f"[yellow]{len(diff.persisting_findings)} persisting[/yellow]"
     )
-    for finding in diff.resolved_findings:
-        console.print(
-            f"  [green][RESOLVED][/green] {finding.rule_id} "
-            f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
-        )
-    for finding in diff.new_findings:
-        console.print(
-            f"  [red][NEW][/red] {finding.rule_id} "
-            f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
-        )
-    for finding in diff.persisting_findings:
-        console.print(
-            f"  [yellow][PERSISTING][/yellow] {finding.rule_id} "
-            f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
-        )
-
+    for label, style, findings in (
+        ("RESOLVED", "green", diff.resolved_findings), ("NEW", "red", diff.new_findings),
+        ("PERSISTING", "yellow", diff.persisting_findings),
+    ):
+        for finding in findings:
+            console.print(
+                f"  [{style}][{label}][/{style}] {rich_escape(finding.rule_id)} "
+                f"{rich_escape(finding.operator)} - {rich_escape(finding.title)}"
+            )
     return buf.getvalue()

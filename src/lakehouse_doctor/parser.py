@@ -7,23 +7,39 @@ import logging
 import os
 import pickle
 import re
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path, PurePosixPath
+from stat import S_ISREG
+from threading import local
 from typing import Any
 
-import sqlglot
-from sqlglot import exp
+from sqlglot import Dialect, exp
+from sqlglot.errors import ParseError
+from sqlglot.parser import Parser
+from sqlglot.tokens import Tokenizer
 
-from .cache import get_cached_file_statements, put_cached_file_statements
+from ._file_text import _decode_sql_text
+from .cache import (
+    get_cached_file_statements,
+    load_parse_cache_bundle,
+    parse_cache_enabled,
+    put_cached_file_statements,
+    save_parse_cache_bundle,
+)
 from .models import ParsedStatement, normalize_type_family
 from .sql_scanner import (
+    TABLE_DDL_HEADER_RE,
+    blank_non_newlines,
     extract_balanced_parens_checked,
+    has_unquoted_semicolon,
     iter_sql_segments,
     split_sql_statements,
 )
 from .suppressions import parse_suppressions, strip_non_hint_comments
 from .template_preprocessor import (
     expand_jinja_branches,
+    is_template_value,
     normalize_engine_syntax,
     preprocess_sql_templates_detailed,
 )
@@ -31,57 +47,55 @@ from .template_preprocessor import (
 logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
 _PAIMON_FLINK_HINT = re.compile(
-    r"('connector'\s*=|NOT\s+ENFORCED|WATERMARK\s+FOR|PARTITIONED\s+BY)",
-    re.IGNORECASE,
+    r"('connector'\s*=|NOT\s+ENFORCED|WATERMARK\s+FOR|PARTITIONED\s+BY)", re.IGNORECASE,
 )
 _DORIS_SR_HINT = re.compile(
-    r"\b(DUPLICATE\s+KEY|UNIQUE\s+KEY|AGGREGATE\s+KEY|DISTRIBUTED\s+BY|BUCKETS)\b",
-    re.IGNORECASE,
+    r"\b(DUPLICATE\s+KEY|UNIQUE\s+KEY|AGGREGATE\s+KEY|DISTRIBUTED\s+BY|BUCKETS)\b", re.IGNORECASE,
 )
 _TMPL_TOKEN_RE = re.compile(
     r"\$\{[^}]+\}|\$\[[^\]]+\]|\#\{[^}]+\}|\{\{.*?\}\}|\{%.*?%\}|\$[A-Za-z_]\w*"
 )
+_USE_IDENT = r"""(`(?:``|[^`])+`|"(?:""|[^"])+"|'(?:''|[^'])+'|[A-Za-z_]\w*)"""
 _USE_CATALOG_RE = re.compile(
-    r"^\s*(?:(?:USE|SET)\s+CATALOG|SWITCH)\s+[`\"']?([A-Za-z_]\w*)[`\"']?\s*;?\s*$",
-    re.IGNORECASE,
+    rf"^\s*(?:(?:USE|SET)\s+CATALOG|SWITCH)\s+{_USE_IDENT}\s*;?\s*$", re.IGNORECASE
 )
 _USE_DB_RE = re.compile(
-    r"^\s*USE\s+(?:DATABASE\s+|SCHEMA\s+)?[`\"']?([A-Za-z_]\w*)[`\"']?"
-    r"(?:\s*\.\s*[`\"']?([A-Za-z_]\w*)[`\"']?)?\s*;?\s*$",
+    rf"^\s*USE\s+(?:DATABASE\s+|SCHEMA\s+)?{_USE_IDENT}(?:\s*\.\s*{_USE_IDENT})?\s*;?\s*$",
     re.IGNORECASE,
 )
-_TABLE_DDL_HEADER_RE = re.compile(
-    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|REPLACE\s+)(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
-    r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.$]+)",
-    re.IGNORECASE | re.DOTALL,
-)
+_SET_RE = re.compile(r"^\s*SET\s+\S", re.IGNORECASE)
 _DDL_AGG_RE = re.compile(
     r"(?<=[\w)>])\s+(REPLACE_IF_NOT_NULL|REPLACE|SUM|MIN|MAX|BITMAP_UNION|HLL_UNION|QUANTILE_UNION)\b"
-    r"(?=\s*(?:,|$|NOT\b|NULL\b|DEFAULT\b|COMMENT\b))",
+    r"(?=\s*(?:[,)]|$|NOT\b|NULL\b|DEFAULT\b|COMMENT\b))",
     re.IGNORECASE,
 )
 _DDL_AGG_KEY_RE = re.compile(r"\bAGGREGATE(?=\s+KEY\s*\()", re.IGNORECASE)
 _DDL_PARTITION_RE = re.compile(r"\b(AUTO\s+)?PARTITION\s+BY\s+(RANGE|LIST)\s*(?=\()", re.IGNORECASE)
 _DDL_PARTITION_VALUES_RE = re.compile(
-    r"\bVALUES\s+(LESS\s+THAN\s+)?(?=\[|\(|MAXVALUE\b)", re.IGNORECASE
+    r"\s*PARTITION\s+(?:[\w$]+\s+)?VALUES\s+(?:(?:LESS\s+THAN|IN)\s+)?(?=\[|\(|MAXVALUE\b)",
+    re.IGNORECASE,
 )
-_DDL_PROPERTY_PAIR = r"""(?:'[^']*'|"[^"]*")\s*=\s*(?:'[^']*'|"[^"]*")"""
+_DDL_PROPERTY_STRING = r"""(?:'(?:\\.|''|[^'\\])*'|"(?:\\.|""|[^"\\])*")"""
+_DDL_PROPERTY_PAIR = rf"{_DDL_PROPERTY_STRING}\s*=\s*{_DDL_PROPERTY_STRING}"
 _DDL_PARTITION_PROPERTIES_RE = re.compile(
     rf"\s*\(\s*{_DDL_PROPERTY_PAIR}(?:\s*,\s*{_DDL_PROPERTY_PAIR})*\s*\)"
 )
 _DDL_RANGE_START_RE = re.compile(r"\[\s*(?=\()")
 _DDL_MAXVALUE_RE = re.compile(r"MAXVALUE\b", re.IGNORECASE)
+_OPEN_PAREN_RE = re.compile(r"\s*\(")
+_CLOSE_PAREN_RE = re.compile(r"\s*\)")
+_DDL_RANGE_UPPER_RE = re.compile(r"\s*,\s*\(")
+_DDL_RANGE_END_RE = re.compile(r"\s*[\])]")
+_DDL_NEXT_PARTITION_RE = re.compile(r"\s*,")
 _ENGINE_COLUMN_TYPES = {
-    "AGG_STATE",
-    "BINARY",
-    "IPV4",
-    "IPV6",
-    "OBJECT",
-    "PERCENTILE",
-    "QUANTILE_STATE",
-    "VARBINARY",
+    "AGG_STATE", "BINARY", "IPV4", "IPV6", "OBJECT", "PERCENTILE", "QUANTILE_STATE", "VARBINARY",
 }
-_DDL_FILE_HINT_RE = re.compile(r"\b(?:CREATE|REPLACE|ALTER)\b", re.IGNORECASE)
+_DDL_FILE_HINT_RE = re.compile(
+    r"\b(?:CREATE|ALTER)\b|\bREPLACE\s+(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\b", re.IGNORECASE
+)
+_EXCLUDED_DIRS = {".git", ".venv", "node_modules"}
+_SQLGLOT_STATE = local()
+_FileTask = tuple[int, Path, str, str | None, tuple[int, int] | None]
 
 
 def _is_excluded(rel_posix: str, exclude_patterns: list[str] | None) -> bool:
@@ -89,7 +103,7 @@ def _is_excluded(rel_posix: str, exclude_patterns: list[str] | None) -> bool:
         return False
     posix_path = PurePosixPath(rel_posix)
     for pat in exclude_patterns:
-        cleaned = pat.strip().lstrip("./")
+        cleaned = pat.strip().removeprefix("./")
         if not cleaned:
             continue
         if fnmatch.fnmatch(rel_posix, cleaned) or posix_path.match(cleaned):
@@ -98,23 +112,51 @@ def _is_excluded(rel_posix: str, exclude_patterns: list[str] | None) -> bool:
 
 
 def discover_sql_files(
-    target: str | Path,
-    exclude_patterns: list[str] | None = None,
+    target: str | Path, exclude_patterns: list[str] | None = None,
 ) -> list[Path]:
     """Discover `.sql` files from a file or directory path in deterministic order."""
+    return [path for path, _ in _discover_sql_entries(target, exclude_patterns)]
+
+
+def _target_stat(target: str | Path) -> os.stat_result:
+    try:
+        return Path(target).stat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Path not found: {target}") from exc
+
+
+def _discover_sql_entries(
+    target: str | Path, exclude_patterns: list[str] | None, *, target_stat: os.stat_result | None = None,
+) -> list[tuple[Path, tuple[int, int]]]:
     path = Path(target)
-    if not path.exists():
-        raise FileNotFoundError(f"Path not found: {target}")
-    if path.is_file():
-        return [path]
-    files: list[Path] = []
-    for p in sorted(path.rglob("*.sql")):
-        if not p.is_file():
+    st = target_stat if target_stat is not None else _target_stat(target)
+    if S_ISREG(st.st_mode):
+        return [(path, (st.st_mtime_ns, st.st_size))]
+    files: list[tuple[Path, tuple[int, int]]] = []
+    directories = [(path, "")]
+    while directories:
+        directory, prefix = directories.pop()
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    rel = prefix + entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        if (
+                            os.path.normcase(entry.name) not in _EXCLUDED_DIRS
+                            and not _is_excluded(rel, exclude_patterns)
+                            and not _is_excluded(rel + "/", exclude_patterns)
+                        ):
+                            directories.append((Path(entry.path), rel + "/"))
+                    elif entry.name.lower().endswith(".sql") and not _is_excluded(rel, exclude_patterns):
+                        try:
+                            st = entry.stat()
+                        except (FileNotFoundError, PermissionError):
+                            continue
+                        if S_ISREG(st.st_mode):
+                            files.append((Path(entry.path), (st.st_mtime_ns, st.st_size)))
+        except (FileNotFoundError, PermissionError):
             continue
-        rel = p.relative_to(path).as_posix()
-        if not _is_excluded(rel, exclude_patterns):
-            files.append(p)
-    return files
+    return sorted(files, key=lambda item: item[0])
 
 
 def split_statements(content: str) -> list[tuple[str, int, int]]:
@@ -129,11 +171,9 @@ def _dialect_candidates(sql: str, requested_dialect: str) -> list[str | None]:
     """Return ordered sqlglot dialect fallback list for a statement."""
     if requested_dialect != "auto":
         mapping = {
-            "paimon": ["spark", "hive", "doris", None],
-            "flink": ["spark", "hive", "doris", None],
+            "paimon": ["spark", "hive", "doris", None], "flink": ["spark", "hive", "doris", None],
             "doris": ["doris", "starrocks", "mysql", None],
-            "starrocks": ["starrocks", "doris", "mysql", None],
-            "spark": ["spark", "hive", None],
+            "starrocks": ["starrocks", "doris", "mysql", None], "spark": ["spark", "hive", None],
         }
         return mapping.get(requested_dialect.lower(), [requested_dialect, None])
 
@@ -144,9 +184,27 @@ def _dialect_candidates(sql: str, requested_dialect: str) -> list[str | None]:
     return ["doris", "starrocks", "spark", "hive", None]
 
 
+def _use_identifier(token: str) -> exp.Identifier:
+    quote = token[0]
+    if quote in "`\"'":
+        return exp.to_identifier(token[1:-1].replace(quote * 2, quote), quoted=True)
+    return exp.to_identifier(token, quoted=False)
+
+
+def _sqlglot_parser(candidate: str | None) -> tuple[Tokenizer, Parser]:
+    # Tokenizers and parsers keep mutable state. `parse` resets its state on each call,
+    # and a thread-local cache keeps concurrent callers from sharing those instances.
+    parsers = getattr(_SQLGLOT_STATE, "parsers", None)
+    if parsers is None:
+        parsers = _SQLGLOT_STATE.parsers = {}
+    if candidate not in parsers:
+        dialect = Dialect.get_or_raise(candidate)
+        parsers[candidate] = (dialect.tokenizer(), dialect.parser())
+    return parsers[candidate]
+
+
 def _parse_with_dialects(
-    text: str,
-    candidates: list[str | None],
+    text: str, candidates: list[str | None],
 ) -> tuple[exp.Expression | None, str, str | None]:
     """Try each dialect on `text`; return `(expression, dialect, last_error)`.
 
@@ -157,9 +215,28 @@ def _parse_with_dialects(
     fallback_dialect = candidates[0] or "generic"
     last_error: str | None = None
 
+    if use_catalog := _USE_CATALOG_RE.match(text):
+        if text.lstrip()[:3].upper() == "USE":
+            table = exp.Table(this=_use_identifier(use_catalog[1]))
+            return exp.Use(this=table, kind=exp.Var(this="CATALOG")), fallback_dialect, None
+        return None, fallback_dialect, None
+    if use_db := _USE_DB_RE.match(text):
+        table = exp.Table(this=_use_identifier(use_db[2] or use_db[1]))
+        if use_db[2]:
+            table.set("db", _use_identifier(use_db[1]))
+        return exp.Use(this=table), fallback_dialect, None
+    if _SET_RE.match(text) and (
+        ";" not in text or not has_unquoted_semicolon(text.rstrip().removesuffix(";"))
+    ):
+        return None, fallback_dialect, None
+
     for cand in candidates:
         try:
-            expr = sqlglot.parse_one(text, read=cand)
+            tokenizer, parser = _sqlglot_parser(cand)
+            parsed = parser.parse(tokenizer.tokenize(text), text)
+            if not parsed or parsed[0] is None:
+                raise ParseError(f"No expression was parsed from '{text}'")
+            expr = exp.Block(expressions=parsed) if len(parsed) > 1 else parsed[0]
         except Exception as exc:  # noqa: BLE001 - third-party parser failures must never crash the audit
             last_error = f"{type(exc).__name__}: {exc}"
             continue
@@ -178,7 +255,7 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
     if not closed:
         return sql
     code = "".join(
-        sql[start:end] if kind == "code" else re.sub(r"[^\n]", " ", sql[start:end])
+        sql[start:end] if kind == "code" else blank_non_newlines(sql[start:end])
         for kind, start, end in iter_sql_segments(sql)
     )
     edits = [
@@ -194,48 +271,59 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
         _, key_end, closed = extract_balanced_parens_checked(sql, part.end())
         if not closed:
             continue
-        part_open = re.match(r"\s*\(", code[key_end + 1 :])
+        part_open = _OPEN_PAREN_RE.match(code, key_end + 1)
         if part_open is None:
             continue
-        start = key_end + part_open.end()
-        if empty := re.match(r"\s*\)", code[start + 1 :]):
-            end = start + 1 + empty.end()
+        start = part_open.end() - 1
+        if empty := _CLOSE_PAREN_RE.match(code, start + 1):
             if part[1]:
-                edits.append((part.start(1), part.end(1), re.sub(r"[^\n]", " ", part[1])))
-            edits.append((part.start(2), part.end(2), " " * len(part[2])))
-            edits.append((start, end, re.sub(r"[^\n]", " ", sql[start:end])))
+                edits.append((part.start(1), part.end(1), blank_non_newlines(part[1])))
+            edits.append((part.start(2), part.end(2), blank_non_newlines(part[2])))
+            edits.append((start, empty.end(), blank_non_newlines(sql[start : empty.end()])))
             continue
-        _, end, closed = extract_balanced_parens_checked(sql, start)
-        if not closed:
-            continue
-        for values in _DDL_PARTITION_VALUES_RE.finditer(code, start + 1, end):
+
+        pos = start + 1
+        while values := _DDL_PARTITION_VALUES_RE.match(code, pos):
             bound_start = values.end()
             if maxvalue := _DDL_MAXVALUE_RE.match(code, bound_start):
                 edits.append((bound_start, maxvalue.end(), "(MAXVALUE)"))
+                bound_end = maxvalue.end()
             elif range_start := _DDL_RANGE_START_RE.match(code, bound_start):
                 _, lower_end, lower_closed = extract_balanced_parens_checked(sql, range_start.end())
-                upper = re.match(r"\s*,\s*\(", code[lower_end + 1 :]) if lower_closed else None
-                if upper is not None:
-                    _, upper_end, upper_closed = extract_balanced_parens_checked(
-                        sql, lower_end + upper.end()
-                    )
-                    close = re.match(r"\s*[\])]", code[upper_end + 1 :]) if upper_closed else None
-                    if close is not None:
-                        # sqlglot accepts only LESS THAN bounds. Parse both bounds as ordinary
-                        # partition values, so malformed expressions in either still fail.
-                        edits.append((bound_start, bound_start + 1, "LESS THAN ("))
-                        edits.append((upper_end + close.end(), upper_end + close.end() + 1, ")"))
-            elif values[1] and sql[bound_start] == "(":
-                _, bound_end, bound_closed = extract_balanced_parens_checked(sql, bound_start)
-                props = (
-                    _DDL_PARTITION_PROPERTIES_RE.match(sql, bound_end + 1) if bound_closed else None
-                )
-                if props is not None:
-                    edits.append((props.start(), props.end(), re.sub(r"[^\n]", " ", props[0])))
+                upper = _DDL_RANGE_UPPER_RE.match(code, lower_end + 1) if lower_closed else None
+                if upper is None:
+                    break
+                _, upper_end, upper_closed = extract_balanced_parens_checked(sql, upper.end() - 1)
+                close = _DDL_RANGE_END_RE.match(code, upper_end + 1) if upper_closed else None
+                if close is None:
+                    break
+                # sqlglot accepts LESS THAN bounds. Keep both values for syntax validation.
+                bound_end = close.end()
+                edits.extend(((bound_start, bound_start + 1, "LESS THAN ("), (bound_end - 1, bound_end, ")")))
+            elif code[bound_start] == "(":
+                _, close_idx, bound_closed = extract_balanced_parens_checked(sql, bound_start)
+                if not bound_closed:
+                    break
+                bound_end = close_idx + 1
+            else:
+                break
+            if props := _DDL_PARTITION_PROPERTIES_RE.match(sql, bound_end):
+                edits.append((props.start(), props.end(), blank_non_newlines(props[0])))
+                bound_end = props.end()
+            following = _DDL_NEXT_PARTITION_RE.match(code, bound_end)
+            if following is None:
+                break
+            pos = following.end()
 
-    for start, end, replacement in sorted(set(edits), reverse=True):
-        sql = sql[:start] + replacement + sql[end:]
-    return sql
+    if not edits:
+        return sql
+    chunks: list[str] = []
+    pos = 0
+    for start, end, replacement in sorted(set(edits)):
+        chunks.extend((sql[pos:start], replacement))
+        pos = end
+    chunks.append(sql[pos:])
+    return "".join(chunks)
 
 
 def _table_schema_error(schema: exp.Schema, *, has_query: bool) -> str | None:
@@ -253,16 +341,12 @@ def _table_schema_error(schema: exp.Schema, *, has_query: bool) -> str | None:
 
 
 def parse_statement(
-    sql: str,
-    file_path: str = "<memory>",
-    start_line: int = 1,
-    end_line: int | None = None,
-    dialect: str = "auto",
-    pre_sanitized: str | None = None,
-    used_templates: bool | None = None,
-    default_catalog: str | None = None,
-    default_database: str | None = None,
+    sql: str, file_path: str = "<memory>", start_line: int = 1, end_line: int | None = None,
+    dialect: str = "auto", pre_sanitized: str | None = None, used_templates: bool | None = None,
+    default_catalog: str | None = None, default_database: str | None = None,
     dropped_template_branch_lines: tuple[int, ...] = (),
+    *,
+    pre_stripped: str | None = None,
 ) -> ParsedStatement:
     """Parse a single SQL statement with dialect fallback.
 
@@ -285,24 +369,28 @@ def parse_statement(
         branch_lines = tuple(start_line + ln - 1 for ln in dropped)
         has_tmpl = bool(tmpl_hits or branch_lines)
 
-    stripped_sql = strip_non_hint_comments(sanitized_sql)
+    stripped_sql = pre_stripped if pre_stripped is not None else strip_non_hint_comments(sanitized_sql)
     stored_sanitized = sql if stripped_sql == sql else stripped_sql
     candidates = _dialect_candidates(stripped_sql, dialect)
 
-    table_ddl = _TABLE_DDL_HEADER_RE.match(stripped_sql)
+    table_ddl = TABLE_DDL_HEADER_RE.match(stripped_sql)
     ddl_check_sql = stripped_sql
     if (
         table_ddl
-        and (open_paren := re.match(r"\s*\(", stripped_sql[table_ddl.end() :]))
-        and (_DDL_PARTITION_RE.search(stripped_sql) or _DDL_AGG_KEY_RE.search(stripped_sql))
+        and (open_paren := _OPEN_PAREN_RE.match(stripped_sql, table_ddl.end()))
+        and (
+            _DDL_PARTITION_RE.search(stripped_sql)
+            or _DDL_AGG_KEY_RE.search(stripped_sql)
+            or _DDL_AGG_RE.search(stripped_sql)
+        )
     ):
-        ddl_check_sql = _normalize_table_ddl(stripped_sql, table_ddl.end() + open_paren.end() - 1)
+        ddl_check_sql = _normalize_table_ddl(stripped_sql, open_paren.end() - 1)
     expr, used_dialect, last_error = _parse_with_dialects(ddl_check_sql, candidates)
     if ddl_check_sql != stripped_sql and not isinstance(expr, exp.Create):
         expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
 
     used_syntax_normalization = False
-    if expr is None or isinstance(expr, exp.Command):
+    if (expr is None and last_error is not None) or isinstance(expr, exp.Command):
         normalized_sql = normalize_engine_syntax(stripped_sql)
         if normalized_sql != stripped_sql:
             n_expr, n_dialect, n_error = _parse_with_dialects(
@@ -323,49 +411,29 @@ def parse_statement(
         expr, last_error = None, last_error or "Malformed or unsupported CREATE TABLE syntax."
 
     return ParsedStatement(
-        sql=sql,
-        expression=expr,
-        file_path=file_path,
-        start_line=start_line,
-        end_line=end_line,
-        dialect=used_dialect,
-        parse_error=last_error if expr is None else None,
-        used_template_preprocessing=has_tmpl,
-        used_syntax_normalization=used_syntax_normalization,
-        sanitized_sql=stored_sanitized,
-        default_catalog=default_catalog,
-        default_database=default_database,
-        dropped_template_branch_lines=branch_lines,
+        sql=sql, expression=expr, file_path=file_path, start_line=start_line, end_line=end_line,
+        dialect=used_dialect, parse_error=last_error if expr is None else None,
+        used_template_preprocessing=has_tmpl, used_syntax_normalization=used_syntax_normalization,
+        sanitized_sql=stored_sanitized, default_catalog=default_catalog,
+        default_database=default_database, dropped_template_branch_lines=branch_lines,
     )
 
 
 def _parse_variant_statements(
-    variant_content: str,
-    orig_lines: list[str],
-    file_path: str,
-    dialect: str,
-    supp: Any,
-    indeterminate_lines: list[int],
-    is_branch_variant: bool,
-    force_templated: bool,
+    variant_content: str, orig_lines: list[str], file_path: str, dialect: str, supp: Any,
+    indeterminate_lines: list[int], is_branch_variant: bool, force_templated: bool,
     seen_spans: set[tuple[str, int, int, str | None, str | None]],
 ) -> list[ParsedStatement]:
     sanitized_content, _, pre_dropped = preprocess_sql_templates_detailed(
-        variant_content,
-        limit_placeholder="?",
+        variant_content, limit_placeholder="?",
     )
     all_indet = sorted(set(indeterminate_lines) | set(pre_dropped))
     san_spans = split_statements(sanitized_content)
     if all_indet and not san_spans:
         return [
             ParsedStatement(
-                sql="",
-                expression=None,
-                file_path=file_path,
-                start_line=all_indet[0],
-                end_line=all_indet[-1],
-                dialect=dialect,
-                used_template_preprocessing=True,
+                sql="", expression=None, file_path=file_path, start_line=all_indet[0],
+                end_line=all_indet[-1], dialect=dialect, used_template_preprocessing=True,
                 dropped_template_branch_lines=tuple(all_indet),
             )
         ]
@@ -397,16 +465,21 @@ def _parse_variant_statements(
         clean_single = strip_non_hint_comments(san_sql).strip()
         m_cat = _USE_CATALOG_RE.match(clean_single)
         if m_cat:
-            cur_catalog = m_cat.group(1)
-            cur_database = None
+            catalog_name = _use_identifier(m_cat[1]).name
+            if not is_template_value(catalog_name):
+                cur_catalog = catalog_name
+                cur_database = None
         else:
             m_db = _USE_DB_RE.match(clean_single)
             if m_db:
-                if m_db.group(2):
-                    cur_catalog = m_db.group(1)
-                    cur_database = m_db.group(2)
-                else:
-                    cur_database = m_db.group(1)
+                database_name = _use_identifier(m_db[2] or m_db[1]).name
+                catalog_name = _use_identifier(m_db[1]).name if m_db[2] else None
+                if not is_template_value(database_name) and (
+                    catalog_name is None or not is_template_value(catalog_name)
+                ):
+                    if catalog_name is not None:
+                        cur_catalog = catalog_name
+                    cur_database = database_name
 
         span_key = (san_sql.strip(), start_line, end_line, cur_catalog, cur_database)
         if span_key in seen_spans:
@@ -428,17 +501,12 @@ def _parse_variant_statements(
 
         stmt_dropped = tuple(span_indet[idx])
         stmt = parse_statement(
-            raw_sql,
-            file_path=file_path,
-            start_line=start_line,
-            end_line=end_line,
-            dialect=dialect,
-            pre_sanitized=san_sql,
+            raw_sql, file_path=file_path, start_line=start_line, end_line=end_line, dialect=dialect,
+            pre_sanitized=san_sql, pre_stripped=clean_single,
             used_templates=force_templated
             or bool(_TMPL_TOKEN_RE.search(raw_sql))
             or bool(stmt_dropped),
-            default_catalog=cur_catalog,
-            default_database=cur_database,
+            default_catalog=cur_catalog, default_database=cur_database,
             dropped_template_branch_lines=stmt_dropped,
         )
         stmt.is_branch_variant = is_branch_variant
@@ -448,9 +516,7 @@ def _parse_variant_statements(
 
 
 def parse_sql_text(
-    content: str,
-    file_path: str = "<memory>",
-    dialect: str = "auto",
+    content: str, file_path: str = "<memory>", dialect: str = "auto",
 ) -> list[ParsedStatement]:
     """Parse raw SQL text into `ParsedStatement` objects (expanding Jinja conditional branches)."""
     supp = parse_suppressions(content)
@@ -460,28 +526,14 @@ def parse_sql_text(
     seen_spans: set[tuple[str, int, int, str | None, str | None]] = set()
 
     parsed = _parse_variant_statements(
-        raw_variants[0],
-        orig_lines,
-        file_path,
-        dialect,
-        supp,
-        indet_lines,
-        is_branch_variant=False,
-        force_templated=force_tmpl,
-        seen_spans=seen_spans,
+        raw_variants[0], orig_lines, file_path, dialect, supp, indet_lines, is_branch_variant=False,
+        force_templated=force_tmpl, seen_spans=seen_spans,
     )
     for var_content in raw_variants[1:]:
         parsed.extend(
             _parse_variant_statements(
-                var_content,
-                orig_lines,
-                file_path,
-                dialect,
-                supp,
-                [],
-                is_branch_variant=True,
-                force_templated=True,
-                seen_spans=seen_spans,
+                var_content, orig_lines, file_path, dialect, supp, [], is_branch_variant=True,
+                force_templated=True, seen_spans=seen_spans,
             )
         )
     return parsed
@@ -496,90 +548,98 @@ def _read_sql_text(path: Path) -> str:
     return _decode_sql_text(path.read_bytes())
 
 
-def _decode_sql_text(data: bytes) -> str:
-    for encoding in ("utf-8-sig", "gb18030"):
-        try:
-            return data.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return data.decode("latin-1")
-
-
 def _parse_file_batch_worker(
-    batch: list[tuple[int, str, str]],
-    dialect: str,
+    batch: list[_FileTask], dialect: str,
 ) -> list[tuple[int, list[ParsedStatement]]]:
     """Worker helper executed in a subprocess to parse a batch of uncached SQL files."""
     out: list[tuple[int, list[ParsedStatement]]] = []
-    for idx, file_path_str, rel_path in batch:
-        content = _read_sql_text(Path(file_path_str))
+    for idx, file_path, rel_path, content, _ in batch:
+        if content is None:
+            content = _read_sql_text(file_path)
         stmts = parse_sql_text(content, file_path=rel_path, dialect=dialect)
         out.append((idx, stmts))
     return out
 
 
 def parse_sql_files(
-    target: str | Path,
-    dialect: str = "auto",
-    base_dir: Path | None = None,
-    exclude_patterns: list[str] | None = None,
-    use_cache: bool = True,
-    jobs: int | None = None,
-    ddl_only_except: set[str] | None = None,
+    target: str | Path, dialect: str = "auto", base_dir: Path | None = None,
+    exclude_patterns: list[str] | None = None, use_cache: bool = True, jobs: int | None = None,
+    ddl_only_except: set[str] | None = None, discovered_files: list[Path] | None = None,
 ) -> list[ParsedStatement]:
     """Discover and parse `.sql` files under `target` (optionally skipping non-DDL outside `ddl_only_except`)."""
     target_path = Path(target)
-    root = base_dir or (target_path.parent if target_path.is_file() else target_path)
-    discovered = discover_sql_files(target_path, exclude_patterns=exclude_patterns)
+    target_stat = _target_stat(target)
+    single_file = S_ISREG(target_stat.st_mode)
+    root = base_dir or (target_path.parent if single_file else target_path)
+    entries = (
+        _discover_sql_entries(target_path, exclude_patterns, target_stat=target_stat)
+        if discovered_files is None else [(path, None) for path in discovered_files]
+    )
 
-    slot_results: list[list[ParsedStatement] | None] = [None] * len(discovered)
-    uncached: list[tuple[int, Path, str]] = []
+    slot_results: list[list[ParsedStatement] | None] = [None] * len(entries)
+    uncached: list[_FileTask] = []
+    cache_enabled = use_cache and parse_cache_enabled()
+    if cache_enabled:
+        load_parse_cache_bundle(root, dialect)
 
-    for idx, file_path in enumerate(discovered):
+    for idx, (file_path, stat_sig) in enumerate(entries):
         try:
             rel_path = file_path.relative_to(root).as_posix()
         except ValueError:
             rel_path = file_path.as_posix()
 
-        cached = get_cached_file_statements(file_path, rel_path, dialect) if use_cache else None
-        if cached is not None:
-            slot_results[idx] = cached
-        elif ddl_only_except is not None and rel_path not in ddl_only_except:
+        if cache_enabled and stat_sig is None:
+            try:
+                st = target_stat if file_path == target_path else file_path.stat()
+                stat_sig = (st.st_mtime_ns, st.st_size)
+            except OSError:
+                pass
+
+        content = None
+        if ddl_only_except is not None and rel_path not in ddl_only_except:
             content = _read_sql_text(file_path)
-            if _DDL_FILE_HINT_RE.search(content):
-                uncached.append((idx, file_path, rel_path))
-            else:
-                slot_results[idx] = []
-        else:
-            uncached.append((idx, file_path, rel_path))
+            if not _DDL_FILE_HINT_RE.search(content):
+                continue
+
+        if cache_enabled and stat_sig is not None:
+            cached = get_cached_file_statements(
+                file_path, rel_path, dialect, stat_sig=stat_sig, persist_disk=False,
+            )
+            if cached is not None:
+                slot_results[idx] = cached
+                continue
+        uncached.append((idx, file_path, rel_path, content, stat_sig))
 
     worker_count = max(1, jobs) if jobs is not None else min(os.cpu_count() or 4, 8)
-    if worker_count > 1 and len(uncached) >= 32:
-        num_batches = min(len(uncached), worker_count * 4)
-        batches: list[list[tuple[int, str, str]]] = [
-            [(idx, str(fp), rel) for idx, fp, rel in uncached[i::num_batches]]
-            for i in range(num_batches)
-        ]
+    windows = sys.platform == "win32"
+    if worker_count > 1 and len(uncached) >= (128 if windows else 32):
+        num_batches = min(len(uncached) // (16 if windows else 1), worker_count * 4)
+        batches = [uncached[i::num_batches] for i in range(num_batches)]
         try:
-            with ProcessPoolExecutor(max_workers=worker_count) as pool:
+            with ProcessPoolExecutor(max_workers=min(worker_count, num_batches)) as pool:
                 for batch_out in pool.map(
-                    _parse_file_batch_worker,
-                    batches,
-                    [dialect] * len(batches),
+                    _parse_file_batch_worker, batches, [dialect] * len(batches),
                 ):
                     for idx, stmts in batch_out:
                         slot_results[idx] = stmts
-        except (OSError, RuntimeError, pickle.PickleError):
+        except (OSError, RuntimeError, pickle.PickleError):  # RuntimeError includes RecursionError.
             pass
 
-    for idx, file_path, rel_path in uncached:
+    bundle_entries = []
+    for idx, file_path, rel_path, content, stat_sig in uncached:
         file_stmts = slot_results[idx]
         if file_stmts is None:
-            content = _read_sql_text(file_path)
+            if content is None:
+                content = _read_sql_text(file_path)
             file_stmts = parse_sql_text(content, file_path=rel_path, dialect=dialect)
             slot_results[idx] = file_stmts
-        if use_cache:
-            put_cached_file_statements(file_path, rel_path, dialect, file_stmts)
+        if cache_enabled and stat_sig is not None:
+            put_cached_file_statements(
+                file_path, rel_path, dialect, file_stmts, stat_sig=stat_sig, persist_disk=False,
+            )
+            bundle_entries.append((file_path, rel_path, stat_sig, file_stmts))
+    if bundle_entries:
+        save_parse_cache_bundle(root, dialect, bundle_entries)
 
     results: list[ParsedStatement] = []
     for file_stmts in slot_results:
@@ -589,20 +649,15 @@ def parse_sql_files(
 
 
 def find_line_in_statement(
-    stmt: ParsedStatement,
-    pattern: str | re.Pattern[str],
-    min_line: int | None = None,
+    stmt: ParsedStatement, pattern: str | re.Pattern[str], min_line: int | None = None,
 ) -> int:
     """Locate the 1-based line number of `pattern` inside a statement."""
-    lines = stmt.sql.splitlines()
-    start_idx = max(0, (min_line - stmt.start_line) if min_line is not None else 0)
+    start = max(0, (min_line if min_line is not None else stmt.start_line) - stmt.start_line)
     if isinstance(pattern, str):
         needle = pattern.lower()
-        for idx in range(start_idx, len(lines)):
-            if needle in lines[idx].lower():
-                return stmt.start_line + idx
+        lines = stmt.get_lower_lines()
+        match = next((i for i in range(start, len(lines)) if needle in lines[i]), 0)
     else:
-        for idx in range(start_idx, len(lines)):
-            if pattern.search(lines[idx]):
-                return stmt.start_line + idx
-    return stmt.start_line
+        lines = stmt.get_lines()
+        match = next((i for i in range(start, len(lines)) if pattern.search(lines[i])), 0)
+    return stmt.start_line + match

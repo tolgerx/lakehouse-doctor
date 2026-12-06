@@ -197,7 +197,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 ## 适用边界
 
 - **定位**：离线静态 SQL 审计与 Profile 初诊工具，适合本地开发自查、Coding Agent 取证与 PR 建议评论；严格门禁需按需开启 `--strict-coverage` 并确保仓库/测试库覆盖完整表目录。
-- **缓存与增量机制**：解析缓存位于单次/MCP 进程内存中，无磁盘持久化缓存；`--since` / `--changed-files` 每次执行仍会扫描项目 DDL 构建完整目录，再限定只审变更文件与下游关联文件。
+- **缓存与增量机制**：SQL 解析同时使用进程内 LRU 缓存与按目录/方言版本化的磁盘打包缓存（可通过 `LH_DOCTOR_NO_CACHE=1` 禁用或 `LH_DOCTOR_CACHE_DIR` 自定义目录）；`--since` / `--changed-files` 在重建全仓表目录的基础上，再将诊断与在线校验限定到变更文件及下游受影响文件。
 - **Paimon DDL 与在线校验**：Paimon DDL 通过 Spark/Hive 方言回退解析表结构属性，不做 Flink Watermark 或物理执行计划校验；如需要完整优化器校验，配合只读 FE `--dsn --explain` 使用（审计报告 `coverage.online_explain` 会记录成功计划与未渲染跳过项）。
 
 ---

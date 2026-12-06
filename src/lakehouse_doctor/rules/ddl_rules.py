@@ -6,14 +6,16 @@ import re
 from typing import TYPE_CHECKING
 
 from ..catalog import parse_table_ddl
+from ..config import DEFAULT_LAYERED_PREFIXES
 from ..models import Catalog, Diagnostic, ParsedStatement, Severity
-from ..parser import find_line_in_statement
-from .base import AuditRule, RuleSpec, make_diagnostic
+from .base import AuditRule, RuleSpec, find_line_in_statement, make_diagnostic
 
 if TYPE_CHECKING:
     from ..config import DoctorConfig
 
-_LAYERED_PREFIXES = ("ods_", "dwd_", "dws_", "ads_")
+_WITH_PROPERTIES_RE = re.compile(r"\bWITH\s*\(", re.IGNORECASE)
+_LAYERED = {"ODS", "DWD", "DWS", "ADS"}
+_STREAMING_CONNECTORS = {"kafka", "datagen", "filesystem", "print", "blackhole"}
 _LOW_CARD_OR_DATE_COLS = {
     "dt",
     "ds",
@@ -35,7 +37,7 @@ class DorisUniqueMowRule(AuditRule):
         rule_id="LH101",
         severity=Severity.WARNING,
         title="Unique Key missing Merge-on-Write",
-        description="Doris/StarRocks Unique Key tables perform best on queries when Merge-on-Write is enabled.",
+        description="Doris Unique Key tables perform best on queries when Merge-on-Write is enabled.",
     )
 
     def check(
@@ -45,12 +47,14 @@ class DorisUniqueMowRule(AuditRule):
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
-        if not schema or schema.engine not in {"doris", "starrocks"}:
+        if not schema or schema.engine != "doris":
             return []
         if schema.table_model != "UNIQUE":
             return []
 
-        mow = schema.properties.get("enable_unique_key_merge_on_write", "").lower()
+        mow = {k.lower(): v for k, v in schema.properties.items()}.get(
+            "enable_unique_key_merge_on_write", ""
+        ).lower()
         if mow == "true":
             return []
 
@@ -98,7 +102,7 @@ class DorisBucketSizingRule(AuditRule):
                     "Target 100MB-1GB per tablet, or use `BUCKETS AUTO` in Doris 2.x+.",
                 )
             ]
-        if schema.bucket_count == 1 and not schema.name.lower().startswith("dim_"):
+        if schema.bucket_count == 1 and schema.layer != "DIM":
             return [
                 make_diagnostic(
                     self.spec,
@@ -129,10 +133,17 @@ class MissingPartitionRule(AuditRule):
         if not schema or not schema.columns:
             # CTAS / CREATE TABLE LIKE inherit the source schema and partitioning; nothing to judge here
             return []
-        prefixes = config.audit.layered_prefixes if config is not None else _LAYERED_PREFIXES
-        if not schema.name.lower().startswith(prefixes):
+        prefixes = config.audit.layered_prefixes if config is not None else DEFAULT_LAYERED_PREFIXES
+        if not schema.name.lower().startswith(prefixes) and (
+            schema.layer not in _LAYERED or schema.layer.lower() + "_" not in prefixes
+        ):
             return []
         if schema.partition_columns:
+            return []
+        if any(
+            key.lower() == "connector" and value.lower() in _STREAMING_CONNECTORS
+            for key, value in schema.properties.items()
+        ):
             return []
 
         return [
@@ -161,35 +172,40 @@ class PaimonLakehouseConfigRule(AuditRule):
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
-        if not schema or schema.engine != "paimon":
+        if schema is None:
             return []
-
+        props = {key.lower(): value for key, value in schema.properties.items()}
+        if schema.engine != "paimon" and props.get("connector", "").lower() != "paimon":
+            return []
         missing: list[str] = []
-        is_pk = schema.table_model == "PRIMARY" or "primary-key" in schema.properties
-        if is_pk and "changelog-producer" not in schema.properties:
+        is_pk = schema.table_model == "PRIMARY" or "primary-key" in props
+        if is_pk and "changelog-producer" not in props:
             missing.append("changelog-producer")
-        if (
-            "snapshot.time-retained" not in schema.properties
-            and "snapshot.num-retained.max" not in schema.properties
-        ):
+        if "snapshot.time-retained" not in props and "snapshot.num-retained.max" not in props:
             missing.append("snapshot.time-retained")
 
         if not missing:
             return []
 
-        line = find_line_in_statement(stmt, re.compile(r"\bWITH\s*\(", re.IGNORECASE))
+        line = find_line_in_statement(stmt, _WITH_PROPERTIES_RE)
         extra = ""
         if str(schema.bucket_count) == "-1":
             extra = (
                 " Note: `bucket = '-1'` (dynamic bucket) also increases Flink state memory usage."
             )
+        suggested = [
+            "Set `'changelog-producer' = 'lookup'` (or `'input'`) for streaming reads."
+            if key == "changelog-producer"
+            else "Set `'snapshot.time-retained' = '7 d'` to bound storage."
+            for key in missing
+        ]
         return [
             make_diagnostic(
                 self.spec,
                 stmt,
                 line,
                 f"Paimon table `{schema.name}` is missing recommended properties: {', '.join(missing)}.{extra}",
-                "Set `'changelog-producer' = 'lookup'` (or `'input'`) and `'snapshot.time-retained' = '7 d'` to bound storage & support streaming reads.",
+                " ".join(suggested),
             )
         ]
 
@@ -249,22 +265,33 @@ class SkewedBucketKeyRule(AuditRule):
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
         schema = parse_table_ddl(stmt)
-        if not schema or not schema.bucket_columns:
+        if schema is None:
+            return []
+        props = {key.lower(): value for key, value in schema.properties.items()}
+        is_paimon = schema.engine == "paimon" or props.get("connector", "").lower() == "paimon"
+        paimon_key = props.get("bucket-key", "") if is_paimon else ""
+        bucket_columns = schema.bucket_columns
+        if paimon_key:
+            bucket_columns = [name.strip('`" ') for name in paimon_key.split(",") if name.strip()]
+        if not bucket_columns:
             return []
 
-        partition_set = {c.lower() for c in schema.partition_columns}
         extra_part = set(config.audit.partition_columns) if config is not None else set()
-        low_card_set = _LOW_CARD_OR_DATE_COLS | extra_part
-        bucket_lower = [c.lower() for c in schema.bucket_columns]
-
-        if all(c in partition_set or c in low_card_set for c in bucket_lower):
-            line = find_line_in_statement(stmt, "DISTRIBUTED BY")
+        low_card_set = _LOW_CARD_OR_DATE_COLS | extra_part | schema.partition_set
+        if all(column.lower() in low_card_set for column in bucket_columns):
+            keys = ", ".join(bucket_columns)
+            line = find_line_in_statement(stmt, "bucket-key" if paimon_key else "DISTRIBUTED BY")
+            distribution = (
+                f"sets `'bucket-key' = '{keys}'`"
+                if paimon_key
+                else f"distributes by `HASH({keys})`"
+            )
             return [
                 make_diagnostic(
                     self.spec,
                     stmt,
                     line,
-                    f"Table `{schema.name}` distributes by `HASH({', '.join(schema.bucket_columns)})`, which is a partition/low-cardinality key.",
+                    f"Table `{schema.name}` {distribution}, which is a partition/low-cardinality key.",
                     "Distribute by a high-cardinality join/lookup key (e.g. `order_id` or `user_id`) to avoid severe bucket skew.",
                 )
             ]

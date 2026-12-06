@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lakehouse-doctor"
-version = "1.0.0"
+version = "1.1.0"
 description = "Offline schema-aware SQL auditor, column impact analyzer, Query Profile analyzer, and stdio MCP server for Apache Doris & StarRocks (with Paimon DDL checks)."
 readme = "README.md"
 license = { text = "MIT" }

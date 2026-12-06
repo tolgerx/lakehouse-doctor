@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from ..models import Catalog, Diagnostic, ParsedStatement, Severity
+from ..parser import find_line_in_statement as find_line_in_statement
 
 if TYPE_CHECKING:
     from ..config import DoctorConfig
@@ -47,7 +48,7 @@ def make_diagnostic(
 ) -> Diagnostic:
     """Create a `Diagnostic` instance from a rule spec."""
     if not sql_snippet:
-        lines = stmt.sql.splitlines()
+        lines = stmt.get_lines()
         idx = max(0, min(line - stmt.start_line, len(lines) - 1))
         sql_snippet = lines[idx].strip() if lines else ""
     return Diagnostic(

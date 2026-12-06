@@ -3,28 +3,33 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
-from .sql_scanner import strip_non_hint_comments_scanned
+from .sql_scanner import iter_sql_segments, strip_non_hint_comments_scanned
 
+_RULE_TOKEN = r"(?:(?!reason\s*[:=])[A-Za-z0-9_]+|\*)"
+_SPACE_SEPARATED_RULE_ID = r"(?:[A-Za-z_][A-Za-z0-9_]*\d\b|ALL\b|\*)"
+_RULE_LIST = rf"({_RULE_TOKEN}(?:\s*,\s*{_RULE_TOKEN}|\s+{_SPACE_SEPARATED_RULE_ID})*)"
+_RULE_SEPARATOR_RE = re.compile(r"[\s,]+")
 _DISABLE_FILE_RE = re.compile(
-    r"lh-doctor:\s*disable-file(?:\s*=\s*([A-Za-z0-9_,\s*]+))?",
+    rf"lh-doctor:\s*disable-file\b(?:\s*=\s*{_RULE_LIST})?",
     re.IGNORECASE,
 )
 _DISABLE_NEXT_LINE_RE = re.compile(
-    r"lh-doctor:\s*disable-next-line(?:\s*=\s*([A-Za-z0-9_,\s*]+))?",
+    rf"lh-doctor:\s*disable-next-line\b(?:\s*=\s*{_RULE_LIST})?",
     re.IGNORECASE,
 )
 _DISABLE_RE = re.compile(
-    r"lh-doctor:\s*disable(?!-file\b|-next-line\b)(?:\s*=\s*([A-Za-z0-9_,\s*]+))?",
+    rf"lh-doctor:\s*disable\b(?!-file\b|-next-line\b)(?:\s*=\s*{_RULE_LIST})?",
     re.IGNORECASE,
 )
 _NOQA_RE = re.compile(
-    r"\bnoqa\b(?:\s*[:=]\s*([A-Za-z0-9_,\s*]+))?",
+    rf"\bnoqa\b(?:\s*[:=]\s*{_RULE_LIST})?",
     re.IGNORECASE,
 )
 _REASON_RE = re.compile(
-    r"(?:--|\(|;|,|\s)\s*\breason\s*[:=]\s*([^)]+?)(?:\)|$)",
+    r"(?:^|--|\(|;|,|\s)\s*\breason\s*[:=]\s*([^)]+?)(?:\)|$)",
     re.IGNORECASE,
 )
 _DASH_COMMENT_TAIL_RE = re.compile(r"--\s*(.+)$")
@@ -48,14 +53,10 @@ def _parse_rule_list(raw: str | None) -> set[str]:
     """Parse a comma/space-separated rule list into uppercase IDs or `{'*'}`."""
     if not raw or not raw.strip():
         return {"*"}
-    tokens = [
-        tok.strip().upper()
-        for tok in re.split(r"[\s,]+", raw.strip())
-        if tok.strip() and tok.strip().lower() != "reason"
-    ]
-    if not tokens or "ALL" in tokens or "*" in tokens:
+    tokens = set(_RULE_SEPARATOR_RE.split(raw.upper()))
+    if "ALL" in tokens or "*" in tokens:
         return {"*"}
-    return set(tokens)
+    return tokens
 
 
 @dataclass(slots=True)
@@ -157,6 +158,44 @@ def _extract_directives(comment_body: str) -> list[tuple[str, set[str], str | No
     return found
 
 
+def _suppression_lines(
+    content: str,
+) -> Iterator[tuple[int, bool, list[tuple[str, bool, bool]]]]:
+    line_no = 1
+    has_code = saw_semicolon = False
+    comments: list[tuple[str, bool, bool]] = []
+    for kind, start, end in iter_sql_segments(content, templates=True):
+        if kind in {"line_comment", "block_comment", "hint", "jinja_comment"}:
+            if kind != "jinja_comment":
+                if kind == "line_comment":
+                    body = content[start + (1 if content[start] == "#" else 2) : end]
+                else:
+                    body = content[start + 2 : end].removesuffix("*/")
+                if _MAYBE_SUPP_RE.search(body):
+                    comments.append((body, has_code, saw_semicolon))
+            newlines = content.count("\n", start, end)
+            if newlines:
+                yield line_no, has_code, comments
+                line_no += newlines
+                has_code = saw_semicolon = False
+                comments = []
+            continue
+
+        pieces = content[start:end].split("\n")
+        for idx, piece in enumerate(pieces):
+            if idx:
+                yield line_no, has_code, comments
+                line_no += 1
+                has_code = saw_semicolon = False
+                comments = []
+            token = piece.rstrip() if kind == "code" else piece
+            if token:
+                has_code = True
+                saw_semicolon = kind == "code" and token.endswith(";")
+
+    yield line_no, has_code, comments
+
+
 def parse_suppressions(content: str) -> SuppressionMap:
     """Parse `lh-doctor` and `noqa` suppression comments while ignoring string literals."""
     if not _MAYBE_SUPP_RE.search(content):
@@ -167,122 +206,7 @@ def parse_suppressions(content: str) -> SuppressionMap:
     pending_next_line_stmt: set[str] = set()
     pending_next_line_reasons: dict[str, str] = {}
 
-    in_single = False
-    in_double = False
-    in_backtick = False
-    in_dollar = False
-    in_block = False
-    block_buf: list[str] = []
-    block_has_code_before = False
-
-    lines = content.splitlines()
-    for line_no, line in enumerate(lines, start=1):
-        i = 0
-        n = len(line)
-        has_code_on_line = False
-        saw_semicolon = False
-        line_comments: list[tuple[str, bool, bool]] = []
-
-        while i < n:
-            ch = line[i]
-            nxt = line[i + 1] if i + 1 < n else ""
-
-            if in_block:
-                end_idx = line.find("*/", i)
-                if end_idx == -1:
-                    block_buf.append(line[i:])
-                    i = n
-                else:
-                    block_buf.append(line[i:end_idx])
-                    line_comments.append(("".join(block_buf), block_has_code_before, saw_semicolon))
-                    block_buf = []
-                    in_block = False
-                    i = end_idx + 2
-                continue
-
-            if in_single:
-                has_code_on_line = True
-                if ch == "\\" and nxt:
-                    i += 2
-                    continue
-                if ch == "'" and nxt == "'":
-                    i += 2
-                    continue
-                if ch == "'":
-                    in_single = False
-                i += 1
-                continue
-
-            if in_double:
-                has_code_on_line = True
-                if ch == "\\" and nxt:
-                    i += 2
-                    continue
-                if ch == '"' and nxt == '"':
-                    i += 2
-                    continue
-                if ch == '"':
-                    in_double = False
-                i += 1
-                continue
-
-            if in_backtick:
-                has_code_on_line = True
-                if ch == "`":
-                    in_backtick = False
-                i += 1
-                continue
-
-            if in_dollar:
-                has_code_on_line = True
-                if ch == "$" and nxt == "$":
-                    in_dollar = False
-                    i += 2
-                    continue
-                i += 1
-                continue
-
-            if ch == "-" and nxt == "-":
-                line_comments.append((line[i + 2 :], has_code_on_line, saw_semicolon))
-                break
-
-            if ch == "#" and nxt != "{":
-                line_comments.append((line[i + 1 :], has_code_on_line, saw_semicolon))
-                break
-
-            if ch == "/" and nxt == "*":
-                block_has_code_before = has_code_on_line
-                end_idx = line.find("*/", i + 2)
-                if end_idx == -1:
-                    in_block = True
-                    block_buf = [line[i + 2 :]]
-                    i = n
-                else:
-                    line_comments.append((line[i + 2 : end_idx], has_code_on_line, saw_semicolon))
-                    i = end_idx + 2
-                continue
-
-            if ch == "$" and nxt == "$":
-                has_code_on_line = True
-                in_dollar = True
-                i += 2
-                continue
-
-            if not ch.isspace():
-                has_code_on_line = True
-                saw_semicolon = ch == ";"
-
-            if ch == "'":
-                in_single = True
-            elif ch == '"':
-                in_double = True
-            elif ch == "`":
-                in_backtick = True
-            i += 1
-
-        if in_block:
-            block_buf.append("\n")
-
+    for line_no, has_code_on_line, line_comments in _suppression_lines(content):
         if has_code_on_line:
             if pending_stmt:
                 smap.statement_disabled.setdefault(line_no, set()).update(pending_stmt)

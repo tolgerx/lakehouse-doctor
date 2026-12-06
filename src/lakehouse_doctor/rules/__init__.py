@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp
 
-from ..catalog import is_create_table_statement, parse_table_ddl
+from ..catalog import parse_table_ddl
 from ..models import (
     SEVERITY_ORDER,
     AuditCoverage,
@@ -17,7 +17,12 @@ from ..models import (
 )
 from .base import AuditRule, RuleSpec
 from .ddl_rules import DDL_RULES
-from .dml_rules import DML_RULES, SqlParseErrorRule, analyze_missing_partition_filters
+from .dml_rules import (
+    DML_RULES,
+    MissingPartitionFilterRule,
+    SqlParseErrorRule,
+    analyze_missing_partition_filters,
+)
 
 if TYPE_CHECKING:
     from ..config import DoctorConfig
@@ -52,6 +57,11 @@ def finalize_diagnostics(
     return filtered
 
 
+def _has_create_query(stmt: ParsedStatement) -> bool:
+    expr = stmt.expression
+    return isinstance(expr, exp.Create) and isinstance(expr.expression, exp.Query)
+
+
 def _collect_table_resolution_gaps(
     stmt: ParsedStatement,
     catalog: Catalog,
@@ -59,12 +69,7 @@ def _collect_table_resolution_gaps(
     ambiguous_tables: set[str],
     resolved_tables: set[str],
 ) -> None:
-    if (
-        stmt.expression is None
-        or isinstance(stmt.expression, exp.Use)
-        or parse_table_ddl(stmt) is not None
-        or is_create_table_statement(stmt)
-    ):
+    if stmt.expression is None or isinstance(stmt.expression, exp.Use):
         return
 
     skip_nodes: set[int] = set()
@@ -112,7 +117,15 @@ def run_audit_with_report(
             r for r in active_rules if r.spec.rule_id.upper() not in config.audit.ignore
         ]
 
-    parse_checker = SqlParseErrorRule()
+    active_parse_checker = next(
+        (rule for rule in active_rules if isinstance(rule, SqlParseErrorRule)), None
+    )
+    parse_checker = (
+        active_parse_checker if active_parse_checker is not None else SqlParseErrorRule()
+    )
+    ddl_ids = {rule.spec.rule_id for rule in DDL_RULES}
+    dml_ids = {rule.spec.rule_id for rule in DML_RULES}
+    overrides = config.audit.severity_overrides if config is not None else {}
     diagnostics: list[Diagnostic] = []
     missing_tables: set[str] = set()
     ambiguous_tables: set[str] = set()
@@ -132,30 +145,31 @@ def run_audit_with_report(
         if target_files is not None
         else statements
     )
-    primary_count = sum(1 for s in audited_stmts if not s.is_branch_variant) or len(audited_stmts)
     seen_diag_keys: set[tuple[str, str, int, str]] = set()
     seen_stmt_rule_lines: set[tuple[str, str, int]] = set()
     seen_tmpl_table_rules: set[tuple[str, str, str]] = set()
     seen_supp_keys: set[tuple[str, str, int, str]] = set()
+    seen_supp_tmpl_rules: set[tuple[str, str, str]] = set()
     seen_supp_stmt_lines: set[tuple[str, str, int]] = set()
     seen_indet_keys: set[tuple[Any, ...]] = set()
 
     for stmt in audited_stmts:
-        is_primary = not stmt.is_branch_variant
-        if is_primary and stmt.used_template_preprocessing:
+        if stmt.used_template_preprocessing:
             templated_statements += 1
-
-        has_parse_err = bool(parse_checker.check(stmt, catalog, config))
-        if has_parse_err:
+        parse_diags = parse_checker.check(stmt, catalog, config)
+        if parse_diags:
             parse_errors += 1
         elif stmt.used_syntax_normalization:
             parsed_normalized += 1
-        elif is_primary:
+        else:
             parsed_clean += 1
 
-        _collect_table_resolution_gaps(
-            stmt, catalog, missing_tables, ambiguous_tables, resolved_tables
-        )
+        schema = parse_table_ddl(stmt)
+        run_dml = schema is None or _has_create_query(stmt)
+        if run_dml:
+            _collect_table_resolution_gaps(
+                stmt, catalog, missing_tables, ambiguous_tables, resolved_tables
+            )
         for branch_line in stmt.dropped_template_branch_lines:
             item = {
                 "rule_id": "TEMPLATE",
@@ -168,19 +182,38 @@ def run_audit_with_report(
                 seen_indet_keys.add(ik)
                 indeterminate_checks.append(item)
 
-        lh202_diags, lh202_indet = analyze_missing_partition_filters(stmt, catalog)
-        for ind in lh202_indet:
-            ik = (ind.get("rule_id"), ind.get("file_path"), ind.get("line"), ind.get("table"))
-            if ik not in seen_indet_keys:
-                seen_indet_keys.add(ik)
-                indeterminate_checks.append(ind)
-
         stmt_diags: list[Diagnostic] = []
         for rule in active_rules:
-            if rule.spec.rule_id == "LH202":
+            rule_id = rule.spec.rule_id
+            if (rule_id in ddl_ids and schema is None) or (
+                rule_id in dml_ids and not run_dml and rule_id != "LH001"
+            ):
+                continue
+            if isinstance(rule, SqlParseErrorRule):
+                if rule is active_parse_checker:
+                    stmt_diags.extend(parse_diags)
+            elif type(rule) is MissingPartitionFilterRule:
+                lh202_diags, lh202_indet = analyze_missing_partition_filters(stmt, catalog)
                 stmt_diags.extend(lh202_diags)
+                for ind in lh202_indet:
+                    ik = (
+                        ind.get("rule_id"),
+                        ind.get("file_path"),
+                        ind.get("line"),
+                        ind.get("table"),
+                    )
+                    if ik not in seen_indet_keys:
+                        seen_indet_keys.add(ik)
+                        indeterminate_checks.append(ind)
             else:
                 stmt_diags.extend(rule.check(stmt, catalog, config))
+        for diag in stmt_diags:
+            diag.severity = overrides.get(diag.rule_id.upper(), diag.severity)
+        templated_table = (
+            schema.full_name.lower()
+            if schema is not None and (stmt.used_template_preprocessing or stmt.is_branch_variant)
+            else None
+        )
         if stmt.suppressions is not None:
             kept: list[Diagnostic] = []
             for d in stmt_diags:
@@ -194,6 +227,11 @@ def run_audit_with_report(
                         slk = (d.rule_id, d.file_path, d.line)
                         if slk in seen_supp_stmt_lines:
                             continue
+                        if templated_table is not None:
+                            tk = (d.rule_id, d.file_path, templated_table)
+                            if tk in seen_supp_tmpl_rules:
+                                continue
+                            seen_supp_tmpl_rules.add(tk)
                         seen_supp_stmt_lines.add(slk)
                     seen_supp_keys.add(sk)
                     reason = stmt.suppressions.get_reason(
@@ -221,13 +259,11 @@ def run_audit_with_report(
                 lk = (d.rule_id, d.file_path, d.line)
                 if lk in seen_stmt_rule_lines:
                     continue
-                if stmt.used_template_preprocessing or stmt.is_branch_variant:
-                    schema = parse_table_ddl(stmt)
-                    if schema is not None:
-                        tk = (d.rule_id, d.file_path, schema.full_name.lower())
-                        if tk in seen_tmpl_table_rules:
-                            continue
-                        seen_tmpl_table_rules.add(tk)
+                if templated_table is not None:
+                    tk = (d.rule_id, d.file_path, templated_table)
+                    if tk in seen_tmpl_table_rules:
+                        continue
+                    seen_tmpl_table_rules.add(tk)
                 seen_stmt_rule_lines.add(lk)
             dk = (d.rule_id, d.file_path, d.line, d.message)
             if dk not in seen_diag_keys:
@@ -254,7 +290,7 @@ def run_audit_with_report(
 
     coverage = AuditCoverage(
         files_scanned=file_count or len({s.file_path for s in audited_stmts}),
-        statements_total=primary_count,
+        statements_total=len(audited_stmts),
         parsed_clean=parsed_clean,
         parsed_normalized=parsed_normalized,
         templated_statements=templated_statements,

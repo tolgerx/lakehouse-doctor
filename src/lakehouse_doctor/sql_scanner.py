@@ -11,6 +11,14 @@ _TEMPLATE_SCAN_START_RE = re.compile(
 )
 _SINGLE_QUOTE_TOKEN_RE = re.compile(r"\\.|''|'")
 _DOUBLE_QUOTE_TOKEN_RE = re.compile(r'\\.|""|"')
+_BACKTICK_TOKEN_RE = re.compile(r"``|`")
+_PAREN_RE = re.compile(r"[()]")
+_LEADING_WS_RE = re.compile(r"[ \t\r\n]*")
+TABLE_DDL_HEADER_RE = re.compile(
+    r"^\s*(?:CREATE\s+(?:OR\s+REPLACE\s+)?|REPLACE\s+)(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\s+"
+    r"(?:IF\s+NOT\s+EXISTS\s+)?([`\w.$]+)",
+    re.IGNORECASE,
+)
 _TEMPLATE_QUOTED = r"'(?:\\.|[^'\\])*'" r'|"(?:\\.|[^"\\])*"'
 _TEMPLATE_END_RE = {
     token: re.compile(
@@ -20,8 +28,12 @@ _TEMPLATE_END_RE = {
 }
 
 
-def iter_sql_segments(text: str, *, templates: bool = False) -> Iterator[tuple[str, int, int]]:
-    """Yield `(kind, start, end)` segments covering `text` contiguously.
+def iter_sql_segments(
+    text: str, *, templates: bool = False, start_pos: int = 0
+) -> Iterator[tuple[str, int, int]]:
+    """Yield contiguous `(kind, start, end)` segments with absolute offsets.
+
+    `start_pos` must be outside SQL quotes, comments, and template tokens.
 
     Kinds:
       - `'code'`: normal SQL tokens outside quotes and comments
@@ -36,8 +48,7 @@ def iter_sql_segments(text: str, *, templates: bool = False) -> Iterator[tuple[s
     With `templates=True`, active template tokens are recognized before SQL quotes.
     """
     n = len(text)
-    i = 0
-    code_start = 0
+    i = code_start = start_pos
     start_re = _TEMPLATE_SCAN_START_RE if templates else _SCAN_START_RE
 
     while i < n:
@@ -63,8 +74,12 @@ def iter_sql_segments(text: str, *, templates: bool = False) -> Iterator[tuple[s
         elif tok in {"{#", "${", "#{"}:
             delimiter = "#}" if tok == "{#" else "}"
             close = text.find(delimiter, match.end())
-            end = match.end() if close == -1 else close + len(delimiter)
-            kind = "code" if close == -1 else "jinja_comment" if tok == "{#" else "template_var"
+            if tok == "{#":
+                end = n if close == -1 else close + len(delimiter)
+                kind = "jinja_comment"
+            else:
+                end = match.end() if close == -1 else close + len(delimiter)
+                kind = "code" if close == -1 else "template_var"
             yield (kind, i, end)
         elif tok == "--":
             nl = text.find("\n", i + 2)
@@ -108,8 +123,11 @@ def iter_sql_segments(text: str, *, templates: bool = False) -> Iterator[tuple[s
                 j = qm.end()
             yield ("double", i, end)
         elif tok == "`":
-            close = text.find("`", i + 1)
-            end = n if close == -1 else close + 1
+            end = n
+            for qm in _BACKTICK_TOKEN_RE.finditer(text, i + 1):
+                if qm.group() == "`":
+                    end = qm.end()
+                    break
             yield ("backtick", i, end)
         else:  # bare $variable
             end = match.end()
@@ -117,6 +135,13 @@ def iter_sql_segments(text: str, *, templates: bool = False) -> Iterator[tuple[s
 
         i = end
         code_start = i
+
+
+def blank_non_newlines(text: str) -> str:
+    """Replace every character except newlines with a space."""
+    if "\n" not in text:
+        return " " * len(text)
+    return "\n".join(" " * len(line) for line in text.split("\n"))
 
 
 def blank_sql_comments(text: str, keep_hints: bool = False) -> str:
@@ -127,7 +152,7 @@ def blank_sql_comments(text: str, keep_hints: bool = False) -> str:
     for kind, start, end in iter_sql_segments(text):
         seg = text[start:end]
         if kind in {"line_comment", "block_comment"} or (kind == "hint" and not keep_hints):
-            parts.append("".join("\n" if c == "\n" else " " for c in seg))
+            parts.append(blank_non_newlines(seg))
         else:
             parts.append(seg)
     return "".join(parts)
@@ -154,25 +179,25 @@ def strip_non_hint_comments_scanned(text: str) -> str:
 def has_unquoted_semicolon(text: str) -> bool:
     """Return True if `text` contains `;` in an active SQL code segment."""
     return any(
-        ";" in text[start:end] for kind, start, end in iter_sql_segments(text) if kind == "code"
+        text.find(";", start, end) != -1
+        for kind, start, end in iter_sql_segments(text)
+        if kind == "code"
     )
 
 
 def extract_balanced_parens_checked(text: str, open_idx: int) -> tuple[str, int, bool]:
     """Extract content inside `(...)` starting at `open_idx`; return `(inner, close_idx, closed_ok)`."""
     depth = 0
-    for kind, start, end in iter_sql_segments(text[open_idx:]):
+    for kind, start, end in iter_sql_segments(text, start_pos=open_idx):
         if kind != "code":
             continue
-        seg_start = open_idx + start
-        seg_end = open_idx + end
-        for idx in range(seg_start, seg_end):
-            ch = text[idx]
-            if ch == "(":
+        for paren in _PAREN_RE.finditer(text, start, end):
+            if paren[0] == "(":
                 depth += 1
-            elif ch == ")":
+            else:
                 depth -= 1
                 if depth == 0:
+                    idx = paren.start()
                     return text[open_idx + 1 : idx], idx, True
     return text[open_idx + 1 :], max(open_idx, len(text) - 1), False
 
@@ -183,10 +208,10 @@ def has_balanced_parens(text: str) -> bool:
     for kind, start, end in iter_sql_segments(text):
         if kind != "code":
             continue
-        for ch in text[start:end]:
-            if ch == "(":
+        for paren in _PAREN_RE.finditer(text, start, end):
+            if paren[0] == "(":
                 depth += 1
-            elif ch == ")":
+            else:
                 depth -= 1
                 if depth < 0:
                     return False
@@ -200,12 +225,12 @@ def _strip_leading_comments_and_ws(text: str, base_line: int) -> tuple[str, int]
     line = base_line
 
     while i < n:
+        ws_end = _LEADING_WS_RE.match(text, i).end()
+        line += text.count("\n", i, ws_end)
+        i = ws_end
+        if i == n:
+            break
         ch = text[i]
-        if ch in " \t\r\n":
-            if ch == "\n":
-                line += 1
-            i += 1
-            continue
         if text.startswith("--", i) or (ch == "#" and (i + 1 >= n or text[i + 1] != "{")):
             nl = text.find("\n", i)
             if nl == -1:
@@ -213,11 +238,11 @@ def _strip_leading_comments_and_ws(text: str, base_line: int) -> tuple[str, int]
             line += 1
             i = nl + 1
             continue
-        if text.startswith("/*", i):
+        if text.startswith("/*", i) and not text.startswith("/*+", i):
             end = text.find("*/", i + 2)
             if end == -1:
                 return "", line
-            line += text[i : end + 2].count("\n")
+            line += text.count("\n", i, end + 2)
             i = end + 2
             continue
         break
@@ -234,22 +259,19 @@ def split_sql_statements(content: str) -> list[tuple[str, int, int]]:
 
     for kind, start, end in iter_sql_segments(content):
         if kind != "code":
-            cur_line += content[start:end].count("\n")
+            cur_line += content.count("\n", start, end)
             continue
-        for idx in range(start, end):
-            ch = content[idx]
-            if ch == ";":
-                raw_chunk = content[stmt_start_idx:idx]
-                cleaned, code_start_line = _strip_leading_comments_and_ws(
-                    raw_chunk, stmt_start_line
-                )
-                if cleaned:
-                    end_line = code_start_line + cleaned.count("\n")
-                    statements.append((cleaned, code_start_line, end_line))
-                stmt_start_idx = idx + 1
-                stmt_start_line = cur_line
-            elif ch == "\n":
-                cur_line += 1
+        pos = start
+        while (idx := content.find(";", pos, end)) != -1:
+            cur_line += content.count("\n", pos, idx)
+            raw_chunk = content[stmt_start_idx:idx]
+            cleaned, code_start_line = _strip_leading_comments_and_ws(raw_chunk, stmt_start_line)
+            if cleaned:
+                end_line = code_start_line + cleaned.count("\n")
+                statements.append((cleaned, code_start_line, end_line))
+            pos = stmt_start_idx = idx + 1
+            stmt_start_line = cur_line
+        cur_line += content.count("\n", pos, end)
 
     if stmt_start_idx < len(content):
         raw_chunk = content[stmt_start_idx:]

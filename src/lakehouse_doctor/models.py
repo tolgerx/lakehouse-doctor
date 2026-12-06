@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
+from dataclasses import dataclass, field, fields, replace
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlglot import exp
+if TYPE_CHECKING:
+    from sqlglot import exp
 
 
 class Severity(str, Enum):
@@ -18,50 +20,40 @@ class Severity(str, Enum):
 
 
 SEVERITY_ORDER: dict[Severity, int] = {
-    Severity.CRITICAL: 0,
-    Severity.WARNING: 1,
-    Severity.INFO: 2,
+    Severity.CRITICAL: 0, Severity.WARNING: 1, Severity.INFO: 2,
 }
 
 
 def normalize_type_family(raw_type: str) -> str:
     """Map a SQL data type string into a canonical type family for comparison."""
     cleaned = raw_type.strip().upper()
-    base = cleaned.split("(")[0].split("<")[0].strip()
+    base = cleaned.split("(")[0].split("<")[0].strip().removesuffix(" UNSIGNED")
 
     if base in {
-        "STRING",
-        "VARCHAR",
-        "CHAR",
-        "TEXT",
-        "NVARCHAR",
-        "NCHAR",
-        "CLOB",
+        "STRING", "VARCHAR", "CHAR", "TEXT", "NVARCHAR", "NCHAR", "CLOB",
     }:
         return "STRING"
     if base in {
-        "TINYINT",
-        "SMALLINT",
-        "INT",
-        "INTEGER",
-        "BIGINT",
-        "LARGEINT",
-        "INT2",
-        "INT4",
-        "INT8",
+        "TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT", "LARGEINT", "INT2", "INT4", "INT8",
+        "SHORT", "LONG", "BYTEINT", "UNSIGNED",
     }:
         return "INT"
-    if base in {"DECIMAL", "DECIMALV3", "NUMERIC", "DEC", "NUMBER"}:
+    if base in {"DECIMAL", "DECIMALV2", "DECIMALV3", "NUMERIC", "DEC", "NUMBER"}:
         return "DECIMAL"
-    if base in {"FLOAT", "DOUBLE", "REAL", "FLOAT4", "FLOAT8"}:
+    if base in {"FLOAT", "DOUBLE", "DOUBLE PRECISION", "REAL", "FLOAT4", "FLOAT8"}:
         return "FLOAT"
     if base in {"DATE", "DATEV2"}:
         return "DATE"
-    if base in {"DATETIME", "DATETIMEV2", "TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMPTZ"}:
+    if base in {
+        "DATETIME", "DATETIMEV2", "TIMESTAMP", "TIMESTAMP_LTZ", "TIMESTAMP_NTZ", "TIMESTAMP_TZ",
+        "TIMESTAMPTZ",
+    }:
         return "TIMESTAMP"
     if base in {"BOOLEAN", "BOOL"}:
         return "BOOLEAN"
-    if base in {"ARRAY", "MAP", "STRUCT", "JSON", "JSONB", "VARIANT", "HLL", "BITMAP"}:
+    if base in {
+        "ARRAY", "MAP", "STRUCT", "ROW", "MULTISET", "JSON", "JSONB", "VARIANT", "HLL", "BITMAP",
+    }:
         return "COMPLEX"
     return "UNKNOWN"
 
@@ -75,11 +67,7 @@ def format_table_ref(tbl: exp.Table) -> str:
 def infer_layer(table_name: str) -> str:
     """Infer warehouse layer (ODS/DWD/DIM/DWS/ADS/OTHER) from database prefix or table name."""
     layers = (
-        ("ods", "ODS"),
-        ("dwd", "DWD"),
-        ("dim", "DIM"),
-        ("dws", "DWS"),
-        ("ads", "ADS"),
+        ("ods", "ODS"), ("dwd", "DWD"), ("dim", "DIM"), ("dws", "DWS"), ("ads", "ADS"),
     )
     parts = [p.strip('`" ').lower() for p in table_name.split(".") if p.strip('`" ')]
     if len(parts) >= 2:
@@ -94,6 +82,56 @@ def infer_layer(table_name: str) -> str:
     return "OTHER"
 
 
+def _dataclass_fields(obj: Any, *exclude: str) -> dict[str, Any]:
+    """Serialize plain fields while leaving nested/custom representations to the caller."""
+    return {f.name: getattr(obj, f.name) for f in fields(obj) if f.name not in exclude}
+
+
+def _round_opt(value: float | None, ndigits: int) -> float | None:
+    return round(value, ndigits) if value is not None else None
+
+
+class _VersionedDict(dict):
+    """Track in-place mutations to lookup data exposed as a public dictionary."""
+
+    version = 0
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(key, value)
+        self.version += 1
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(key)
+        self.version += 1
+
+    def clear(self) -> None:
+        super().clear()
+        self.version += 1
+
+    def pop(self, key: Any, *default: Any) -> Any:
+        result = super().pop(key, *default)
+        self.version += 1
+        return result
+
+    def popitem(self) -> tuple[Any, Any]:
+        result = super().popitem()
+        self.version += 1
+        return result
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        self.version += 1
+        super().update(*args, **kwargs)
+
+    def __ior__(self, other: Any) -> _VersionedDict:
+        self.update(other)
+        return self
+
+
 @dataclass(slots=True)
 class ColumnInfo:
     """Metadata for a single table column extracted from DDL."""
@@ -105,13 +143,7 @@ class ColumnInfo:
     nullable: bool = True
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "data_type": self.data_type,
-            "normalized_type": self.normalized_type,
-            "comment": self.comment,
-            "nullable": self.nullable,
-        }
+        return _dataclass_fields(self)
 
 
 @dataclass(slots=True)
@@ -135,6 +167,31 @@ class TableSchema:
     catalog_name: str | None = None
     _col_index: dict[str, ColumnInfo] | None = field(default=None, repr=False, compare=False)
 
+    _col_version: int = field(default=-1, init=False, repr=False, compare=False)
+    _partition_cache: tuple[tuple[str, ...], frozenset[str]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "columns":
+            if not isinstance(value, _VersionedDict):
+                value = _VersionedDict(value)
+            object.__setattr__(self, "_col_index", None)
+        object.__setattr__(self, name, value)
+
+    def __getstate__(self) -> tuple[None, dict[str, Any]]:
+        # The on-disk parser cache accepts only the original schema data types.
+        state = _dataclass_fields(self, "_col_version", "_partition_cache", "_col_index")
+        state["columns"] = dict(self.columns)
+        return None, state
+
+    def __setstate__(self, state: tuple[None, dict[str, Any]]) -> None:
+        for name, value in state[1].items():
+            if name != "_col_index":
+                setattr(self, name, value)
+        self._col_version = -1
+        self._partition_cache = None
+
     @property
     def full_name(self) -> str:
         return ".".join(p for p in (self.catalog_name, self.database, self.name) if p)
@@ -143,59 +200,43 @@ class TableSchema:
     def layer(self) -> str:
         return infer_layer(self.full_name)
 
+    def _refresh_column_index(self) -> None:
+        version = self.columns.version
+        if self._col_index is None or version != self._col_version:
+            self._col_index = {key.lower(): value for key, value in self.columns.items()}
+            self._col_version = version
+            self._partition_cache = None
+
     def get_column(self, col_name: str) -> ColumnInfo | None:
-        idx = self._col_index
-        if idx is None or len(idx) != len(self.columns):
-            idx = {k.lower(): v for k, v in self.columns.items()}
-            self._col_index = idx
-        return idx.get(col_name.strip('`" ').lower())
+        self._refresh_column_index()
+        return self._col_index.get(col_name.strip('`" ').lower())
+
+    @property
+    def partition_set(self) -> frozenset[str]:
+        self._refresh_column_index()
+        names = tuple(self.partition_columns)
+        if self._partition_cache is None or self._partition_cache[0] != names:
+            self._partition_cache = (names, frozenset(name.lower() for name in names))
+        return self._partition_cache[1]
 
     def clone(self) -> TableSchema:
         """Return an independent copy so ALTER TABLE mutations never leak across caches."""
-        return TableSchema(
-            name=self.name,
-            database=self.database,
-            engine=self.engine,
-            table_model=self.table_model,
-            columns={
-                k: ColumnInfo(
-                    name=v.name,
-                    data_type=v.data_type,
-                    normalized_type=v.normalized_type,
-                    comment=v.comment,
-                    nullable=v.nullable,
-                )
-                for k, v in self.columns.items()
-            },
-            key_columns=list(self.key_columns),
-            partition_columns=list(self.partition_columns),
-            bucket_columns=list(self.bucket_columns),
-            bucket_count=self.bucket_count,
-            properties=dict(self.properties),
-            comment=self.comment,
-            source_file=self.source_file,
-            start_line=self.start_line,
-            raw_sql=self.raw_sql,
-            catalog_name=self.catalog_name,
+        return replace(
+            self, columns={key: replace(col) for key, col in self.columns.items()},
+            key_columns=list(self.key_columns), partition_columns=list(self.partition_columns),
+            bucket_columns=list(self.bucket_columns), properties=dict(self.properties),
+            _col_index=None,
         )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "name": self.name,
-            "catalog_name": self.catalog_name,
-            "database": self.database,
-            "full_name": self.full_name,
-            "layer": self.layer,
-            "engine": self.engine,
+            "name": self.name, "catalog_name": self.catalog_name, "database": self.database,
+            "full_name": self.full_name, "layer": self.layer, "engine": self.engine,
             "table_model": self.table_model,
             "columns": [c.to_dict() for c in self.columns.values()],
-            "key_columns": self.key_columns,
-            "partition_columns": self.partition_columns,
-            "bucket_columns": self.bucket_columns,
-            "bucket_count": self.bucket_count,
-            "properties": self.properties,
-            "comment": self.comment,
-            "source_file": self.source_file,
+            "key_columns": self.key_columns, "partition_columns": self.partition_columns,
+            "bucket_columns": self.bucket_columns, "bucket_count": self.bucket_count,
+            "properties": self.properties, "comment": self.comment, "source_file": self.source_file,
             "start_line": self.start_line,
         }
 
@@ -207,134 +248,115 @@ class Catalog:
     tables: dict[str, TableSchema] = field(default_factory=dict)
     schema_conflicts: list[dict[str, Any]] = field(default_factory=list)
 
+    _by_name: dict[str, list[TableSchema]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _by_db_name: dict[tuple[str, str], list[TableSchema]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _by_cat_name: dict[tuple[str, str], list[TableSchema]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _index_version: int = field(default=-1, init=False, repr=False, compare=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "tables":
+            if not isinstance(value, _VersionedDict):
+                value = _VersionedDict(value)
+            object.__setattr__(self, "_index_version", -1)
+        object.__setattr__(self, name, value)
+
     def add(self, schema: TableSchema) -> None:
-        self.tables[schema.full_name.lower()] = schema
+        key = schema.full_name.lower()
+        append_to_index = self._index_version == self.tables.version and key not in self.tables
+        self.tables[key] = schema
+        if append_to_index:
+            self._index_schema(schema)
+            self._index_version = self.tables.version
 
-    def resolve(self, table_name: str) -> tuple[TableSchema | None, str, list[str]]:
-        """Resolve `table_name` cleanly; return `(schema, status, candidates)`.
+    def _index_schema(self, schema: TableSchema) -> None:
+        name = schema.name.lower()
+        self._by_name.setdefault(name, []).append(schema)
+        if schema.database:
+            self._by_db_name.setdefault((schema.database.lower(), name), []).append(schema)
+        if schema.catalog_name:
+            self._by_cat_name.setdefault((schema.catalog_name.lower(), name), []).append(schema)
 
-        Status is one of `'exact'`, `'ambiguous'`, or `'missing'`. Qualified lookups (`db.tbl` or
-        `cat.db.tbl`) never silently fall back to an unrelated database or catalog.
-        """
-        parts = [p.strip("`\"' ").lower() for p in table_name.split(".") if p.strip("`\"' ")]
-        if not parts:
-            return None, "missing", []
+    def _refresh_indexes(self) -> None:
+        if self._index_version == self.tables.version:
+            return
+        self._by_name.clear()
+        self._by_db_name.clear()
+        self._by_cat_name.clear()
+        for schema in self.tables.values():
+            self._index_schema(schema)
+        self._index_version = self.tables.version
 
-        key = ".".join(parts)
-        if key in self.tables:
-            schema = self.tables[key]
-            return schema, "exact", [schema.full_name]
-
-        # Strip template placeholder segments (`__lh_var__` from `${db}.tbl`) before matching
-        real_parts = [p for p in parts if p != "__lh_var__"]
-        if not real_parts:
-            return None, "missing", []
-
-        if len(real_parts) >= 3:
-            real_key = ".".join(real_parts)
-            if real_key in self.tables:
-                schema = self.tables[real_key]
-                return schema, "exact", [schema.full_name]
-            return None, "missing", []
-
-        if len(real_parts) == 2:
-            db_part, tbl_part = real_parts
-            matches = [
-                s
-                for s in self.tables.values()
-                if s.database and s.database.lower() == db_part and s.name.lower() == tbl_part
-            ]
-            if not matches and "__lh_var__" in parts:
-                matches = [s for s in self.tables.values() if s.name.lower() == tbl_part]
-            if not matches:
-                # Only match unscoped (schema-less) DDLs when no explicit-db DDL conflicts (e.g. `USE db` / dbt `source()`)
-                explicit_scoped = [
-                    s
-                    for s in self.tables.values()
-                    if s.name.lower() == tbl_part and (s.database or s.catalog_name)
-                ]
-                if not explicit_scoped:
-                    matches = [
-                        s
-                        for s in self.tables.values()
-                        if not s.database and not s.catalog_name and s.name.lower() == tbl_part
-                    ]
-        else:
-            tbl_part = real_parts[0]
-            matches = [s for s in self.tables.values() if s.name.lower() == tbl_part]
-
+    @staticmethod
+    def _classify_matches(matches: list[TableSchema]) -> tuple[TableSchema | None, str, list[str]]:
         if len(matches) == 1:
             return matches[0], "exact", [matches[0].full_name]
-        if len(matches) > 1:
-            return None, "ambiguous", sorted(m.full_name for m in matches)
+        if matches:
+            return None, "ambiguous", sorted(match.full_name for match in matches)
         return None, "missing", []
 
+    @staticmethod
+    def _name_parts(name: str) -> list[str]:
+        return [part for raw in name.split(".") if (part := raw.strip("`\"' ").lower())]
+
+    def resolve(self, table_name: str) -> tuple[TableSchema | None, str, list[str]]:
+        """Return (schema, status, candidates) without crossing explicit namespaces."""
+        parts = self._name_parts(table_name)
+        if schema := self.tables.get(".".join(parts)):
+            return schema, "exact", [schema.full_name]
+        if not parts or len(parts) > 3 or parts[-1] == "__lh_var__":
+            return None, "missing", []
+        placeholder = "__lh_var__"
+        if len(parts) == 3 and placeholder not in parts:
+            return None, "missing", []
+        name = parts[-1]
+        self._refresh_indexes()
+        by_name = self._by_name.get(name, [])
+        if len(parts) == 1 or all(part == placeholder for part in parts[:-1]):
+            return self._classify_matches(by_name)
+        if len(parts) == 3 and parts[0] != placeholder:
+            return self._classify_matches(self._by_cat_name.get((parts[0], name), []))
+        matches = self._by_db_name.get((parts[-2], name), [])
+        if (
+            len(parts) == 2
+            and not matches
+            and not any(s.database or s.catalog_name for s in by_name)
+        ):
+            matches = by_name
+        return self._classify_matches(matches)
+
     def resolve_in_context(
-        self,
-        table_name: str,
-        default_catalog: str | None = None,
+        self, table_name: str, default_catalog: str | None = None,
         default_database: str | None = None,
     ) -> tuple[TableSchema | None, str, list[str]]:
-        """Resolve `table_name` respecting active `USE` / `USE CATALOG` session defaults."""
-        parts = [p.strip("`\"' ").lower() for p in table_name.split(".") if p.strip("`\"' ")]
-        if not parts:
-            return None, "missing", []
-
-        real_parts = [p for p in parts if p != "__lh_var__"]
-        if not real_parts:
-            return None, "missing", []
-        if len(real_parts) >= 3 or (not default_catalog and not default_database):
+        """Resolve a name with active USE / USE CATALOG session defaults."""
+        parts = self._name_parts(table_name)
+        if not parts or len(parts) >= 3 or "__lh_var__" in parts:
             return self.resolve(table_name)
-
-        if len(real_parts) == 2:
-            if default_catalog and "__lh_var__" not in parts:
-                schema, status, cands = self.resolve(f"{default_catalog}.{'.'.join(real_parts)}")
-                if status != "missing":
-                    return schema, status, cands
-                db_p, tbl_p = real_parts
-                unscoped = [
-                    s
-                    for s in self.tables.values()
-                    if not s.catalog_name
-                    and s.database
-                    and s.database.lower() == db_p
-                    and s.name.lower() == tbl_p
-                ]
-                if len(unscoped) == 1:
-                    return unscoped[0], "exact", [unscoped[0].full_name]
-                if len(unscoped) > 1:
-                    return None, "ambiguous", sorted(m.full_name for m in unscoped)
-                return None, "missing", []
-            return self.resolve(table_name)
-
-        tbl_part = real_parts[0]
-        if default_catalog and default_database:
-            ctx_res = self.resolve(f"{default_catalog}.{default_database}.{tbl_part}")
-            if ctx_res[1] != "missing":
-                return ctx_res
+        name = parts[-1]
+        database = parts[0] if len(parts) == 2 else default_database
+        if not default_catalog:
+            return self.resolve(f"{database}.{name}" if database else table_name)
+        if database:
+            result = self.resolve(f"{default_catalog}.{database}.{name}")
+            if result[1] != "missing":
+                return result
+            schema = self.tables.get(f"{database.lower()}.{name}")
+            if schema is not None and not schema.catalog_name:
+                return self._classify_matches([schema])
+            if len(parts) == 1:
+                self._refresh_indexes()
+                candidates = self._by_name.get(name, [])
+                if not any(s.database or s.catalog_name for s in candidates):
+                    return self._classify_matches(candidates)
             return None, "missing", []
-        if default_database:
-            ctx_res = self.resolve(f"{default_database}.{tbl_part}")
-            if ctx_res[1] != "missing":
-                return ctx_res
-            return None, "missing", []
-
-        if default_catalog:
-            cat_low = default_catalog.lower()
-            matches = [
-                s
-                for s in self.tables.values()
-                if s.catalog_name
-                and s.catalog_name.lower() == cat_low
-                and s.name.lower() == tbl_part
-            ]
-            if len(matches) == 1:
-                return matches[0], "exact", [matches[0].full_name]
-            if len(matches) > 1:
-                return None, "ambiguous", sorted(m.full_name for m in matches)
-            return None, "missing", []
-
-        return self.resolve(table_name)
+        self._refresh_indexes()
+        return self._classify_matches(self._by_cat_name.get((default_catalog.lower(), name), []))
 
     def get(self, table_name: str) -> TableSchema | None:
         schema, _, _ = self.resolve(table_name)
@@ -345,8 +367,7 @@ class Catalog:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "table_count": len(self.tables),
-            "tables": [t.to_dict() for t in self.all_tables()],
+            "table_count": len(self.tables), "tables": [t.to_dict() for t in self.all_tables()],
             "schema_conflicts": list(self.schema_conflicts),
         }
 
@@ -361,14 +382,11 @@ class StatementAstIndex:
     likes: tuple[exp.Expression, ...]
     has_distinct_count: bool
     columns_by_select: dict[int, tuple[exp.Column, ...]]
+    distinct_counts_by_select: dict[int, int] = field(default_factory=dict)
 
 
 _EMPTY_AST_INDEX = StatementAstIndex(
-    cte_names=frozenset(),
-    selects=(),
-    tables=(),
-    likes=(),
-    has_distinct_count=False,
+    cte_names=frozenset(), selects=(), tables=(), likes=(), has_distinct_count=False,
     columns_by_select={},
 )
 
@@ -395,6 +413,44 @@ class ParsedStatement:
     dropped_template_branch_lines: tuple[int, ...] = ()
     is_branch_variant: bool = False
     _ast_index: StatementAstIndex | None = field(default=None, repr=False, compare=False)
+    _is_create_tbl_cache: bool | None = field(default=None, init=False, repr=False, compare=False)
+
+    _line_cache: tuple[str, tuple[str, ...]] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _lower_lines: tuple[str, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    _select_scope_cache: Any = field(default=None, init=False, repr=False, compare=False)
+
+    def __getstate__(self) -> tuple[None, dict[str, Any]]:
+        return None, _dataclass_fields(
+            self, "_ast_index", "_select_scope_cache", "_line_cache", "_lower_lines"
+        )
+
+    def __setstate__(self, state: tuple[None, dict[str, Any]]) -> None:
+        for name, value in state[1].items():
+            setattr(self, name, value)
+        self._ast_index = None
+        self._select_scope_cache = None
+        self._line_cache = None
+        self._lower_lines = None
+        if not hasattr(self, "_is_create_tbl_cache"):
+            self._is_create_tbl_cache = None
+
+    def get_lines(self) -> tuple[str, ...]:
+        cached = getattr(self, "_line_cache", None)
+        if cached is None or self.sql != cached[0]:
+            cached = self._line_cache = (self.sql, tuple(self.sql.splitlines()))
+            self._lower_lines = None
+        return cached[1]
+
+    def get_lower_lines(self) -> tuple[str, ...]:
+        lines = self.get_lines()
+        if self._lower_lines is None:
+            self._lower_lines = tuple(line.lower() for line in lines)
+        return self._lower_lines
 
     def get_ast_index(self) -> StatementAstIndex:
         """Build or return a cached single-pass AST index over `self.expression`."""
@@ -407,6 +463,8 @@ class ParsedStatement:
             return _EMPTY_AST_INDEX
 
         cte_names: set[str] = set()
+        from sqlglot import exp
+
         selects: list[exp.Select] = []
         tables: list[exp.Table] = []
         likes: list[exp.Expression] = []
@@ -416,7 +474,7 @@ class ParsedStatement:
         CTE = exp.CTE
         Select = exp.Select
         Subquery = exp.Subquery
-        Union = exp.Union
+        Query = exp.Query
         Table = exp.Table
         Column = exp.Column
         Like = exp.Like
@@ -428,9 +486,10 @@ class ParsedStatement:
         DataType = exp.DataType
         Expr = exp.Expression
 
-        stack: list[tuple[exp.Expression, int | None]] = [(expr, None)]
+        distinct_counts: dict[int, int] = {}
+        stack: list[tuple[exp.Expression, int | None, bool]] = [(expr, None, False)]
         while stack:
-            node, cur_sel_id = stack.pop()
+            node, cur_sel_id, projection = stack.pop()
             cls = type(node)
             if cls is CTE:
                 alias = node.alias_or_name
@@ -441,7 +500,7 @@ class ParsedStatement:
                 selects.append(node)
                 child_sel_id = id(node)
                 cols_by_sel[child_sel_id] = []
-            elif cls is Subquery or cls is Union:
+            elif cls is Subquery or isinstance(node, Query):
                 child_sel_id = None
             else:
                 child_sel_id = cur_sel_id
@@ -456,25 +515,30 @@ class ParsedStatement:
                 elif cls is Count:
                     if type(node.this) is Distinct:
                         has_distinct_count = True
+                        if projection and cur_sel_id is not None:
+                            distinct_counts[cur_sel_id] = distinct_counts.get(cur_sel_id, 0) + 1
                 elif cls is Literal or cls is Identifier or cls is DataType:
                     continue
 
-            for v in node.args.values():
+            for arg, v in node.args.items():
+                in_projection = (
+                    arg == "expressions"
+                    if cls is Select
+                    else (projection and child_sel_id is not None)
+                )
                 tv = type(v)
                 if tv is list:
                     for item in reversed(v):
                         if isinstance(item, Expr):
-                            stack.append((item, child_sel_id))
+                            stack.append((item, child_sel_id, in_projection))
                 elif isinstance(v, Expr):
-                    stack.append((v, child_sel_id))
+                    stack.append((v, child_sel_id, in_projection))
 
         idx = StatementAstIndex(
-            cte_names=frozenset(cte_names),
-            selects=tuple(selects),
-            tables=tuple(tables),
-            likes=tuple(likes),
-            has_distinct_count=has_distinct_count,
+            cte_names=frozenset(cte_names), selects=tuple(selects), tables=tuple(tables),
+            likes=tuple(likes), has_distinct_count=has_distinct_count,
             columns_by_select={sid: tuple(cols) for sid, cols in cols_by_sel.items()},
+            distinct_counts_by_select=distinct_counts,
         )
         self._ast_index = idx
         return idx
@@ -510,29 +574,14 @@ class AuditCoverage:
             and not self.ambiguous_tables
             and self.suppressed_count == 0
             and not self.indeterminate_checks
-            and not (self.online_explain and self.online_explain["skipped"])
+            and not (self.online_explain and self.online_explain.get("skipped"))
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "complete": self.complete,
-            "files_scanned": self.files_scanned,
-            "statements_total": self.statements_total,
-            "parsed_clean": self.parsed_clean,
-            "parsed_normalized": self.parsed_normalized,
-            "templated_statements": self.templated_statements,
-            "parse_errors": self.parse_errors,
-            "catalog_tables": self.catalog_tables,
-            "missing_tables": self.missing_tables,
-            "ambiguous_tables": self.ambiguous_tables,
-            "suppressed_count": self.suppressed_count,
-            "suppressed_by_rule": self.suppressed_by_rule,
-            "suppressed_findings": self.suppressed_findings,
-            "suppressed_without_reason": self.suppressed_without_reason,
-            "indeterminate_checks": self.indeterminate_checks,
-            "baseline_filtered_count": self.baseline_filtered_count,
-            **({"online_explain": self.online_explain} if self.online_explain is not None else {}),
-        }
+        result = {"complete": self.complete, **_dataclass_fields(self, "online_explain")}
+        if self.online_explain is not None:
+            result["online_explain"] = self.online_explain
+        return result
 
 
 @dataclass(slots=True)
@@ -550,16 +599,9 @@ class Diagnostic:
     baseline_context: tuple[str, ...] = field(default=(), repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "rule_id": self.rule_id,
-            "severity": self.severity.value,
-            "title": self.title,
-            "message": self.message,
-            "suggestion": self.suggestion,
-            "file_path": self.file_path,
-            "line": self.line,
-            "sql_snippet": self.sql_snippet,
-        }
+        values = _dataclass_fields(self, "baseline_context")
+        values["severity"] = self.severity.value
+        return values
 
 
 @dataclass(frozen=True, slots=True)
@@ -571,11 +613,7 @@ class TableEdge:
     file_path: str
 
     def to_dict(self) -> dict[str, str]:
-        return {
-            "source": self.source,
-            "target": self.target,
-            "file_path": self.file_path,
-        }
+        return _dataclass_fields(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,15 +629,7 @@ class ColumnEdge:
     edge_type: str = "DIRECT"  # DIRECT | DERIVED | FILTER
 
     def to_dict(self) -> dict[str, str]:
-        return {
-            "source_table": self.source_table,
-            "source_column": self.source_column,
-            "target_table": self.target_table,
-            "target_column": self.target_column,
-            "transform": self.transform,
-            "file_path": self.file_path,
-            "edge_type": self.edge_type,
-        }
+        return _dataclass_fields(self)
 
 
 @dataclass(slots=True)
@@ -614,15 +644,13 @@ class LineageGraph:
     warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        view_set = set(self.views)
+        view_set = {name.lower() for name in self.views}
         nodes = []
         for tbl in self.tables:
             schema = self.catalog.get(tbl)
             nodes.append(
                 {
-                    "id": tbl,
-                    "layer": infer_layer(tbl),
-                    "is_view": tbl in view_set,
+                    "id": tbl, "layer": infer_layer(tbl), "is_view": tbl.lower() in view_set,
                     "engine": schema.engine if schema else "unknown",
                     "table_model": schema.table_model if schema else "UNKNOWN",
                     "columns": [c.to_dict() for c in schema.columns.values()] if schema else [],
@@ -633,10 +661,8 @@ class LineageGraph:
                 }
             )
         return {
-            "nodes": nodes,
-            "table_edges": [e.to_dict() for e in self.table_edges],
-            "column_edges": [e.to_dict() for e in self.column_edges],
-            "warnings": self.warnings,
+            "nodes": nodes, "table_edges": [e.to_dict() for e in self.table_edges],
+            "column_edges": [e.to_dict() for e in self.column_edges], "warnings": self.warnings,
         }
 
 
@@ -653,15 +679,7 @@ class ImpactNode:
     is_view: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "table": self.table,
-            "layer": self.layer,
-            "hop": self.hop,
-            "column": self.column,
-            "path": self.path,
-            "edge_type": self.edge_type,
-            "is_view": self.is_view,
-        }
+        return _dataclass_fields(self)
 
 
 @dataclass(slots=True)
@@ -678,11 +696,8 @@ class ImpactResult:
         for item in self.affected:
             by_layer[item.layer] = by_layer.get(item.layer, 0) + 1
         return {
-            "root": self.root,
-            "column": self.column,
-            "direction": self.direction,
-            "total_affected": len(self.affected),
-            "by_layer": by_layer,
+            "root": self.root, "column": self.column, "direction": self.direction,
+            "total_affected": len(self.affected), "by_layer": by_layer,
             "affected": [a.to_dict() for a in self.affected],
         }
 
@@ -696,12 +711,20 @@ class MetricStats:
     max_val: float | None = None
     min_val: float | None = None
 
+    def peak(self) -> float | None:
+        return next(
+            (value for value in (self.max_val, self.avg_val, self.sum_val) if value is not None),
+            None,
+        )
+
+    def total(self) -> float | None:
+        if self.sum_val is not None:
+            return self.sum_val
+        return self.avg_val if self.avg_val is not None else self.max_val
+
     def to_dict(self) -> dict[str, float | None]:
         return {
-            "sum": self.sum_val,
-            "avg": self.avg_val,
-            "max": self.max_val,
-            "min": self.min_val,
+            "sum": self.sum_val, "avg": self.avg_val, "max": self.max_val, "min": self.min_val,
         }
 
 
@@ -734,27 +757,20 @@ class OperatorNode:
     scan_selectivity: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "operator_id": self.operator_id,
-            "fragment": self.fragment,
-            "pipeline": self.pipeline,
-            "instance_num": self.instance_num,
-            "distribution": self.distribution,
-            "table_name": self.table_name,
-            "exec_time_ms": self.exec_time_ms.to_dict(),
-            "wait_time_ms": self.wait_time_ms.to_dict(),
-            "rows_read": self.rows_read.to_dict(),
-            "rows_returned": self.rows_returned.to_dict(),
-            "peak_mem_bytes": self.peak_mem_bytes.to_dict(),
-            "spill_bytes": self.spill_bytes,
-            "time_share_pct": round(self.time_share_pct, 2),
-            "time_skew_ratio": round(self.time_skew_ratio, 2),
-            "row_skew_ratio": round(self.row_skew_ratio, 2),
-            "scan_selectivity": (
-                round(self.scan_selectivity, 4) if self.scan_selectivity is not None else None
-            ),
-        }
+        values = _dataclass_fields(
+            self, "build_rows", "probe_rows", "input_rows", "tablets_num", "spill_time_ms",
+            "raw_metrics",
+        )
+        for name, value in values.items():
+            if isinstance(value, MetricStats):
+                values[name] = value.to_dict()
+        values.update(
+            time_share_pct=round(self.time_share_pct, 2),
+            time_skew_ratio=round(self.time_skew_ratio, 2),
+            row_skew_ratio=round(self.row_skew_ratio, 2),
+            scan_selectivity=_round_opt(self.scan_selectivity, 4),
+        )
+        return values
 
 
 @dataclass(slots=True)
@@ -770,15 +786,7 @@ class ProfileFinding:
     suggestion: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "rule_id": self.rule_id,
-            "severity": self.severity.value,
-            "title": self.title,
-            "operator": self.operator,
-            "fragment": self.fragment,
-            "message": self.message,
-            "suggestion": self.suggestion,
-        }
+        return {**_dataclass_fields(self), "severity": self.severity.value}
 
 
 def _truncate_str(text: str, limit: int) -> str:
@@ -792,9 +800,14 @@ def _truncate_str(text: str, limit: int) -> str:
 
 
 def _compact_json_len(obj: Any) -> int:
-    import json
-
     return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
+def _trim_summary_list(items: list[Any], size: int, budget: int, minimum: int = 0) -> int:
+    while size > budget and len(items) > minimum:
+        removed = items.pop()
+        size -= _compact_json_len(removed) + bool(items)
+    return size
 
 
 @dataclass(slots=True)
@@ -821,24 +834,19 @@ class ProfileReport:
             else (1.0 if self.operators else 0.0)
         )
         return {
-            "recognized_format": self.recognized_format,
-            "operator_count": len(self.operators),
+            "recognized_format": self.recognized_format, "operator_count": len(self.operators),
             "metric_lines_parsed": self.metric_lines_parsed,
-            "metric_lines_total": self.metric_lines_total,
-            "metric_coverage_ratio": ratio,
+            "metric_lines_total": self.metric_lines_total, "metric_coverage_ratio": ratio,
             "warnings": list(self.parse_warnings),
         }
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "query_id": self.query_id,
-            "engine": self.engine,
+            "query_id": self.query_id, "engine": self.engine,
             "total_time_ms": round(self.total_time_ms, 2),
             "execution_time_ms": round(self.execution_time_ms, 2),
-            "sql_statement": self.sql_statement,
-            "operator_count": len(self.operators),
-            "finding_count": len(self.findings),
-            "coverage": self.coverage_dict(),
+            "sql_statement": self.sql_statement, "operator_count": len(self.operators),
+            "finding_count": len(self.findings), "coverage": self.coverage_dict(),
             "findings": [f.to_dict() for f in self.findings],
             "operators": [op.to_dict() for op in self.operators],
         }
@@ -855,20 +863,15 @@ class ProfileReport:
             )
         )
         top_ops = sorted(
-            self.operators,
-            key=lambda o: o.exec_time_ms.max_val or o.exec_time_ms.avg_val or 0.0,
+            self.operators, key=lambda o: o.exec_time_ms.max_val or o.exec_time_ms.avg_val or 0.0,
             reverse=True,
         )[:5]
 
         def _compact_op(op: OperatorNode) -> dict[str, Any]:
             entry: dict[str, Any] = {
-                "name": op.name,
-                "id": op.operator_id,
-                "fragment": op.fragment,
-                "max_ms": op.exec_time_ms.max_val,
-                "avg_ms": op.exec_time_ms.avg_val,
-                "share_pct": round(op.time_share_pct, 2),
-                "skew": round(op.time_skew_ratio, 2),
+                "name": op.name, "id": op.operator_id, "fragment": op.fragment,
+                "max_ms": op.exec_time_ms.max_val, "avg_ms": op.exec_time_ms.avg_val,
+                "share_pct": round(op.time_share_pct, 2), "skew": round(op.time_skew_ratio, 2),
             }
             if op.row_skew_ratio > 1.0:
                 entry["row_skew"] = round(op.row_skew_ratio, 2)
@@ -888,76 +891,74 @@ class ProfileReport:
 
         compact_findings = [
             {
-                "rule_id": f.rule_id,
-                "severity": f.severity.value,
-                "operator": f.operator,
-                "fragment": f.fragment,
-                "message": _truncate_str(f.message, 80),
+                "rule_id": f.rule_id, "severity": f.severity.value, "operator": f.operator,
+                "fragment": f.fragment, "message": _truncate_str(f.message, 80),
                 "suggestion": _truncate_str(f.suggestion, 80),
             }
             for f in self.findings
         ]
 
         payload: dict[str, Any] = {
-            "query_id": self.query_id,
-            "engine": self.engine,
+            "query_id": self.query_id, "engine": self.engine,
             "total_time_ms": round(self.total_time_ms, 2),
             "execution_time_ms": round(self.execution_time_ms, 2),
             "sql_statement": _truncate_str(self.sql_statement, 140),
             "coverage": {
-                "recognized": self.recognized_format,
-                "operators": len(self.operators),
+                "recognized": self.recognized_format, "operators": len(self.operators),
                 "metric_ratio": self.coverage_dict()["metric_coverage_ratio"],
                 "warnings": list(self.parse_warnings),
             },
-            "total_findings": len(self.findings),
-            "findings_by_rule": findings_by_rule,
+            "total_findings": len(self.findings), "findings_by_rule": findings_by_rule,
             "findings": compact_findings,
             "top_bottleneck_operators": [_compact_op(op) for op in top_ops],
         }
 
-        truncated = len(self.sql_statement) > 140
+        stats = payload["compression_stats"] = {
+            "raw_chars": self.raw_char_count, "summary_chars": 0, "output_budget_chars": budget,
+            "truncated": (
+                len(self.sql_statement) > 140
+                or len(self.operators) > len(top_ops)
+                or any(len(f.message) > 80 or len(f.suggestion) > 80 for f in self.findings)
+            ),
+            "compression_ratio": 0.0,
+        }
 
-        def _measure_with_stats(data: dict[str, Any], is_trunc: bool) -> int:
-            data["compression_stats"] = {
-                "raw_chars": self.raw_char_count,
-                "summary_chars": 0,
-                "output_budget_chars": budget,
-                "truncated": is_trunc,
-                "compression_ratio": 0.0,
-            }
-            return _compact_json_len(data)
+        def measure() -> int:
+            # Iterate only over the size of the two variable-width numeric fields.
+            base = _compact_json_len(payload)
+            base -= _compact_json_len(stats["summary_chars"])
+            base -= _compact_json_len(stats["compression_ratio"])
+            ratio = stats["compression_ratio"]
+            tried: set[int] = set()
+            size = base + len(str(ratio))
+            while size not in tried:
+                tried.add(size)
+                ratio = round(1.0 - size / self.raw_char_count, 4) if self.raw_char_count else 0.0
+                actual = base + len(str(size)) + len(str(ratio))
+                if actual == size:
+                    break
+                size = actual
+            # Rounding can alternate between two lengths. Stabilize the count
+            # with the last rounded ratio in that case.
+            while (actual := base + len(str(size)) + len(str(ratio))) != size:
+                size = actual
+            stats.update(summary_chars=size, compression_ratio=ratio)
+            return size
 
-        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
-            truncated = True
-            for item in payload["findings"]:
-                item.pop("suggestion", None)
-                item["message"] = _truncate_str(item.get("message", ""), 50)
+        if budget > 0 and measure() > budget:
+            stats["truncated"] = True
+            for item in compact_findings:
+                item.pop("suggestion")
+                item["message"] = _truncate_str(item["message"], 50)
             payload["sql_statement"] = _truncate_str(self.sql_statement, 64)
 
-        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
-            for item in payload["findings"]:
-                item.pop("message", None)
+        if budget > 0 and measure() > budget:
+            for item in compact_findings:
+                item.pop("message")
             payload["sql_statement"] = ""
-
-        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
-            while payload["findings"] and _measure_with_stats(payload, True) > budget:
-                payload["findings"].pop()
-
-        if budget > 0 and _measure_with_stats(payload, truncated) > budget:
-            while (
-                len(payload["top_bottleneck_operators"]) > 1
-                and _measure_with_stats(payload, True) > budget
-            ):
-                payload["top_bottleneck_operators"].pop()
-
-        # Finalize exact summary_chars & compression_ratio
-        _measure_with_stats(payload, truncated)
-        compact_len = _compact_json_len(payload)
-        payload["compression_stats"]["summary_chars"] = compact_len
-        payload["compression_stats"]["compression_ratio"] = (
-            round(1.0 - (compact_len / self.raw_char_count), 4) if self.raw_char_count > 0 else 0.0
-        )
+            size = _trim_summary_list(compact_findings, measure(), budget)
+            _trim_summary_list(payload["top_bottleneck_operators"], size, budget, minimum=1)
+        measure()
         return payload
 
 
@@ -981,22 +982,10 @@ class OperatorDiff:
     status: str = "unchanged"  # improved | regressed | unchanged | added | removed
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "key": self.key,
-            "name": self.name,
-            "operator_id": self.operator_id,
-            "fragment": self.fragment,
-            "table_name": self.table_name,
-            "before_ms": round(self.before_ms, 2) if self.before_ms is not None else None,
-            "after_ms": round(self.after_ms, 2) if self.after_ms is not None else None,
-            "delta_ms": round(self.delta_ms, 2) if self.delta_ms is not None else None,
-            "delta_pct": round(self.delta_pct, 2) if self.delta_pct is not None else None,
-            "before_mem_bytes": self.before_mem_bytes,
-            "after_mem_bytes": self.after_mem_bytes,
-            "before_skew": round(self.before_skew, 2) if self.before_skew is not None else None,
-            "after_skew": round(self.after_skew, 2) if self.after_skew is not None else None,
-            "status": self.status,
-        }
+        values = _dataclass_fields(self)
+        for name in ("before_ms", "after_ms", "delta_ms", "delta_pct", "before_skew", "after_skew"):
+            values[name] = _round_opt(values[name], 2)
+        return values
 
 
 @dataclass(slots=True)
@@ -1021,21 +1010,14 @@ class ProfileDiffReport:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "before_query_id": self.before_query_id,
-            "after_query_id": self.after_query_id,
-            "engine": self.engine,
-            "comparable": self.comparable,
+            "before_query_id": self.before_query_id, "after_query_id": self.after_query_id,
+            "engine": self.engine, "comparable": self.comparable,
             "comparability_warnings": self.comparability_warnings,
-            "before_coverage": self.before_coverage,
-            "after_coverage": self.after_coverage,
+            "before_coverage": self.before_coverage, "after_coverage": self.after_coverage,
             "before_total_ms": round(self.before_total_ms, 2),
             "after_total_ms": round(self.after_total_ms, 2),
-            "delta_total_ms": round(self.delta_total_ms, 2)
-            if self.delta_total_ms is not None
-            else None,
-            "speedup_ratio": round(self.speedup_ratio, 2)
-            if self.speedup_ratio is not None
-            else None,
+            "delta_total_ms": _round_opt(self.delta_total_ms, 2),
+            "speedup_ratio": _round_opt(self.speedup_ratio, 2),
             "resolved_findings": [f.to_dict() for f in self.resolved_findings],
             "new_findings": [f.to_dict() for f in self.new_findings],
             "persisting_findings": [f.to_dict() for f in self.persisting_findings],
@@ -1047,9 +1029,7 @@ class ProfileDiffReport:
 
         def _compact_finding(f: ProfileFinding) -> dict[str, Any]:
             return {
-                "rule_id": f.rule_id,
-                "severity": f.severity.value,
-                "operator": f.operator,
+                "rule_id": f.rule_id, "severity": f.severity.value, "operator": f.operator,
                 "fragment": f.fragment,
             }
 
@@ -1063,11 +1043,8 @@ class ProfileDiffReport:
 
         def _compact_op_diff(d: OperatorDiff) -> dict[str, Any]:
             item: dict[str, Any] = {
-                "key": d.key,
-                "status": d.status,
-                "before_ms": round(d.before_ms, 2) if d.before_ms is not None else None,
-                "after_ms": round(d.after_ms, 2) if d.after_ms is not None else None,
-                "delta_ms": round(d.delta_ms, 2) if d.delta_ms is not None else None,
+                "key": d.key, "status": d.status, "before_ms": _round_opt(d.before_ms, 2),
+                "after_ms": _round_opt(d.after_ms, 2), "delta_ms": _round_opt(d.delta_ms, 2),
             }
             if d.delta_pct is not None:
                 item["delta_pct"] = round(d.delta_pct, 2)
@@ -1078,20 +1055,13 @@ class ProfileDiffReport:
         payload: dict[str, Any] = {
             "comparable": self.comparable,
             "comparability_warnings": list(self.comparability_warnings),
-            "before_query_id": self.before_query_id,
-            "after_query_id": self.after_query_id,
-            "engine": self.engine,
-            "before_total_ms": round(self.before_total_ms, 2),
+            "before_query_id": self.before_query_id, "after_query_id": self.after_query_id,
+            "engine": self.engine, "before_total_ms": round(self.before_total_ms, 2),
             "after_total_ms": round(self.after_total_ms, 2),
-            "delta_total_ms": round(self.delta_total_ms, 2)
-            if self.delta_total_ms is not None
-            else None,
-            "speedup_ratio": round(self.speedup_ratio, 2)
-            if self.speedup_ratio is not None
-            else None,
+            "delta_total_ms": _round_opt(self.delta_total_ms, 2),
+            "speedup_ratio": _round_opt(self.speedup_ratio, 2),
             "findings_summary": {
-                "resolved": len(self.resolved_findings),
-                "new": len(self.new_findings),
+                "resolved": len(self.resolved_findings), "new": len(self.new_findings),
                 "persisting": len(self.persisting_findings),
             },
             "resolved_findings": [_compact_finding(f) for f in self.resolved_findings],
@@ -1105,20 +1075,12 @@ class ProfileDiffReport:
 
         if max_chars > 0 and _compact_json_len(payload) > max_chars:
             payload["truncated"] = True
-            while (
-                payload["persisting_findings"]
-                or payload["new_findings"]
-                or payload["resolved_findings"]
-            ) and _compact_json_len(payload) > max_chars:
-                if payload["persisting_findings"]:
-                    payload["persisting_findings"].pop()
-                elif payload["resolved_findings"]:
-                    payload["resolved_findings"].pop()
-                elif payload["new_findings"]:
-                    payload["new_findings"].pop()
-            while payload["operator_diffs"] and _compact_json_len(payload) > max_chars:
-                payload["operator_diffs"].pop()
-            if _compact_json_len(payload) > max_chars and payload["comparability_warnings"]:
+            size = _compact_json_len(payload)
+            for key in (
+                "persisting_findings", "resolved_findings", "new_findings", "operator_diffs",
+            ):
+                size = _trim_summary_list(payload[key], size, max_chars)
+            if size > max_chars:
                 payload["comparability_warnings"] = [
                     _truncate_str(w, 60) for w in payload["comparability_warnings"]
                 ]
@@ -1140,16 +1102,7 @@ class DqcCheck:
     description: str
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "check_id": self.check_id,
-            "table": self.table,
-            "layer": self.layer,
-            "category": self.category,
-            "title": self.title,
-            "severity": self.severity.value,
-            "description": self.description,
-            "sql": self.sql,
-        }
+        return {**_dataclass_fields(self), "severity": self.severity.value}
 
 
 @dataclass(slots=True)
@@ -1162,8 +1115,7 @@ class DqcSuite:
     def to_sql(self) -> str:
         lines = [
             "-- Generated by lakehouse-doctor (lh-doctor dqc)",
-            f"-- Partition date variable: {self.date_var}",
-            f"-- Total checks: {len(self.checks)}",
+            f"-- Partition date variable: {self.date_var}", f"-- Total checks: {len(self.checks)}",
             "",
         ]
         for chk in self.checks:
@@ -1180,8 +1132,6 @@ class DqcSuite:
         for chk in self.checks:
             by_category[chk.category] = by_category.get(chk.category, 0) + 1
         return {
-            "date_var": self.date_var,
-            "total_checks": len(self.checks),
-            "by_category": by_category,
+            "date_var": self.date_var, "total_checks": len(self.checks), "by_category": by_category,
             "checks": [c.to_dict() for c in self.checks],
         }

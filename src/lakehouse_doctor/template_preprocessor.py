@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any
 
-from .sql_scanner import extract_balanced_parens_checked, iter_sql_segments
+from .sql_scanner import blank_non_newlines, extract_balanced_parens_checked, iter_sql_segments
 
 _REF_RE = re.compile(
     r"^\s*ref\s*\((?:[^,)]*,\s*)?['\"]([^'\"]+)['\"]\s*\)\s*$",
@@ -30,6 +31,7 @@ _QUOTED_VAR_SCAN_RE = re.compile(
 _JINJA_CTRL_KW_RE = re.compile(
     r"^(if|elif|else|endif|for|endfor|macro|endmacro|call|endcall)\b", re.IGNORECASE
 )
+_NEXT_NON_WS_RE = re.compile(r"\s*(\S)")
 
 
 def _preserve_newlines(raw: str, replacement: str) -> str:
@@ -57,26 +59,30 @@ def preprocess_sql_templates_detailed(
     out: list[str] = []
     vars_found: set[str] = set()
     dropped_branch_lines: list[int] = []
-    if_stack: list[bool] = []
+    frames: list[tuple[str, bool]] = []
+    cur_line = 1
 
     for kind, start, end in iter_sql_segments(content, templates=True):
         raw = content[start:end]
+        line = cur_line
+        cur_line += raw.count("\n")
+        dropping = frames[-1][1] if frames else False
         if kind == "jinja_tag":
             kw = _jinja_keyword(raw)
-            if kw == "if":
-                if_stack.append(any(if_stack))
-            elif kw in {"elif", "else"} and if_stack:
-                if not any(if_stack[:-1]):
-                    dropped_branch_lines.append(content.count("\n", 0, start) + 1)
-                if_stack[-1] = True
-            elif kw == "endif" and if_stack:
-                if_stack.pop()
+            if kw in {"if", "for", "macro", "call"}:
+                frames.append((kw, dropping))
+            elif kw in {"elif", "else"} and frames and frames[-1][0] == "if":
+                if len(frames) == 1 or not frames[-2][1]:
+                    dropped_branch_lines.append(line)
+                frames[-1] = ("if", True)
+            elif kw.startswith("end") and frames and frames[-1][0] == kw[3:]:
+                frames.pop()
             out.append(_preserve_newlines(raw, " "))
-        elif any(if_stack) or kind == "jinja_comment":
+        elif dropping or kind == "jinja_comment":
             out.append(_preserve_newlines(raw, " "))
         elif kind == "template_var":
             if raw.startswith("{{"):
-                inner = raw[2:-2].strip()
+                inner = raw[2:-2].removeprefix("-").removesuffix("-").strip()
             elif raw.startswith(("${", "#{", "$[")):
                 inner = raw[2:-1].strip()
             else:
@@ -91,11 +97,13 @@ def preprocess_sql_templates_detailed(
                 replacement = f"{source.group(1)}.{source.group(2)}"
             else:
                 context = "".join(part[-64:] for part in out[-12:])[-64:]
-                next_char = content[end:].lstrip()[:1]
+                next_match = _NEXT_NON_WS_RE.match(content, end)
                 if _LIMIT_KW_BEFORE_RE.search(context):
                     replacement = limit_placeholder
                 elif (
-                    _TABLE_KW_BEFORE_RE.search(context) or context.endswith(".") or next_char == "."
+                    _TABLE_KW_BEFORE_RE.search(context)
+                    or context.endswith(".")
+                    or (next_match and next_match[1] == ".")
                 ):
                     replacement = "__lh_var__"
                 else:
@@ -103,12 +111,11 @@ def preprocess_sql_templates_detailed(
             out.append(_preserve_newlines(raw, replacement))
         else:
             out.append(raw)
-
-    # Keep SQL string contents intact and report placeholders found inside them.
-    for match in _QUOTED_VAR_SCAN_RE.finditer(content):
-        name = next((group.strip() for group in match.groups() if group), "")
-        if name:
-            vars_found.add(name)
+            if kind in {"single", "double", "dollar"}:
+                for match in _QUOTED_VAR_SCAN_RE.finditer(content, start, end):
+                    name = match[match.lastindex].strip()
+                    if name:
+                        vars_found.add(name)
 
     return "".join(out), sorted(vars_found), sorted(set(dropped_branch_lines))
 
@@ -157,16 +164,18 @@ def expand_jinja_branches(content: str, max_variants: int = 16) -> tuple[list[st
     frame_stack: list[tuple[list[list[Any]], bool, int]] = []
     dynamic_frames: list[tuple[str, int]] = []
     branch_target_stack: list[list[Any]] = [root_nodes]
+    cur_line = 1
 
     for kind, start, end in iter_sql_segments(content, templates=True):
         cur_list = branch_target_stack[-1]
         raw = content[start:end]
+        tag_line = cur_line
+        cur_line += raw.count("\n")
         if kind not in {"jinja_tag", "jinja_unclosed"}:
             cur_list.append(raw)
             continue
 
-        tag_line = content.count("\n", 0, start) + 1
-        blank_tag = _preserve_newlines(raw, " ")
+        blank_tag = " " + "\n" * (cur_line - tag_line)
         cur_list.append(blank_tag)
         if kind == "jinja_unclosed":
             indeterminate_lines.append(tag_line)
@@ -178,8 +187,8 @@ def expand_jinja_branches(content: str, max_variants: int = 16) -> tuple[list[st
             frame_stack.append(([first_branch], False, tag_line))
             branch_target_stack.append(first_branch)
         elif kw in {"elif", "else"}:
-            if dynamic_frames and dynamic_frames[-1] == ("for", len(frame_stack)):
-                continue  # A loop's else is covered by the indeterminate check on its opening tag.
+            if dynamic_frames and dynamic_frames[-1][1] == len(frame_stack):
+                continue  # The opening tag already marks this dynamic block as indeterminate.
             if not frame_stack or frame_stack[-1][1]:
                 indeterminate_lines.append(tag_line)
                 continue
@@ -230,50 +239,43 @@ def expand_jinja_branches(content: str, max_variants: int = 16) -> tuple[list[st
     # IMPORTANT: Preserve exact 1-based line numbers when selecting branch k among [b0, b1, ...]:
     # prefix before b_k must emit newlines of b0..b_{k-1}, and suffix after b_k must emit newlines of b_{k+1}..b_{n-1}!
     def _render_block_variants(nodes: list[Any]) -> list[str]:
-        variants = [""]
-        for node in nodes:
-            if isinstance(node, str):
-                variants = [v + node for v in variants]
+        variants: list[list[str]] = [[]]
+        for is_text, group in groupby(nodes, key=lambda node: isinstance(node, str)):
+            if is_text:
+                chunk = "".join(group)
+                for variant in variants:
+                    variant.append(chunk)
                 continue
-            assert isinstance(node, _JinjaCondBlock)
-            option_strs: list[str] = []
-            seen_opts: set[str] = set()
-            all_br = node.branches
-            br_nl_counts = [_count_node_newlines(b) for b in all_br]
+            for node in group:
+                variants = _expand_block(node, variants)
+        return ["".join(variant) for variant in variants]
 
-            for idx_b, br_nodes in enumerate(all_br):
-                prefix_blank = "\n" * sum(br_nl_counts[:idx_b])
-                suffix_blank = "\n" * sum(br_nl_counts[idx_b + 1 :])
-                expanded_inner = _render_block_variants(br_nodes)
-                for inner_s in expanded_inner:
-                    full_opt = f"{prefix_blank}{inner_s}{suffix_blank}"
-                    if not full_opt.strip():
-                        full_opt = " " + ("\n" * sum(br_nl_counts))
-                    if full_opt not in seen_opts:
-                        seen_opts.add(full_opt)
-                        option_strs.append(full_opt)
+    def _expand_block(node: _JinjaCondBlock, variants: list[list[str]]) -> list[list[str]]:
+        options: dict[str, None] = {}
+        prefix_lines = 0
+        blank = " " + "\n" * node.raw_newlines
+        for branch in node.branches:
+            suffix_lines = node.raw_newlines - prefix_lines - _count_node_newlines(branch)
+            prefix, suffix = "\n" * prefix_lines, "\n" * suffix_lines
+            for inner in _render_block_variants(branch):
+                options[f"{prefix}{inner}{suffix}" if inner.strip() else blank] = None
+            prefix_lines = node.raw_newlines - suffix_lines
 
-            if not node.has_else:
-                skip_opt = " " + ("\n" * sum(br_nl_counts))
-                if skip_opt not in seen_opts:
-                    seen_opts.add(skip_opt)
-                    option_strs.append(skip_opt)
+        if not node.has_else:
+            options[blank] = None
+        if len(variants) * len(options) <= max_variants:
+            if len(options) == 1:
+                option = next(iter(options))
+                for variant in variants:
+                    variant.append(option)
+                return variants
+            return [variant + [option] for variant in variants for option in options]
 
-            if len(variants) * len(option_strs) <= max_variants:
-                variants = [v + opt for v in variants for opt in option_strs]
-            else:
-                indeterminate_lines.append(node.start_line)
-                capped: list[str] = []
-                for opt in option_strs:
-                    if len(capped) >= max_variants:
-                        break
-                    capped.append(variants[0] + opt)
-                for v in variants[1:]:
-                    if len(capped) >= max_variants:
-                        break
-                    capped.append(v + option_strs[0])
-                variants = capped
-        return variants
+        indeterminate_lines.append(node.start_line)
+        capped = [variants[0] + [option] for option in list(options)[:max_variants]]
+        first_option = next(iter(options))
+        capped.extend(v + [first_option] for v in variants[1 : 1 + max_variants - len(capped)])
+        return capped
 
     variants = _render_block_variants(root_nodes)
     return variants, sorted(set(indeterminate_lines))
@@ -285,16 +287,19 @@ _INSERT_HEAD_RE = re.compile(
     r"^\s*INSERT\s+(?:OVERWRITE\s+)?(?:TABLE\s+|INTO\s+)?[`\w.$]+", re.IGNORECASE
 )
 _WITH_LABEL_RE = re.compile(
-    r"\bWITH\s+LABEL\s+(?:`[^`]+`|'[^']+'|\"[^\"]+\"|[\w$]+)", re.IGNORECASE
+    r"\bWITH\s+LABEL\s+(?:`(?:``|[^`])+`|'(?:''|[^'])+'|\"(?:\"\"|[^\"])+\"|[\w$]+)", re.IGNORECASE
 )
+_WITH_LABEL_START_RE = re.compile(r"\bWITH\s+LABEL\s+", re.IGNORECASE)
 _INSERT_PROPERTIES_RE = re.compile(r"\bPROPERTIES\s*\(", re.IGNORECASE)
-_INSERT_BODY_RE = re.compile(r"\b(SELECT|WITH|VALUES)\b", re.IGNORECASE)
+_INSERT_BODY_RE = re.compile(r"\b(?:SELECT|WITH(?!\s+LABEL\b)|VALUES)\b", re.IGNORECASE)
+_ALTER_HEAD_RE = re.compile(r"^\s*ALTER\b", re.IGNORECASE)
 _FROM_BARE_PARTITION_RE = re.compile(
     r"(\b(?:FROM|JOIN)\s+[`\w.]+)\s+PARTITION\s+([`\w]+)", re.IGNORECASE
 )
 _ALTER_DROP_PARTITION_RE = re.compile(
-    r"\bDROP\s+PARTITION\s+(IF\s+EXISTS\s+)?([`\w]+)", re.IGNORECASE
+    r"\bDROP\s+PARTITION\s+(?:(IF\s+EXISTS\s+)|(?!IF\s+EXISTS\b))([`\w]+)", re.IGNORECASE
 )
+_DROP_PARTITION_IF_EXISTS_RE = re.compile(r"\bDROP\s+PARTITION\s+(IF\s+EXISTS)\b", re.IGNORECASE)
 _STATEMENT_SET_PREFIX_RE = re.compile(r"^\s*EXECUTE\s+STATEMENT\s+SET\s+BEGIN\b", re.IGNORECASE)
 _REPLACE_TABLE_RE = re.compile(r"^(\s*)REPLACE\s+TABLE\b", re.IGNORECASE)
 _FLINK_WINDOW_TVF_RE = re.compile(
@@ -306,20 +311,9 @@ _FOR_SYSTEM_TIME_RE = re.compile(
     re.IGNORECASE,
 )
 _EXTRA_DROP_PARTITION_RE = re.compile(
-    r",\s*DROP\s+PARTITION\s+(?:IF\s+EXISTS\s+)?(?:\([^)]*\)|[`\w]+)",
+    r",\s*DROP\s+PARTITION\s+(?:(?:IF\s+EXISTS\s+)|(?!IF\s+EXISTS\b))(?:\([^)]*\)|[`\w]+)",
     re.IGNORECASE,
 )
-
-
-def _blank(text: str) -> str:
-    """Replace every character with a space while keeping newlines (line numbers preserved)."""
-    return "".join("\n" if ch == "\n" else " " for ch in text)
-
-
-def _balanced_paren(text: str, open_idx: int) -> tuple[int, int]:
-    """Return `(open_idx, close_idx)` of the balanced parenthesis block starting at `open_idx`."""
-    _, close_idx, _ = extract_balanced_parens_checked(text, open_idx)
-    return open_idx, close_idx
 
 
 def normalize_engine_syntax(sql: str) -> str:
@@ -327,66 +321,84 @@ def normalize_engine_syntax(sql: str) -> str:
 
     Applied only as a second-chance pass; every rewrite keeps the line count intact.
     """
-    head = sql.lstrip()[:200]
-    upper = head.upper()
-    out = sql
+    edits: list[tuple[int, int, str]] = []
+    segments: list[str] = []
+    for kind, start, end in iter_sql_segments(sql):
+        raw = sql[start:end]
+        if kind == "code":
+            segments.append(raw)
+        elif kind == "backtick":
+            segments.append("`" + blank_non_newlines(raw[1:]).replace(" ", "_"))
+        else:
+            segments.append(blank_non_newlines(raw).replace(" ", "\0"))
+            if kind == "dollar" and len(raw) >= 4 and raw.endswith("$$"):
+                inner = raw[2:-2].replace("'", "''")
+                edits.append((start, end, f"'{inner}'"))
+    code = "".join(segments)
 
-    if "$$" in out:
-        rebuilt: list[str] = []
-        for kind, start, end in iter_sql_segments(out):
-            seg = out[start:end]
-            if kind == "dollar" and seg.startswith("$$") and seg.endswith("$$") and len(seg) >= 4:
-                inner = seg[2:-2].replace("'", "''")
-                rebuilt.append(f"'{inner}'")
-            else:
-                rebuilt.append(seg)
-        out = "".join(rebuilt)
+    def blank(start: int, end: int) -> None:
+        edits.append((start, end, blank_non_newlines(sql[start:end])))
 
-    if upper.startswith("INSERT") and _INSERT_HEAD_RE.match(sql):
-        out = _WITH_LABEL_RE.sub(lambda m: _blank(m.group(0)), out)
-        body = _INSERT_BODY_RE.search(out)
-        props = _INSERT_PROPERTIES_RE.search(out)
-        if props and (body is None or props.start() < body.start()):
-            open_idx, close_idx = _balanced_paren(out, props.end() - 1)
-            out = (
-                out[: props.start()]
-                + _blank(out[props.start() : close_idx + 1])
-                + out[close_idx + 1 :]
-            )
+    if insert := _INSERT_HEAD_RE.match(code):
+        pos = insert.end()
+        body = _INSERT_BODY_RE.search(code, pos)
+        if (
+            (label_start := _WITH_LABEL_START_RE.search(code, pos, body.start() if body else len(code)))
+            and (label := _WITH_LABEL_RE.match(sql, label_start.start()))
+        ):
+            blank(*label.span())
+            if body and body.start() < label.end():
+                body = _INSERT_BODY_RE.search(code, label.end())
+        props = _INSERT_PROPERTIES_RE.search(code, pos, body.start() if body else len(code))
+        if props:
+            _, close_idx, closed = extract_balanced_parens_checked(sql, props.end() - 1)
+            if closed:
+                blank(props.start(), close_idx + 1)
 
-    if upper.startswith("ALTER"):
+    if _ALTER_HEAD_RE.match(code):
+        for extra in _EXTRA_DROP_PARTITION_RE.finditer(code):
+            blank(*extra.span())
+        for conditional in _DROP_PARTITION_IF_EXISTS_RE.finditer(code):
+            blank(*conditional.span(1))
+        for part in _ALTER_DROP_PARTITION_RE.finditer(code):
+            start, end = part.span(2)
+            edits.append((start, end, f"({sql[start:end]})"))
 
-        def _paren_partition(m: re.Match[str]) -> str:
-            return f"DROP PARTITION {_blank(m.group(1) or '')}({m.group(2)})"
+    if prefix := _STATEMENT_SET_PREFIX_RE.match(code):
+        blank(*prefix.span())
+    if replacement := _REPLACE_TABLE_RE.match(code):
+        start, end = replacement.end(1), replacement.end()
+        edits.append((start, end, _preserve_newlines(sql[start:end], "CREATE OR REPLACE TABLE")))
 
-        out = _ALTER_DROP_PARTITION_RE.sub(_paren_partition, out)
-        out = _EXTRA_DROP_PARTITION_RE.sub(lambda m: _blank(m.group(0)), out)
+    # Doris partition selection: `FROM t PARTITION p1` -> `FROM t PARTITION (p1)`.
+    for part in _FROM_BARE_PARTITION_RE.finditer(code):
+        start, end = part.span(2)
+        if part[2].upper() != "BY":
+            edits.append((start, end, f"({sql[start:end]})"))
 
-    if _STATEMENT_SET_PREFIX_RE.match(out):
-        out = _STATEMENT_SET_PREFIX_RE.sub(lambda m: _blank(m.group(0)), out)
-    if _REPLACE_TABLE_RE.match(out):
-        out = _REPLACE_TABLE_RE.sub(lambda m: f"{m.group(1)}CREATE OR REPLACE TABLE", out)
+    for time_clause in _FOR_SYSTEM_TIME_RE.finditer(code):
+        blank(*time_clause.span())
 
-    # Doris partition selection: `FROM t PARTITION p1` (bare) -> `FROM t PARTITION (p1)`
-    out = _FROM_BARE_PARTITION_RE.sub(
-        lambda m: (
-            m.group(0) if m.group(2).upper() == "BY" else f"{m.group(1)} PARTITION ({m.group(2)})"
-        ),
-        out,
-    )
-
-    out = _FOR_SYSTEM_TIME_RE.sub(lambda m: _blank(m.group(0)), out)
-
-    # Flink Window TVF: `TABLE(TUMBLE(TABLE orders, DESCRIPTOR(ts), ...))` -> `orders`
-    while True:
-        tvf_m = _FLINK_WINDOW_TVF_RE.search(out)
-        if not tvf_m:
+    # Flink Window TVF: `TABLE(TUMBLE(TABLE orders, DESCRIPTOR(ts), ...))` -> `orders`.
+    pos = 0
+    while tvf := _FLINK_WINDOW_TVF_RE.search(code, pos):
+        outer_open = code.index("(", tvf.start(), tvf.end())
+        _, close_idx, closed = extract_balanced_parens_checked(sql, outer_open)
+        if not closed:
             break
-        outer_open = out.find("(", tvf_m.start())
-        if outer_open == -1:
-            break
-        _, close_idx = _balanced_paren(out, outer_open)
-        span_nl = out[tvf_m.start() : close_idx + 1].count("\n")
-        rep = tvf_m.group(1) + ("\n" * span_nl)
-        out = out[: tvf_m.start()] + rep + out[close_idx + 1 :]
-    return out
+        pos = close_idx + 1
+        start, end = tvf.span(1)
+        raw_table = sql[start:end]
+        extra_lines = sql.count("\n", tvf.start(), pos) - raw_table.count("\n")
+        edits.append((tvf.start(), pos, raw_table + "\n" * extra_lines))
+
+    if not edits:
+        return sql
+    chunks: list[str] = []
+    pos = 0
+    for start, end, replacement_text in sorted(edits, key=lambda edit: (edit[0], -edit[1])):
+        if start >= pos:
+            chunks.extend((sql[pos:start], replacement_text))
+            pos = end
+    chunks.append(sql[pos:])
+    return "".join(chunks)

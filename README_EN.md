@@ -197,7 +197,7 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 ## Scope & Limitations
 
 - **Intended use**: Designed for local self-checks, read-only coding agent verification, Query Profile triage, and advisory PR review comments. Enable `--strict-coverage` if you want incomplete schemas or suppressions to fail CI.
-- **Caching & incremental scope**: Parsing and MCP project caches live in-process (not persisted on disk). `--since` and `--changed-files` still parse repository DDLs to build a full catalog before filtering diagnostics to changed and downstream-impacted files.
+- **Caching & incremental scope**: SQL parsing uses both an in-process LRU cache and a versioned per-directory/dialect disk bundle cache (disable via `LH_DOCTOR_NO_CACHE=1` or override location via `LH_DOCTOR_CACHE_DIR`), while MCP caches project bundles in-memory. `--since` and `--changed-files` still build the full catalog before scoping diagnostics and online checks to changed and downstream-impacted files.
 - **Paimon DDL & online validation**: Paimon DDLs are parsed via Spark/Hive dialect fallbacks for structural checks rather than native Flink planner, watermark, or state validation. For full optimizer checks on Doris/StarRocks, pass a read-only FE `--dsn --explain` (`coverage.online_explain` records succeeded plans and skipped statements).
 
 ---
