@@ -579,6 +579,9 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
         if extracted is None:
             continue
         target_table, target_cols, query_expr = extracted
+        if _is_view_or_temp_target(stmt.expression):
+            view_set.add(target_table)
+            table_set.add(target_table)
         if not isinstance(query_expr, exp.Query):
             continue
         try:
@@ -596,11 +599,10 @@ def build_lineage(statements: list[ParsedStatement], catalog: Catalog) -> Lineag
                 }
             )
             continue
-        if _is_view_or_temp_target(stmt.expression):
-            view_set.add(target_table)
         entry = (stmt, target_table, target_cols, root_scope, sources)
         extracted_stmts.append(entry)
-        if catalog.get(target_table) is None:
+        schema = catalog.get(target_table)
+        if schema is None or (schema.table_model == "VIEW" and not schema.columns):
             virtual_stmts.append(entry)
 
     # Cycles can feed duplicate star projections back into their own virtual schemas.

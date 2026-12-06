@@ -1,0 +1,4 @@
+include README*.md LICENSE
+graft examples
+graft skills
+graft .claude

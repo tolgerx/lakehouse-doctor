@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from ..catalog import parse_table_ddl
 from ..config import DEFAULT_LAYERED_PREFIXES
-from ..models import Catalog, Diagnostic, ParsedStatement, Severity
+from ..models import Catalog, Diagnostic, ParsedStatement, Severity, TableSchema
 from .base import AuditRule, RuleSpec, find_line_in_statement, make_diagnostic
 
 if TYPE_CHECKING:
@@ -32,6 +32,11 @@ _LOW_CARD_OR_DATE_COLS = {
 }
 
 
+def _table_model_schema(stmt: ParsedStatement) -> TableSchema | None:
+    schema = parse_table_ddl(stmt)
+    return schema if schema is not None and schema.table_model != "VIEW" else None
+
+
 class DorisUniqueMowRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH101",
@@ -46,7 +51,7 @@ class DorisUniqueMowRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        schema = parse_table_ddl(stmt)
+        schema = _table_model_schema(stmt)
         if not schema or schema.engine != "doris":
             return []
         if schema.table_model != "UNIQUE":
@@ -84,7 +89,7 @@ class DorisBucketSizingRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        schema = parse_table_ddl(stmt)
+        schema = _table_model_schema(stmt)
         if not schema or schema.engine not in {"doris", "starrocks"}:
             return []
         if not isinstance(schema.bucket_count, int):
@@ -129,7 +134,7 @@ class MissingPartitionRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        schema = parse_table_ddl(stmt)
+        schema = _table_model_schema(stmt)
         if not schema or not schema.columns:
             # CTAS / CREATE TABLE LIKE inherit the source schema and partitioning; nothing to judge here
             return []
@@ -171,7 +176,7 @@ class PaimonLakehouseConfigRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        schema = parse_table_ddl(stmt)
+        schema = _table_model_schema(stmt)
         if schema is None:
             return []
         props = {key.lower(): value for key, value in schema.properties.items()}
@@ -224,7 +229,7 @@ class MissingCommentsRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        schema = parse_table_ddl(stmt)
+        schema = _table_model_schema(stmt)
         if not schema or not schema.columns:
             return []
 
@@ -264,7 +269,7 @@ class SkewedBucketKeyRule(AuditRule):
         catalog: Catalog,
         config: DoctorConfig | None = None,
     ) -> list[Diagnostic]:
-        schema = parse_table_ddl(stmt)
+        schema = _table_model_schema(stmt)
         if schema is None:
             return []
         props = {key.lower(): value for key, value in schema.properties.items()}

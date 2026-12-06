@@ -1,4 +1,4 @@
-"""Schema-aware DML and SQL syntax/semantic audit rules (LH001, LH201 - LH212)."""
+"""Schema-aware DML and SQL syntax/semantic audit rules (LH001, LH201 - LH213)."""
 
 from __future__ import annotations
 
@@ -57,6 +57,7 @@ _SYSTEM_COLUMN_PREFIXES = ("__paimon_",)
 _DATE_LITERAL_RE = re.compile(r"\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?(\.\d+)?)?")
 _PARSE_LINE_RE = re.compile(r"\bLine\s+(\d+)", re.IGNORECASE)
 _DECIMAL_SHAPE_RE = re.compile(r"\w+\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)", re.IGNORECASE)
+_STRING_LENGTH_RE = re.compile(r"N?(?:VAR)?CHAR\s*\(\s*([0-9]+)\s*\)", re.IGNORECASE)
 _INSERT_RE = re.compile(r"\bINSERT\b", re.IGNORECASE)
 _COUNT_RE = re.compile(r"\bCOUNT\b", re.IGNORECASE)
 _WHERE_RE = re.compile(r"\bWHERE\b", re.IGNORECASE)
@@ -67,10 +68,14 @@ _FROM_JOIN_RE = re.compile(
 )
 _LEADING_KEYWORD_RE = re.compile(r"^\s*([A-Za-z_]+)")
 _ALTER_UTILITY_RE = re.compile(
-    rf"^\s*ALTER\s+TABLE\s+{_TABLE_IDENT}(?:\.{_TABLE_IDENT})*\s+"
-    r"(?:COMPACT(?:\s|$)|DROP\s+(?:TEMPORARY\s+)?PARTITION\s+\S)",
+    rf"^\s*ALTER\s+TABLE\s+{_TABLE_IDENT}(?:\s*\.\s*{_TABLE_IDENT})*\s+"
+    r"(?:COMPACT\b|DROP\s+(?:TEMPORARY\s+)?PARTITION\s+\S)",
     re.IGNORECASE,
 )
+_DESTRUCTIVE_HEADER_RE = re.compile(
+    r"^\s*(?:TRUNCATE\s+TABLE|DROP\s+(?:TABLE|DATABASE|SCHEMA))\b", re.IGNORECASE
+)
+_DROP_KINDS = {"TABLE", "DATABASE", "SCHEMA"}
 _WRAPPING_ARITHMETIC = (exp.Add, exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.DPipe, exp.Neg)
 
 _INTEGER_DIGITS = {
@@ -121,7 +126,9 @@ def _extract_insert_target(insert: exp.Insert) -> tuple[exp.Table | None, list[s
     return (target if isinstance(target, exp.Table) and target.name else None), columns
 
 
-def _visible_cte(table: exp.Table) -> exp.CTE | None:
+def visible_cte(table: exp.Table) -> exp.CTE | None:
+    if table.db or table.catalog:
+        return None
     name = table.name.lower()
     ancestor = table.parent
     enclosing: exp.CTE | None = None
@@ -130,7 +137,9 @@ def _visible_cte(table: exp.Table) -> exp.CTE | None:
             enclosing = ancestor
         if with_clause := ancestor.args.get("with_") or ancestor.args.get("with"):
             for cte in with_clause.expressions:
-                if cte is enclosing and not with_clause.args.get("recursive"):
+                if cte is enclosing:
+                    if with_clause.args.get("recursive") and cte.alias_or_name.lower() == name:
+                        return cte
                     break
                 if cte.alias_or_name.lower() == name:
                     return cte
@@ -150,16 +159,56 @@ class SelectScope:
     cte_sources: dict[str, exp.CTE]
 
 
-def _select_scope(stmt: ParsedStatement, select: exp.Select, catalog: Catalog) -> SelectScope:
+def _virtual_schema(
+    stmt: ParsedStatement, source: exp.CTE | exp.Subquery, catalog: Catalog,
+    schemas: dict[int, TableSchema | None],
+) -> TableSchema | None:
+    key = id(source)
+    if key in schemas:
+        return schemas[key]
+    schemas[key] = None  # A recursive reference cannot supply columns during inference.
+    query = source.this
+    while isinstance(query, (exp.SetOperation, exp.Subquery)):
+        query = query.this
+    if not isinstance(query, exp.Select):
+        return None
+    expanded = _expand_select_projections(query, _select_scope(stmt, query, catalog))
+    if not expanded:
+        return None
+    aliases = source.alias_column_names
+    if len(aliases) > len(expanded):
+        return None
+    columns: dict[str, ColumnInfo] = {}
+    for i, (name, family, raw_type, projection) in enumerate(expanded):
+        name = aliases[i] if i < len(aliases) else name
+        if not name or name == "*" or name.lower() in columns:
+            return None
+        inner = _unwrap_bool_expr(projection.this if isinstance(projection, exp.Alias) else projection)
+        if isinstance(inner, exp.Literal) and inner.is_string and family in {"DATE", "TIMESTAMP"}:
+            family = "STRING"
+        columns[name.lower()] = ColumnInfo(name, raw_type, family)
+    schema = TableSchema(source.alias_or_name, columns=columns, table_model="VIRTUAL")
+    schemas[key] = schema
+    return schema
+
+
+def _select_scope(
+    stmt: ParsedStatement, select: exp.Select | exp.Delete | exp.Update, catalog: Catalog,
+) -> SelectScope:
     key = (catalog.tables.version, stmt.default_catalog, stmt.default_database)
     cache = stmt._select_scope_cache
     if cache is None or cache[0] is not catalog.tables or cache[1] != key:
-        cache = stmt._select_scope_cache = (catalog.tables, key, {})
+        cache = stmt._select_scope_cache = (catalog.tables, key, {}, {})
     scopes = cache[2]
+    virtual_schemas = cache[3]
     if (cached := scopes.get(id(select))) is not None:
         return cached
 
-    sources = tuple(_iter_select_sources(select))
+    sources = (
+        tuple(_iter_select_sources(select))
+        if isinstance(select, exp.Select)
+        else ((select.this, None),)
+    )
     cte_names = stmt.get_ast_index().cte_names
     alias_map: dict[str, TableSchema] = {}
     referenced: list[tuple[str, TableSchema]] = []
@@ -167,27 +216,39 @@ def _select_scope(stmt: ParsedStatement, select: exp.Select, catalog: Catalog) -
     cte_sources: dict[str, exp.CTE] = {}
     has_unknown = False
     for table, _ in sources:
-        if not isinstance(table, exp.Table) or not table.name:
-            has_unknown = True
-            continue
         alias = table.alias_or_name.lower()
-        if not table.db and not table.catalog and table.name.lower() in cte_names:
-            cte = _visible_cte(table)
+        if isinstance(table, exp.Table) and table.name:
+            if table.args.get("partition") is not None:
+                partition_selected.add(alias)
+            cte = (
+                visible_cte(table)
+                if isinstance(select, exp.Select) and table.name.lower() in cte_names
+                else None
+            )
             if cte is not None:
                 cte_sources[alias] = cte
-                has_unknown = True
-                continue
-        if table.args.get("partition") is not None:
-            partition_selected.add(alias)
-        schema, _, _ = catalog.resolve_in_context(
-            format_table_ref(table), stmt.default_catalog, stmt.default_database
-        )
+                if id(cte) not in virtual_schemas:
+                    for definition in cte.parent.expressions:
+                        _virtual_schema(stmt, definition, catalog, virtual_schemas)
+                        if definition is cte:
+                            break
+                schema = virtual_schemas[id(cte)]
+            else:
+                schema, _, _ = catalog.resolve_in_context(
+                    format_table_ref(table), stmt.default_catalog, stmt.default_database
+                )
+        elif isinstance(table, exp.Subquery) and alias:
+            schema = _virtual_schema(stmt, table, catalog, virtual_schemas)
+        else:
+            has_unknown = True
+            continue
         if schema is None:
             has_unknown = True
             continue
         has_unknown |= not schema.columns
         alias_map[alias] = schema
-        alias_map.setdefault(table.name.lower(), schema)
+        if isinstance(table, exp.Table):
+            alias_map.setdefault(table.name.lower(), schema)
         referenced.append((alias, schema))
 
     where = select.args.get("where")
@@ -197,7 +258,7 @@ def _select_scope(stmt: ParsedStatement, select: exp.Select, catalog: Catalog) -
         for join in select.args.get("joins") or ()
         if join.args.get("on") is not None
     )
-    unique_tables = tuple({schema.full_name.lower(): schema for _, schema in referenced}.values())
+    unique_tables = tuple({id(schema): schema for _, schema in referenced}.values())
     scope = SelectScope(
         alias_map, referenced, unique_tables, has_unknown, partition_selected, predicates, sources,
         cte_sources,
@@ -221,9 +282,9 @@ def _resolve_column_schema(
         return schema, schema.get_column(col_name)
 
     matches: list[tuple[TableSchema, ColumnInfo]] = []
-    seen_tables: set[str] = set()
+    seen_tables: set[int] = set()
     for schema in alias_map.values():
-        key = schema.full_name.lower()
+        key = id(schema)
         if key in seen_tables:
             continue
         seen_tables.add(key)
@@ -372,7 +433,7 @@ def _col_ref_key(
 
 
 def _leaf_direct_bound_cols(
-    leaf: exp.Expression,
+    leaf: exp.Expression, alias_map: dict[str, TableSchema],
 ) -> tuple[list[exp.Column], tuple[exp.Column, exp.Column] | None]:
     """Inspect a non-boolean predicate leaf.
 
@@ -415,16 +476,16 @@ def _leaf_direct_bound_cols(
     if isinstance(leaf, (exp.Like, exp.ILike)):
         target = _unwrap_bool_expr(leaf.this)
         pattern = _unwrap_bool_expr(leaf.expression)
-        if (
-            isinstance(pattern, exp.Literal)
-            and pattern.is_string
-            and pattern.this
-            and not pattern.this.strip("%")
-        ):
+        if not isinstance(pattern, exp.Literal) or not pattern.is_string:
             return [], None
-        if not _cols_outside_subqueries(pattern):
-            return _cols_outside_subqueries(target), None
-        return [], None
+        if not pattern.this or pattern.this.startswith(("%", "_")) or is_template_value(pattern.this):
+            return [], None
+        columns = []
+        for column in _cols_outside_subqueries(target):
+            _, info = _resolve_column_schema(column, alias_map)
+            if info is None or info.normalized_type in {"STRING", "UNKNOWN"}:
+                columns.append(column)
+        return columns, None
 
     return [], None
 
@@ -434,12 +495,13 @@ _ColumnRef = tuple[str, str]
 
 def _analyze_predicate(
     expr: exp.Expression | None, resolve_ref: Callable[[exp.Column], _ColumnRef | None],
+    alias_map: dict[str, TableSchema],
 ) -> tuple[set[_ColumnRef], list[tuple[_ColumnRef, _ColumnRef]], bool]:
     """Return direct bounds, conjunctive column equalities, and dynamic fragments."""
     node = _unwrap_bool_expr(expr)
     if isinstance(node, (exp.And, exp.Or)):
-        left, left_pairs, left_dynamic = _analyze_predicate(node.this, resolve_ref)
-        right, right_pairs, right_dynamic = _analyze_predicate(node.expression, resolve_ref)
+        left, left_pairs, left_dynamic = _analyze_predicate(node.this, resolve_ref, alias_map)
+        right, right_pairs, right_dynamic = _analyze_predicate(node.expression, resolve_ref, alias_map)
         dynamic = left_dynamic or right_dynamic
         if isinstance(node, exp.And):
             if len(left) < len(right):
@@ -453,7 +515,7 @@ def _analyze_predicate(
     if isinstance(node, exp.Literal) and node.this == "__lh_var__":
         return set(), [], True
 
-    direct, pair = _leaf_direct_bound_cols(node)
+    direct, pair = _leaf_direct_bound_cols(node, alias_map)
     refs = {ref for column in direct if (ref := resolve_ref(column)) is not None}
     if pair is not None:
         left_ref, right_ref = map(resolve_ref, pair)
@@ -556,7 +618,7 @@ def _cte_pushed_partition_cols(
             return (alias, column.name.lower()) if alias in aliases else None
 
         for predicate, join in outer_scope.predicates:
-            refs, _, _ = _analyze_predicate(predicate, resolve)
+            refs, _, _ = _analyze_predicate(predicate, resolve, outer_scope.alias_map)
             bounded.update(
                 alias for alias, _ in refs if join is None or alias in eligible[id(join)]
             )
@@ -587,8 +649,17 @@ def _analyze_missing_partition_filters(
     seen: set[str] = set()
     seen_indet: set[str] = set()
 
-    for select in ast_idx.selects:
-        scope = _select_scope(stmt, select, catalog)
+    scans: list[exp.Select | exp.Delete | exp.Update] = list(ast_idx.selects)
+    write = stmt.expression
+    if (
+        isinstance(write, (exp.Delete, exp.Update))
+        and isinstance(write.this, exp.Table)
+        and write.args.get("where") is not None
+    ):
+        scans.append(write)
+
+    for scan in scans:
+        scope = _select_scope(stmt, scan, catalog)
         referenced = scope.referenced
         if not any(schema.partition_columns for _, schema in referenced):
             continue
@@ -601,7 +672,7 @@ def _analyze_missing_partition_filters(
         links: dict[_ColumnRef, set[_ColumnRef]] = {}
         dynamic_aliases: set[str] = set()
         for pred, join in scope.predicates:
-            refs, pairs, dynamic = _analyze_predicate(pred, resolve)
+            refs, pairs, dynamic = _analyze_predicate(pred, resolve, scope.alias_map)
             allowed = eligible[id(join)] if join is not None else None
             constrained_refs.update(ref for ref in refs if allowed is None or ref[0] in allowed)
             for left, right in pairs:
@@ -622,13 +693,15 @@ def _analyze_missing_partition_filters(
                     queue.append(bound)
 
         for alias, schema in referenced:
-            if not schema.partition_columns:
+            if schema.table_model == "VIRTUAL" or not schema.partition_columns:
                 continue
             if alias in scope.partition_selected or any(
                 (alias, part) in constrained_refs for part in schema.partition_set
             ):
                 continue
-            if _cte_pushed_partition_cols(stmt, select, alias, schema, catalog):
+            if isinstance(scan, exp.Select) and _cte_pushed_partition_cols(
+                stmt, scan, alias, schema, catalog
+            ):
                 continue
 
             dedup_key = schema.full_name.lower()
@@ -669,7 +742,7 @@ class MissingPartitionFilterRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH202", severity=Severity.CRITICAL,
         title="Missing partition filter on partitioned table",
-        description="Querying a partitioned table without filtering on its partition column scans all historical partitions.",
+        description="Queries and filtered DELETE/UPDATE statements can scan all partitions if they omit a partition predicate.",
     )
 
     def check(
@@ -683,7 +756,7 @@ class ImplicitTypeCastRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH203", severity=Severity.CRITICAL,
         title="Implicit type cast in JOIN/WHERE comparison",
-        description="Comparing incompatible column or literal types can force runtime casts and break colocate joins.",
+        description="Incompatible comparisons in WHERE, JOIN ON, HAVING, or SELECT expressions (including CASE WHEN) can force runtime casts.",
     )
 
     def _check_col_vs_expr(
@@ -701,8 +774,9 @@ class ImplicitTypeCastRule(AuditRule):
             if r_schema is None or r_col is None:
                 return False
             right_family = r_col.normalized_type
-            right_desc = f"`{r_schema.name}.{r_col.name}` ({r_col.data_type})"
-            suggestion = f"Align column types in DDL or explicitly `CAST({left.sql()} AS {r_col.data_type})` before joining."
+            right_type = r_col.data_type or r_col.normalized_type
+            right_desc = f"`{r_schema.name}.{r_col.name}` ({right_type})"
+            suggestion = f"Align column types in DDL or explicitly `CAST({left.sql()} AS {right_type})` before joining."
         else:
             literal = right.this if isinstance(right, exp.Neg) else right
             if not isinstance(literal, (exp.Literal, exp.Boolean)):
@@ -719,7 +793,7 @@ class ImplicitTypeCastRule(AuditRule):
                 right_family = _infer_expr_type_family(literal, alias_map)
             right_desc = f"`{right.sql()}` ({right_family} literal)"
             suggestion = (
-                f"Compare `{l_col.name}` with a {l_col.data_type} value or use an explicit cast."
+                f"Compare `{l_col.name}` with a {l_col.data_type or l_col.normalized_type} value or use an explicit cast."
             )
         if _are_incompatible_types(l_col.normalized_type, right_family):
             cmp_sql = cmp_node.sql()
@@ -733,7 +807,7 @@ class ImplicitTypeCastRule(AuditRule):
                     self.spec, stmt, line,
                     (
                         f"Implicit cast in `{cmp_sql}`: "
-                        f"`{l_schema.name}.{l_col.name}` ({l_col.data_type}) vs "
+                        f"`{l_schema.name}.{l_col.name}` ({l_col.data_type or l_col.normalized_type}) vs "
                         f"{right_desc}."
                     ),
                     suggestion,
@@ -759,6 +833,7 @@ class ImplicitTypeCastRule(AuditRule):
             predicates = [pred for pred, _ in scope.predicates]
             if (having := select.args.get("having")) is not None:
                 predicates.append(having)
+            predicates.extend(proj for proj in select.expressions if not isinstance(proj, exp.Query))
             for pred in predicates:
                 for comparison in _walk_in_scope(pred):
                     left = _unwrap_bool_expr(comparison.this)
@@ -1070,9 +1145,14 @@ class SqlParseErrorRule(AuditRule):
         lead_kw = kw_m.group(1).upper() if kw_m else ""
         is_utility = (
             lead_kw in _ALLOWED_ADMIN_COMMANDS and lead_kw not in _DDL_DML_KEYWORDS
-        ) or bool(lead_kw == "ALTER" and _ALTER_UTILITY_RE.match(stmt.sanitized_sql or stmt.sql))
-        is_broken = isinstance(stmt.expression, exp.Command) or stmt.expression is None
-        is_broken = is_broken and not is_utility
+        ) or bool(
+            lead_kw == "ALTER" and not stmt.parse_error
+            and _ALTER_UTILITY_RE.match(stmt.sanitized_sql or stmt.sql)
+        )
+        is_broken = not is_utility and (
+            isinstance(stmt.expression, exp.Command) or stmt.expression is None
+            or (lead_kw == "ALTER" and stmt.parse_error)
+        )
 
         if not is_broken:
             return []
@@ -1283,7 +1363,8 @@ def _infer_expr_type_family(
 
 
 def _declared_projection_type(node: exp.Expression, alias_map: dict[str, TableSchema]) -> str:
-    node = node.this if isinstance(node, exp.Alias) else node
+    while isinstance(node, (exp.Alias, exp.Paren)):
+        node = node.this
     if isinstance(node, (exp.Cast, exp.TryCast)) and node.to is not None:
         return node.to.sql()
     if isinstance(node, exp.Column):
@@ -1307,11 +1388,16 @@ def _numeric_literal(node: exp.Expression) -> Decimal | None:
         return None
 
 
-def _risks_numeric_loss(
+def _risks_type_narrowing(
     source: str, target: str, source_family: str, target_family: str, projection: exp.Expression,
 ) -> bool:
     if not target:
         return False
+    if source_family == target_family == "STRING":
+        source_length = _STRING_LENGTH_RE.fullmatch(source.strip())
+        target_length = _STRING_LENGTH_RE.fullmatch(target.strip())
+        return bool(source_length and target_length and int(source_length[1]) > int(target_length[1]))
+
     literal = _numeric_literal(projection) if target_family in {"INT", "DECIMAL"} else None
     if literal is not None:
         _, digits, exponent = literal.as_tuple()
@@ -1407,10 +1493,13 @@ def _expand_select_projections(
     expanded: list[tuple[str, str, str, exp.Expression]] = []
     for proj in select.expressions:
         if isinstance(proj, exp.Star) or (isinstance(proj, exp.Column) and proj.is_star):
+            star = proj if isinstance(proj, exp.Star) else proj.this
+            if any(star.args.values()):
+                return None
             qualifier = proj.table.lower() if isinstance(proj, exp.Column) else ""
             if qualifier:
                 tables = (scope.alias_map.get(qualifier),)
-            elif scope.has_unknown_source or not scope.referenced:
+            elif scope.has_unknown_source or not scope.referenced or select.args.get("laterals"):
                 return None
             else:
                 tables = tuple(schema for _, schema in scope.referenced)
@@ -1428,14 +1517,14 @@ def _expand_select_projections(
                 if raw_type
                 else _infer_expr_type_family(proj, scope.alias_map)
             )
-            expanded.append((proj.alias_or_name or "", family, raw_type, proj))
+            expanded.append((proj.output_name, family, raw_type, proj))
     return expanded
 
 
 class InsertColumnMismatchRule(AuditRule):
     spec = RuleSpec(
         rule_id="LH211", severity=Severity.CRITICAL, title="INSERT column / type mismatch",
-        description="INSERT target columns must exist on the target table and match SELECT projections in count and type family.",
+        description="Checks INSERT target columns, projection counts and types, and risks from numeric or CHAR/VARCHAR narrowing.",
     )
 
     def check(
@@ -1548,7 +1637,7 @@ class InsertColumnMismatchRule(AuditRule):
                 ):
                     src_family = "STRING"
                 mismatch = _are_incompatible_types(src_family, tgt_col.normalized_type)
-                lossy = _risks_numeric_loss(
+                lossy = _risks_type_narrowing(
                     src_type, tgt_col.data_type, src_family, tgt_col.normalized_type, proj
                 )
                 if mismatch or lossy:
@@ -1563,10 +1652,14 @@ class InsertColumnMismatchRule(AuditRule):
                     if dedup_key in seen_type_mismatch:
                         continue
                     seen_type_mismatch.add(dedup_key)
+                    issue = (
+                        "String truncation risk" if src_family == tgt_col.normalized_type == "STRING"
+                        else "Positional type mismatch"
+                    )
                     diag = make_diagnostic(
                         self.spec, stmt, line,
                         (
-                            f"Positional type mismatch at column #{idx} (`{target_schema.name}.{tgt_col.name}` "
+                            f"{issue} at column #{idx} (`{target_schema.name}.{tgt_col.name}` "
                             f"expects {tgt_col.data_type}, got {src_type or src_family} from {src_desc})."
                         ),
                         f"Check column order or explicitly `CAST({src_name or proj_sql} AS {tgt_col.data_type})`.",
@@ -1627,10 +1720,53 @@ class UnpartitionedInsertOverwriteRule(AuditRule):
         ]
 
 
+def _is_trivial_where(where: exp.Expression | None) -> bool:
+    predicate = _unwrap_bool_expr(where)
+    if isinstance(predicate, exp.Boolean):
+        return predicate.this is True
+    if isinstance(predicate, exp.EQ):
+        left = _unwrap_bool_expr(predicate.this)
+        right = _unwrap_bool_expr(predicate.expression)
+        return isinstance(left, exp.Literal) and left == right
+    return False
+
+
+class DestructiveWriteRule(AuditRule):
+    spec = RuleSpec(
+        rule_id="LH213", severity=Severity.CRITICAL, title="Destructive or unfiltered write statement",
+        description="Flags TRUNCATE TABLE, non-temporary DROP TABLE/DATABASE/SCHEMA, and DELETE/UPDATE with a missing or trivial WHERE.",
+    )
+
+    def check(
+        self, stmt: ParsedStatement, catalog: Catalog, config: DoctorConfig | None = None,
+    ) -> list[Diagnostic]:
+        expr = stmt.expression
+        if isinstance(expr, (exp.Delete, exp.Update)):
+            where = expr.args.get("where")
+            if where is not None and not _is_trivial_where(where):
+                return []
+            message = f"{expr.key.upper()} has no effective WHERE filter."
+            suggestion = "Add a restrictive WHERE clause before executing this write."
+        else:
+            if isinstance(expr, exp.TruncateTable):
+                destructive = not expr.args.get("is_database")
+            elif isinstance(expr, exp.Drop):
+                destructive = (expr.kind or "").upper() in _DROP_KINDS and not expr.args.get("temporary")
+            else:
+                destructive = (expr is None or isinstance(expr, exp.Command)) and bool(
+                    _DESTRUCTIVE_HEADER_RE.match(stmt.sanitized_sql or stmt.sql)
+                )
+            if not destructive:
+                return []
+            message = "This statement removes a table's data or drops a catalog object."
+            suggestion = "Verify the target and confirm that the removal is intentional."
+        return [make_diagnostic(self.spec, stmt, stmt.start_line, message, suggestion)]
+
+
 DML_RULES: list[AuditRule] = [
     SqlParseErrorRule(), PartitionPruningDisabledRule(), MissingPartitionFilterRule(),
     ImplicitTypeCastRule(), SelectStarRule(), InsertWithoutColumnListRule(),
     UnconstrainedJoinRule(), OrderByWithoutLimitRule(), MultipleCountDistinctRule(),
     LeadingWildcardLikeRule(), UnknownColumnRule(), InsertColumnMismatchRule(),
-    UnpartitionedInsertOverwriteRule(),
+    UnpartitionedInsertOverwriteRule(), DestructiveWriteRule(),
 ]

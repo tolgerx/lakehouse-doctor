@@ -18,6 +18,7 @@ from .models import (
     ProfileReport,
     Severity,
 )
+from .sql_scanner import blank_non_newlines, blank_sql_comments, iter_sql_segments
 
 if TYPE_CHECKING:
     from .config import DoctorConfig
@@ -29,6 +30,9 @@ _DURATION_TOKEN_RE = re.compile(
 _BYTES_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(TB|GB|MB|KB|B)\b", re.IGNORECASE)
 _PAREN_INT_RE = re.compile(r"\((\d+)\)")
 _COUNT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([KMBT])?\b", re.IGNORECASE)
+_SQL_IDENTIFIER = r'''(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[A-Za-z_$][\w$]*)'''
+_SQL_IDENTIFIER_RE = re.compile(_SQL_IDENTIFIER)
+_SQL_TABLE_REF_RE = re.compile(rf"\s+{_SQL_IDENTIFIER}(?:\s*\.\s*{_SQL_IDENTIFIER})*")
 
 _DURATION_MULT = {
     "ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1000.0, "sec": 1000.0, "m": 60_000.0, "min": 60_000.0,
@@ -794,6 +798,22 @@ def _operator_match_keys(operators: list[OperatorNode]) -> list[tuple[str, Opera
     return keyed
 
 
+def _profile_query_signature(sql: str) -> tuple[set[str], set[str]]:
+    code = "".join(
+        sql[start:end] if kind in {"code", "double", "backtick"}
+        else blank_non_newlines(sql[start:end])
+        for kind, start, end in iter_sql_segments(sql)
+    )
+    tables: set[str] = set()
+    tokens: set[str] = set()
+    for token in _SQL_IDENTIFIER_RE.finditer(code):
+        word = token[0].lower()
+        tokens.add(word.strip('`"'))
+        if word in {"from", "join"} and (ref := _SQL_TABLE_REF_RE.match(code, token.end())):
+            tables.add(".".join(part.strip('`"').lower() for part in _SQL_IDENTIFIER_RE.findall(ref[0])))
+    return tables, tokens
+
+
 def diff_profiles(
     before_text: str, after_text: str, config: DoctorConfig | None = None,
 ) -> ProfileDiffReport:
@@ -836,12 +856,20 @@ def diff_profiles(
             "No overlapping operators matched across baseline and tuned profiles (plans/tables differ)."
         )
 
-    b_sql = " ".join(before_rep.sql_statement.split()).lower() if before_rep.sql_statement else ""
-    a_sql = " ".join(after_rep.sql_statement.split()).lower() if after_rep.sql_statement else ""
-    if b_sql and a_sql and b_sql != a_sql:
-        warnings.append(
-            "SQL statements in baseline and tuned profiles differ; verify queries are comparable."
-        )
+    before_sql = blank_sql_comments(before_rep.sql_statement or "")
+    after_sql = blank_sql_comments(after_rep.sql_statement or "")
+    if before_sql.strip() and after_sql.strip() and before_sql.lower().split() != after_sql.lower().split():
+        before_tables, before_tokens = _profile_query_signature(before_sql)
+        after_tables, after_tokens = _profile_query_signature(after_sql)
+        disjoint_tables = before_tables and after_tables and before_tables.isdisjoint(after_tables)
+        all_tokens = before_tokens | after_tokens
+        low_similarity = all_tokens and len(before_tokens & after_tokens) / len(all_tokens) < 0.35
+        if disjoint_tables or low_similarity:
+            comparable = False
+            reason = "reference different tables" if disjoint_tables else "have low token similarity"
+            warnings.append(f"Baseline and tuned SQL statements {reason}. The profiles are incomparable.")
+        else:
+            warnings.append("SQL statements in baseline and tuned profiles differ. Verify query equivalence.")
 
     operator_diffs: list[OperatorDiff] = []
     for key in ordered_keys if comparable else ():

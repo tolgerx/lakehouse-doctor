@@ -31,7 +31,7 @@ _RULES_RESOURCE_URI = "lakehouse-doctor://rules/catalog"
 _RESOURCE_DEFINITIONS: list[dict[str, Any]] = [
     {
         "uri": _RULES_RESOURCE_URI, "name": "Lakehouse Doctor Rules Reference",
-        "description": "Catalog of LH001-LH212 static SQL audit rules, LP001-LP009 profile rules, and LE001.",
+        "description": "Catalog of LH001-LH213 static SQL audit rules, LP001-LP009 profile rules, and LE001.",
         "mimeType": "text/markdown",
     }
 ]
@@ -72,6 +72,8 @@ def _render_rules_markdown() -> str:
 
 
 _MAX_MESSAGE_BYTES = 10 * 1024 * 1024
+_MAX_LSP_HEADER_BYTES = 64 * 1024
+_MAX_LSP_DRAIN_BYTES = 32 * 1024 * 1024
 
 def _string(description: str) -> dict[str, str]:
     return {"type": "string", "description": description}
@@ -100,7 +102,7 @@ def _tool(
 _TOOL_DEFINITIONS = [
     _tool(
         'audit_sql',
-        'Run schema-aware syntax (LH001), DDL (LH101-LH106), and DML (LH201-LH212) static SQL '
+        'Run schema-aware syntax (LH001), DDL (LH101-LH106), and DML (LH201-LH213) static SQL '
         'audit checks against a SQL directory, file, or inline SQL snippet with optional DDL '
         'context, respecting inline suppression comments and returning diagnostics plus coverage '
         'metadata (and LE001 when optional read-only `LH_DOCTOR_DSN` / `dsn` + `explain=True` is '
@@ -478,6 +480,11 @@ class _MessageParseError(ValueError):
     def __init__(self, error: Exception, framing: str) -> None:
         super().__init__(str(error))
         self.framing = framing
+        self.close_stream = isinstance(error, _FramingError)
+
+
+class _FramingError(ValueError):
+    """The next message boundary cannot be established safely."""
 
 
 _HEADER_LINE = re.compile(rb"[A-Za-z][A-Za-z0-9-]*:")
@@ -488,9 +495,7 @@ def _read_exact(stream: BinaryIO, length: int, *, discard: bool = False) -> byte
     while length:
         chunk = stream.read(min(length, 65536))
         if not chunk:
-            if discard:
-                break
-            raise ValueError("Truncated Content-Length frame body")
+            raise _FramingError("Truncated Content-Length frame body")
         length -= len(chunk)
         if not discard:
             data.extend(chunk)
@@ -498,38 +503,56 @@ def _read_exact(stream: BinaryIO, length: int, *, discard: bool = False) -> byte
 
 
 def _read_lsp_body(stream: BinaryIO, first_header: bytes) -> bytes:
-    lengths = []
+    lengths: set[bytes] = set()
+    invalid_length = False
+    header_size = 0
     header = first_header
-    while header.strip():
-        if len(header) > _MAX_MESSAGE_BYTES:
-            raise ValueError(f"Header line exceeds {_MAX_MESSAGE_BYTES} byte limit")
+    while header and header not in (b"\r\n", b"\n"):
+        header_size += len(header)
+        if header_size > _MAX_LSP_HEADER_BYTES:
+            raise _FramingError(f"LSP headers exceed {_MAX_LSP_HEADER_BYTES} byte limit")
         key, _, value = header.partition(b":")
-        if key.lower() == b"content-length":
-            lengths.append(value.strip())
-        header = stream.readline(_MAX_MESSAGE_BYTES + 1)
-    if len(lengths) != 1 or not lengths[0].isdigit():
-        # No reliable byte boundary is available for this frame.
-        raise ValueError("Invalid Content-Length header")
-    length = int(lengths[0])
+        if key.strip().lower() == b"content-length":
+            digits = value.strip()
+            if digits.isdigit():
+                lengths.add(digits.lstrip(b"0") or b"0")
+            else:
+                invalid_length = True
+        header = stream.readline(_MAX_LSP_HEADER_BYTES - header_size + 1)
+    if not header or invalid_length or len(lengths) != 1:
+        raise _FramingError("Invalid Content-Length header")
+    digits = lengths.pop()
+    if len(digits) > len(str(_MAX_LSP_DRAIN_BYTES)):
+        raise _FramingError(f"Content-Length exceeds {_MAX_MESSAGE_BYTES} byte limit")
+    length = int(digits)
+    if length > _MAX_LSP_DRAIN_BYTES:
+        raise _FramingError(f"Content-Length {length} exceeds {_MAX_MESSAGE_BYTES} byte limit")
     if length > _MAX_MESSAGE_BYTES:
-        _read_exact(stream, length, discard=True)
-        raise ValueError(f"Content-Length {length} exceeds {_MAX_MESSAGE_BYTES} byte limit")
+        error = f"Content-Length {length} exceeds {_MAX_MESSAGE_BYTES} byte limit"
+        try:
+            _read_exact(stream, length, discard=True)
+        except _FramingError as exc:
+            raise _FramingError(error) from exc
+        raise ValueError(error)
     return _read_exact(stream, length)
 
 
 def _read_message(stream: BinaryIO) -> tuple[Any, str | None]:
     """Read one newline-delimited or Content-Length-framed JSON-RPC message."""
-    while line := stream.readline(_MAX_MESSAGE_BYTES + 1):
+    while line := stream.readline(max(_MAX_MESSAGE_BYTES, _MAX_LSP_HEADER_BYTES) + 1):
         stripped = line.strip()
         if not stripped:
             continue
         framing = "lsp" if _HEADER_LINE.match(stripped) else "ndjson"
         try:
-            if len(line) > _MAX_MESSAGE_BYTES:
+            if framing == "lsp":
+                body = _read_lsp_body(stream, line)
+            elif len(line) > _MAX_MESSAGE_BYTES:
                 while line and not line.endswith(b"\n"):
                     line = stream.readline(65536)
                 raise ValueError(f"JSON-RPC line exceeds {_MAX_MESSAGE_BYTES} byte limit")
-            body = _read_lsp_body(stream, stripped) if framing == "lsp" else stripped
+            else:
+                body = stripped
             return json.loads(body.decode("utf-8")), framing
         except (ValueError, RecursionError) as exc:
             raise _MessageParseError(exc, framing) from exc
@@ -559,6 +582,8 @@ def serve_stdio(
             msg, framing = _read_message(stdin_bin)
         except _MessageParseError as exc:
             _write_message(stdout_bin, _rpc_error(None, -32700, f"Parse error: {exc}"), exc.framing)
+            if exc.close_stream:
+                break
             continue
         if framing is None:
             break

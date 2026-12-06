@@ -17,6 +17,7 @@ from .models import (
     format_table_ref,
     normalize_type_family,
 )
+from .parser import _ddl_item_spans
 from .sql_scanner import (
     TABLE_DDL_HEADER_RE,
     blank_non_newlines,
@@ -33,9 +34,6 @@ _PARTITION_BY_KW_RE = re.compile(r"\bPARTITION(?:ED)?\s+BY\b", re.IGNORECASE)
 _PARTITION_RANGE_LIST_RE = re.compile(r"^\s*(?:RANGE|LIST)\b\s*", re.IGNORECASE)
 _PARTITION_DATE_TRUNC_RE = re.compile(r"^\s*DATE_TRUNC\b\s*", re.IGNORECASE)
 _IDENT_RE = re.compile(r"^[`\w.]+$")
-_DDL_DELIMITER_RE = re.compile(
-    r"\b(?:ARRAY|MAP|STRUCT|ROW|MULTISET|LIST)\s*<|[(),>]", re.IGNORECASE,
-)
 _DISTRIBUTED_HASH_RE = re.compile(
     r"\bDISTRIBUTED\s+BY\s+HASH\s*\(([^)]+)\)(?:\s*BUCKETS\s+(AUTO|\d+))?",
     re.IGNORECASE | re.DOTALL,
@@ -153,28 +151,7 @@ def _partition_spec(text: str) -> list[tuple[str, str | None]]:
 
 def _split_top_level_commas(text: str) -> list[str]:
     """Split a comma-separated DDL body respecting parentheses, generic types, and quotes."""
-    parts: list[str] = []
-    paren_depth = angle_depth = start = 0
-    for kind, segment_start, segment_end in iter_sql_segments(text):
-        if kind != "code":
-            continue
-        for token in _DDL_DELIMITER_RE.finditer(text, segment_start, segment_end):
-            delimiter = text[token.end() - 1]
-            if delimiter == "(":
-                paren_depth += 1
-            elif delimiter == ")":
-                paren_depth = max(0, paren_depth - 1)
-            elif delimiter == "<":
-                angle_depth += 1
-            elif delimiter == ">":
-                angle_depth = max(0, angle_depth - 1)
-            elif paren_depth == angle_depth == 0:
-                if part := text[start : token.start()].strip():
-                    parts.append(part)
-                start = token.end()
-    if tail := text[start:].strip():
-        parts.append(tail)
-    return parts
+    return [item for start, end in _ddl_item_spans(text) if (item := text[start:end].strip())]
 
 
 def _column_type(rest: str) -> tuple[str, str]:
@@ -548,13 +525,16 @@ def apply_alter_table(stmt: ParsedStatement, catalog: Catalog) -> bool:
     return _apply_alter_table(stmt, catalog, match) if match else False
 
 
-def _apply_alter_table(stmt: ParsedStatement, catalog: Catalog, match: re.Match[str]) -> bool:
+def _apply_alter_table(
+    stmt: ParsedStatement, catalog: Catalog, match: re.Match[str],
+    deferred_tables: set[str] | None = None,
+) -> bool:
     parts = _split_dotted_name(match.group(1))
     full_ref = ".".join(parts)
     schema, _, _ = catalog.resolve_in_context(
         full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database,
     )
-    if schema is None:
+    if schema is None or (deferred_tables and schema.full_name.lower() in deferred_tables):
         return False
 
     changed = False
@@ -625,34 +605,26 @@ def _apply_alter_table(stmt: ParsedStatement, catalog: Catalog, match: re.Match[
     return changed
 
 
-def _infer_ctas_schema(stmt: ParsedStatement, catalog: Catalog) -> TableSchema | None:
-    """Infer a `TableSchema` for `CREATE TABLE tgt AS SELECT ...` when `tgt` is not yet registered."""
-    expr = stmt.expression
-    if not isinstance(expr, exp.Create) or (expr.kind or "").upper() != "TABLE":
-        return None
+def _query_ddl_schema(stmt: ParsedStatement, expr: exp.Create) -> TableSchema | None:
     tbl_node = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
     if not isinstance(tbl_node, exp.Table) or not tbl_node.name:
         return None
-
-    full_ref = format_table_ref(tbl_node)
-    if (
-        catalog.resolve_in_context(
-            full_ref, default_catalog=stmt.default_catalog, default_database=stmt.default_database
-        )[1]
-        != "missing"
-    ):
-        return None
-
-    columns = _infer_query_columns(expr.expression, stmt, catalog)
-    if not columns:
-        return None
-
+    is_view = (expr.kind or "").upper() == "VIEW"
     return TableSchema(
         name=tbl_node.name, catalog_name=tbl_node.catalog or stmt.default_catalog,
-        database=tbl_node.db or stmt.default_database, engine=stmt.dialect or "generic",
-        table_model="UNKNOWN", columns=columns, source_file=stmt.file_path,
+        database=tbl_node.db or stmt.default_database,
+        engine="view" if is_view else stmt.dialect or "generic",
+        table_model="VIEW" if is_view else "UNKNOWN", source_file=stmt.file_path,
         start_line=stmt.start_line, raw_sql=stmt.sql,
     )
+
+
+def _name_query_columns(
+    columns: dict[str, ColumnInfo], aliases: list[str],
+) -> dict[str, ColumnInfo]:
+    if aliases and len(aliases) == len(columns):
+        return {name: replace(col, name=name) for name, col in zip(aliases, columns.values(), strict=True)}
+    return columns
 
 
 def _infer_query_columns(
@@ -664,52 +636,48 @@ def _infer_query_columns(
             cte_sources = dict(cte_sources or {})
             for cte in query.ctes:
                 cols = _infer_query_columns(cte.this, stmt, catalog, cte_sources)
-                aliases = cte.alias_column_names
-                if aliases and len(aliases) == len(cols):
-                    cols = {name: replace(col, name=name) for name, col in zip(aliases, cols.values(), strict=True)}
+                cols = _name_query_columns(cols, cte.alias_column_names)
                 cte_sources[cte.alias.lower()] = TableSchema(name=cte.alias, columns=cols)
-        if not isinstance(query, (exp.Subquery, exp.Union)):
+        if not isinstance(query, (exp.Subquery, exp.SetOperation)):
             break
         query = query.this if isinstance(query, exp.Subquery) else query.left
     if not isinstance(query, exp.Select):
         return {}
 
-    src_tables: dict[str, TableSchema] = {}
     from_clause = query.args.get("from_") or query.args.get("from")
-    tbl_nodes: list[exp.Table] = []
-    if from_clause is not None and isinstance(from_clause.this, exp.Table):
-        tbl_nodes.append(from_clause.this)
-    for join in query.args.get("joins") or []:
-        if isinstance(join.this, exp.Table):
-            tbl_nodes.append(join.this)
-    for t in tbl_nodes:
-        if not t.name:
-            continue
-        s = cte_sources.get(t.name.lower()) if cte_sources and not (t.catalog or t.db) else None
-        if s is None:
-            s, _, _ = catalog.resolve_in_context(
-                format_table_ref(t), default_catalog=stmt.default_catalog,
-                default_database=stmt.default_database,
+    sources = [from_clause.this] if from_clause is not None else []
+    sources.extend(join.this for join in query.args.get("joins") or [])
+    src_tables: list[TableSchema | None] = []
+    by_alias: dict[str, TableSchema | None] = {}
+    for source in sources:
+        schema = None
+        if isinstance(source, exp.Table) and source.name:
+            if cte_sources and not (source.catalog or source.db):
+                schema = cte_sources.get(source.name.lower())
+            if schema is None:
+                schema, _, _ = catalog.resolve_in_context(
+                    format_table_ref(source), default_catalog=stmt.default_catalog,
+                    default_database=stmt.default_database,
+                )
+        elif isinstance(source, exp.Subquery):
+            cols = _infer_query_columns(source, stmt, catalog, cte_sources)
+            schema = TableSchema(
+                name=source.alias, columns=_name_query_columns(cols, source.alias_column_names),
             )
-        if s is not None:
-            alias = (t.alias or t.name).lower()
-            src_tables[alias] = s
-            src_tables.setdefault(t.name.lower(), s)
+        src_tables.append(schema)
+        by_alias[source.alias_or_name.lower()] = schema
 
-    single_source = next(iter(src_tables.values())) if len({id(s) for s in src_tables.values()}) == 1 else None
     columns: dict[str, ColumnInfo] = {}
     for proj in query.expressions:
-        if isinstance(proj, exp.Star):
-            for s in src_tables.values():
-                for cname, cinfo in s.columns.items():
-                    columns.setdefault(cname, cinfo)
-            continue
-        if isinstance(proj, exp.Column) and isinstance(proj.this, exp.Star):
-            qual = proj.table.lower() if proj.table else ""
-            s = src_tables.get(qual)
-            if s is not None:
-                for cname, cinfo in s.columns.items():
-                    columns.setdefault(cname, cinfo)
+        if proj.is_star:
+            star_sources = [by_alias.get(proj.table.lower())] if isinstance(proj, exp.Column) else src_tables
+            if not star_sources or any(s is None or not s.columns for s in star_sources):
+                return {}  # An incomplete star expansion would report valid downstream columns as unknown.
+            for schema in star_sources:
+                assert schema is not None
+                for name, column in schema.columns.items():
+                    if name not in columns:
+                        columns[name] = replace(column)
             continue
 
         col_name = proj.alias or (proj.name if isinstance(proj, exp.Column) else proj.alias_or_name)
@@ -719,13 +687,11 @@ def _infer_query_columns(
         inferred_type = "UNKNOWN"
         inferred_family = None
         if isinstance(inner, exp.Column) and inner.name:
-            qual = inner.table.lower() if inner.table else ""
-            target_s = src_tables.get(qual) if qual else single_source
-            if target_s is not None:
-                cinfo = target_s.get_column(inner.name)
-                if cinfo is not None:
-                    inferred_type = cinfo.data_type
-                    inferred_family = cinfo.normalized_type
+            candidates = [by_alias.get(inner.table.lower())] if inner.table else src_tables
+            matches = [col for s in candidates if s is not None and (col := s.get_column(inner.name))]
+            if len(matches) == 1:
+                inferred_type = matches[0].data_type
+                inferred_family = matches[0].normalized_type
         elif isinstance(inner, exp.Cast) and inner.to is not None:
             inferred_type = inner.to.sql()
         elif isinstance(inner, exp.Count):
@@ -737,6 +703,25 @@ def _infer_query_columns(
         )
 
     return columns
+
+
+def _like_source(stmt: ParsedStatement) -> exp.Table | None:
+    expr = stmt.expression
+    if isinstance(expr, exp.Create) and (props := expr.args.get("properties")):
+        for prop in props.expressions:
+            if isinstance(prop, exp.LikeProperty) and isinstance(prop.this, exp.Table):
+                return prop.this
+    return None
+
+
+def _inherit_table_layout(target: TableSchema, source: TableSchema) -> None:
+    target.columns = {name: replace(col) for name, col in source.columns.items()}
+    target.partition_columns = list(source.partition_columns)
+    target.key_columns = list(source.key_columns)
+    target.bucket_columns = list(source.bucket_columns)
+    target.bucket_count = source.bucket_count
+    target.engine = source.engine
+    target.table_model = source.table_model
 
 
 def _schema_signature(schema: TableSchema) -> tuple[Any, ...]:
@@ -848,10 +833,20 @@ def _record_schema_conflict(
 
 
 def build_catalog(statements: list[ParsedStatement]) -> Catalog:
-    """Build an in-memory `Catalog` cleanly (`CREATE` -> `ALTER` -> `CTAS` -> deferred `ALTER`)."""
+    """Register base DDL, apply alters, then resolve schemas that depend on other tables."""
     catalog = Catalog()
     non_create_stmts: list[ParsedStatement] = []
     branch_non_create_stmts: list[ParsedStatement] = []
+    like_stmts: dict[str, tuple[ParsedStatement, exp.Table, TableSchema]] = {}
+
+    def register(stmt: ParsedStatement, schema: TableSchema) -> None:
+        target = schema.clone()
+        key = target.full_name.lower()
+        catalog.add(target)
+        if source := _like_source(stmt):
+            like_stmts[key] = stmt, source, target
+        else:
+            like_stmts.pop(key, None)
 
     for stmt in statements:
         if stmt.is_branch_variant:
@@ -884,7 +879,7 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
                         "source_files": source_files, "reason": reason,
                     }
                 )
-            catalog.add(schema.clone())
+            register(stmt, schema)
         else:
             non_create_stmts.append(stmt)
 
@@ -895,7 +890,7 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
         if schema is not None:
             key = schema.full_name.lower()
             if key not in catalog.tables:
-                catalog.add(schema.clone())
+                register(stmt, schema)
             else:
                 existing = catalog.tables[key]
                 if _schema_signature(schema) != _schema_signature(existing):
@@ -905,33 +900,65 @@ def build_catalog(statements: list[ParsedStatement]) -> Catalog:
 
     alter_stmts: list[tuple[ParsedStatement, re.Match[str]]] = []
     branch_alters: list[tuple[ParsedStatement, re.Match[str]]] = []
-    ctas_stmts: list[ParsedStatement] = []
+    query_stmts: dict[str, tuple[ParsedStatement, exp.Create, TableSchema]] = {}
     for stmt in chain(non_create_stmts, branch_non_create_stmts):
         if match := _match_alter_table(stmt):
             alters = branch_alters if stmt.is_branch_variant else alter_stmts
             alters.append((stmt, match))
         elif (
-            isinstance(stmt.expression, exp.Create)
-            and (stmt.expression.kind or "").upper() == "TABLE"
-            and stmt.expression.expression is not None
+            isinstance(expr := stmt.expression, exp.Create)
+            and (expr.kind or "").upper() in {"TABLE", "VIEW"}
+            and isinstance(expr.expression, exp.Query)
+            and (schema := _query_ddl_schema(stmt, expr)) is not None
         ):
-            ctas_stmts.append(stmt)
+            key = schema.full_name.lower()
+            if previous := query_stmts.get(key):
+                if not (
+                    schema.table_model == previous[2].table_model == "VIEW"
+                    and expr.args.get("replace") and not stmt.is_branch_variant
+                ):
+                    continue
+            elif key in catalog.tables:
+                continue
+            elif schema.table_model != "VIEW":
+                table = expr.this.this if isinstance(expr.this, exp.Schema) else expr.this
+                if catalog.resolve_in_context(
+                    format_table_ref(table), default_catalog=stmt.default_catalog,
+                    default_database=stmt.default_database,
+                )[1] != "missing":
+                    continue
+            query_stmts[key] = stmt, expr, schema
+            if schema.table_model == "VIEW":
+                catalog.add(schema)
 
+    like_targets = set(like_stmts)
     deferred_alters = [
         (stmt, match)
         for stmt, match in alter_stmts
-        if not _apply_alter_table(stmt, catalog, match)
+        if not _apply_alter_table(stmt, catalog, match, like_targets)
     ]
 
-    # Infer CTAS table schemas to fixpoint so chained CTAS see upstream & altered columns
-    for _ in range(len(ctas_stmts)):
-        added_any = False
-        for stmt in ctas_stmts:
-            ctas_schema = _infer_ctas_schema(stmt, catalog)
-            if ctas_schema is not None:
-                catalog.add(ctas_schema)
-                added_any = True
-        if not added_any:
+    # Revisit inferred projections as upstream schemas become available, including forward references.
+    for _ in range(len(like_stmts) + len(query_stmts)):
+        changed = False
+        for stmt, source_ref, target in like_stmts.values():
+            source, _, _ = catalog.resolve_in_context(
+                format_table_ref(source_ref), default_catalog=stmt.default_catalog,
+                default_database=stmt.default_database,
+            )
+            if source is not None and source.columns and source.columns != target.columns:
+                _inherit_table_layout(target, source)
+                changed = True
+        for key, (stmt, expr, schema) in query_stmts.items():
+            columns = _infer_query_columns(expr.expression, stmt, catalog)
+            if isinstance(expr.this, exp.Schema):
+                columns = _name_query_columns(columns, [col.name for col in expr.this.expressions])
+            if columns != schema.columns:
+                schema.columns = columns
+                if key not in catalog.tables:
+                    catalog.add(schema)
+                changed = True
+        if not changed:
             break
 
     for stmt, match in deferred_alters:

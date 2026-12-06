@@ -77,7 +77,7 @@ lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examp
 ### 1. Schema-Aware SQL Audit & Offline Catalog (`audit` / `catalog`)
 
 - **In-memory catalog**: Parses `CREATE TABLE`, CTAS, `ALTER TABLE`, and session context (`USE CATALOG`, `USE`, `SWITCH`) across SQL files. When table definitions live outside Git, pass `--dsn` for read-only FE metadata backfill of missing tables.
-- **19 static rules + Jinja branch expansion**: Audits syntax (`LH001`), DDL modeling (`LH101`–`LH106`), and DML semantics (`LH201`–`LH212`). Expands Jinja conditional branches (`{% if / elif / else %}`) up to 16 combinations and sanitizes scheduler placeholders (`${var}`, `#{var}`, `$[...]`, `{{ ref(...) }}`).
+- **20 static rules + Jinja branch expansion**: Audits syntax (`LH001`), DDL modeling (`LH101`–`LH106`), and DML semantics (`LH201`–`LH213`). Expands Jinja conditional branches (`{% if / elif / else %}`) up to 16 combinations and sanitizes scheduler placeholders (`${var}`, `#{var}`, `$[...]`, `{{ ref(...) }}`).
 - **Explicit coverage reporting**: Reports `coverage.complete`, missing or ambiguous tables, duplicate DDL conflicts (`schema_conflicts`), fallback normalization counts, inline suppressions, and unexpanded dynamic template blocks (`for` / `macro` / >16 combinations). Pass `--strict-coverage` to exit non-zero whenever `coverage.complete` is `false`.
 - **Incremental audits & baselines**: `--since` and `--changed-files` rebuild the project catalog and scope findings to changed files plus transitive DDL dependents. `--baseline` filters accepted findings by statement-context fingerprints.
 
@@ -164,17 +164,18 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH105` | `INFO` | DDL | Missing table `COMMENT` or >50% of columns missing `COMMENT` |
 | `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` uses solely partition, date, or low-cardinality columns |
 | `LH201` | `CRITICAL` | DML | Partition column wrapped in function or arithmetic inside `WHERE` / `JOIN ON` |
-| `LH202` | `CRITICAL` | DML | Partitioned catalog table scanned without any partition filter |
-| `LH203` | `CRITICAL` | DML | Incompatible column or literal types in `WHERE` / `JOIN ON` / `HAVING` / `IN` / `BETWEEN` |
+| `LH202` | `CRITICAL` | DML | Query or filtered `DELETE` / `UPDATE` on a partitioned table without a partition predicate |
+| `LH203` | `CRITICAL` | DML | Incompatible comparisons in `WHERE`, `JOIN ON`, `HAVING`, or `SELECT` projections (including `CASE WHEN`) |
 | `LH204` | `WARNING` | DML | `SELECT *` used in ETL query (excludes `COUNT(*)`) |
 | `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` omits explicit target column list |
 | `LH206` | `CRITICAL` | DML | Unconstrained `CROSS JOIN`, missing `ON`/`USING`, or trivial `ON 1 = 1` |
 | `LH207` | `WARNING` | DML | Top-level `ORDER BY` without `LIMIT` |
 | `LH208` | `WARNING` | DML | Multiple `COUNT(DISTINCT ...)` aggregations in a single `SELECT` |
 | `LH209` | `INFO` | DML | Leading wildcard `LIKE '%...'` pattern |
-| `LH210` | `CRITICAL` | DML | Reference to an unknown column not present in resolved catalog table |
-| `LH211` | `CRITICAL`/`WARNING` | DML | Missing `INSERT` target column, `SELECT`/`UNION` count mismatch, positional type mismatch, or numeric precision narrowing |
+| `LH210` | `CRITICAL` | DML | Unknown column in a resolved catalog table, CTE, or derived table |
+| `LH211` | `CRITICAL`/`WARNING` | DML | Missing `INSERT` target column, `SELECT`/`UNION` count mismatch, positional type mismatch, numeric narrowing, or string truncation risk |
 | `LH212` | `WARNING` | DML | `INSERT OVERWRITE` on a partitioned table without `PARTITION (...)` |
+| `LH213` | `CRITICAL` | DML | `DELETE` or `UPDATE` with a missing or trivial `WHERE`, `TRUNCATE TABLE`, or non-temporary `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` |
 | `LP001` | `CRITICAL`/`WARNING` | Profile | Instance data skew (`>= 3x` time or row skew) |
 | `LP002` | `CRITICAL`/`WARNING` | Profile | Dominant execution bottleneck operator (`>= 40%` time share or `>= 5s`) |
 | `LP003` | `WARNING` | Profile | Large scan with low filter selectivity (`< 20%` on `>= 10M` rows) |

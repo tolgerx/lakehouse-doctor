@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import logging
 import os
 import pickle
 import sys
 import tempfile
+import uuid
+import zlib
 from collections import Counter, OrderedDict
 from contextlib import suppress
 from enum import Enum
@@ -27,9 +30,16 @@ _MAX_CACHED_FILES = 2048
 _DISK_SLOTS = 4096
 _MAX_PICKLE_BYTES = 4 * 1024 * 1024
 _MAX_BUNDLE_BYTES = 16 * 1024 * 1024
-# Change this prefix when the cache format or parse semantics change without a package release.
+_MAX_UNCOMPRESSED_BUNDLE_BYTES = 512 * 1024 * 1024
+_MAX_COMPRESSED_BUNDLE_BYTES = _MAX_UNCOMPRESSED_BUNDLE_BYTES + 1024 * 1024
+_MANIFEST_BYTES = 21  # Kind byte, 16-byte generation ID, and 4-byte shard count.
+# Bump the revision when parse semantics change without a package release.
+_PARSE_REVISION = 2
 _DISK_PREFIX = "lh-parse-v1-"
-_BUNDLE_PREFIX = "lh-bundle-v1-"
+_LEGACY_BUNDLE_PREFIX = "lh-bundle-v1-"
+_BUNDLE_PREFIX = "lh-bundle-v2-"
+_LOGGER = logging.getLogger(__name__)
+_CACHE_ERRORS = (OSError, pickle.PickleError, EOFError, RecursionError, zlib.error)
 _CACHE_LOCK = Lock()
 _BLOCKED_DISK_READS: set[Path] = set()
 _ParseKey = tuple[str, str, int, int, str, str, str]
@@ -104,10 +114,11 @@ def _disk_entry(key: _ParseKey, file_key: tuple[str, str]) -> tuple[Path, bytes]
     # the previous entry, and the full key digest distinguishes a hit from a collision.
     group_hash = hashlib.sha256(repr(file_key).encode()).digest()
     slot = int.from_bytes(group_hash[:4], "big") % _DISK_SLOTS
-    return _cache_dir() / f"{_DISK_PREFIX}{slot:04x}.pkl", hashlib.sha256(repr(key).encode()).digest()
+    digest = hashlib.sha256(repr((_PARSE_REVISION, key)).encode()).digest()
+    return _cache_dir() / f"{_DISK_PREFIX}{slot:04x}.pkl", digest
 
 
-def _read_entry(entry: Path, digest: bytes, limit: int) -> Any:
+def _read_entry_data(entry: Path, digest: bytes, limit: int) -> bytes | None:
     if entry.parent in _BLOCKED_DISK_READS:
         return None
     with entry.open("rb") as stream:
@@ -116,14 +127,11 @@ def _read_entry(entry: Path, digest: bytes, limit: int) -> Any:
         checksum = stream.read(32)
         data = stream.read(limit + 1)
     if len(data) <= limit and hashlib.sha256(data).digest() == checksum:
-        return _ParseUnpickler(io.BytesIO(data)).load()
+        return data
     return None
 
 
-def _write_entry(entry: Path, digest: bytes, payload: Any, limit: int) -> None:
-    data = pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL)
-    if len(data) > limit:
-        return
+def _write_entry_data(entry: Path, digest: bytes, data: bytes) -> None:
     entry.parent.mkdir(parents=True, exist_ok=True)
     temp_path = None
     try:
@@ -159,19 +167,25 @@ def get_cached_file_statements(
     """Return cached parsed statements for a matching file signature and parser version."""
     if not parse_cache_enabled():
         return None
-    with suppress(Exception), _CACHE_LOCK:  # An unreadable or invalid cache is a miss.
-        key = _parse_key(path, rel_path, dialect, stat_sig)
-        file_key = (key[0], dialect)
-        cached = _PARSE_CACHE.get(file_key)
-        if cached is not None and cached[0] == key:
-            _PARSE_CACHE.move_to_end(file_key)
-            return cached[1]
-        if persist_disk:
-            entry, digest = _disk_entry(key, file_key)
-            statements = _read_entry(entry, digest, _MAX_PICKLE_BYTES)
-            if _valid_statements(statements):
-                _remember(file_key, key, statements)
-                return statements
+    try:
+        with _CACHE_LOCK:
+            key = _parse_key(path, rel_path, dialect, stat_sig)
+            file_key = (key[0], dialect)
+            cached = _PARSE_CACHE.get(file_key)
+            if cached is not None and cached[0] == key:
+                _PARSE_CACHE.move_to_end(file_key)
+                return cached[1]
+            if persist_disk:
+                entry, digest = _disk_entry(key, file_key)
+                if data := _read_entry_data(entry, digest, _MAX_PICKLE_BYTES):
+                    statements = _ParseUnpickler(io.BytesIO(data)).load()
+                    if _valid_statements(statements):
+                        _remember(file_key, key, statements)
+                        return statements
+    except _CACHE_ERRORS:
+        return None
+    except Exception:
+        _LOGGER.warning("Could not read parse cache for %s", path, exc_info=True)
     return None
 
 
@@ -182,30 +196,107 @@ def put_cached_file_statements(
     """Replace any cached parse for this absolute path and dialect."""
     if not parse_cache_enabled():
         return
-    with suppress(Exception), _CACHE_LOCK:  # Includes errors serializing deeply nested ASTs.
-        key = _parse_key(path, rel_path, dialect, stat_sig)
-        file_key = (key[0], dialect)
-        _remember(file_key, key, statements)
-        if persist_disk:
-            entry, digest = _disk_entry(key, file_key)
-            _write_entry(entry, digest, statements, _MAX_PICKLE_BYTES)
+    try:
+        with _CACHE_LOCK:
+            key = _parse_key(path, rel_path, dialect, stat_sig)
+            file_key = (key[0], dialect)
+            _remember(file_key, key, statements)
+            if persist_disk:
+                entry, digest = _disk_entry(key, file_key)
+                data = pickle.dumps(statements, protocol=pickle.HIGHEST_PROTOCOL)
+                if len(data) <= _MAX_PICKLE_BYTES:
+                    _write_entry_data(entry, digest, data)
+    except _CACHE_ERRORS:
+        pass
+    except Exception:
+        _LOGGER.warning("Could not write parse cache for %s", path, exc_info=True)
 
 
 def _bundle_entry(root: Path, dialect: str) -> tuple[Path, bytes]:
     group = (os.path.abspath(root).replace("\\", "/"), dialect)
     name = hashlib.sha256(repr(group).encode()).hexdigest()[:16]
-    digest = hashlib.sha256(repr((*group, __version__, sqlglot.__version__)).encode()).digest()
+    versioned_group = (*group, _PARSE_REVISION, __version__, sqlglot.__version__)
+    digest = hashlib.sha256(repr(versioned_group).encode()).digest()
     return _cache_dir() / f"{_BUNDLE_PREFIX}{name}.pkl", digest
+
+
+def _bundle_shards(manifest: bytes) -> range:
+    if not manifest.startswith(b"S") or len(manifest) != _MANIFEST_BYTES:
+        return range(0)
+    count = int.from_bytes(manifest[17:], "big")
+    if count < 2 or (count - 1) * _MAX_BUNDLE_BYTES >= _MAX_COMPRESSED_BUNDLE_BYTES:
+        return range(0)
+    return range(count)
+
+
+def _shard_path(entry: Path, generation: bytes, index: int) -> Path:
+    return entry.with_name(f"{_BUNDLE_PREFIX}{generation.hex()}-{index}.pkl")
+
+
+def _read_bundle_data(entry: Path, digest: bytes) -> bytes | bytearray | None:
+    data = _read_entry_data(entry, digest, max(_MAX_BUNDLE_BYTES, _MANIFEST_BYTES))
+    if not data or not data.startswith(b"S"):
+        return data
+    indexes = _bundle_shards(data)
+    if not indexes:
+        return None
+    generation = data[1:17]
+    assembled = bytearray()
+    for idx in indexes:
+        shard = _read_entry_data(_shard_path(entry, generation, idx), digest, _MAX_BUNDLE_BYTES)
+        if not shard or (idx < indexes.stop - 1 and len(shard) != _MAX_BUNDLE_BYTES):
+            return None
+        assembled.extend(shard)
+    return assembled
+
+
+def _write_bundle_data(entry: Path, digest: bytes, data: bytes) -> None:
+    old_manifest = None
+    with suppress(FileNotFoundError):
+        old_manifest = _read_entry_data(entry, digest, _MANIFEST_BYTES)
+    old_indexes = _bundle_shards(old_manifest) if old_manifest else range(0)
+    if len(data) <= _MAX_BUNDLE_BYTES:
+        _write_entry_data(entry, digest, data)
+    else:
+        # Publish the manifest only once every shard is on disk. Each writer gets its own generation.
+        generation = uuid.uuid4().bytes
+        count = (len(data) + _MAX_BUNDLE_BYTES - 1) // _MAX_BUNDLE_BYTES
+        written: list[Path] = []
+        try:
+            for idx in range(count):
+                shard = _shard_path(entry, generation, idx)
+                start = idx * _MAX_BUNDLE_BYTES
+                _write_entry_data(shard, digest, data[start : start + _MAX_BUNDLE_BYTES])
+                written.append(shard)
+            _write_entry_data(entry, digest, b"S" + generation + count.to_bytes(4, "big"))
+        except Exception:
+            for shard in written:
+                with suppress(OSError):
+                    shard.unlink(missing_ok=True)
+            raise
+    if old_manifest:
+        for idx in old_indexes:
+            with suppress(OSError):
+                _shard_path(entry, old_manifest[1:17], idx).unlink(missing_ok=True)
 
 
 def _read_bundle(entry: Path, digest: bytes, dialect: str) -> _Bundle:
     global _loaded_bundle
-    with suppress(Exception):  # A missing, unreadable, or invalid cache is a miss.
+    if entry.parent in _BLOCKED_DISK_READS:
+        return {}
+    try:
         st = entry.stat()
         stamp = (entry, st.st_ino, st.st_mtime_ns, st.st_size)
         if _loaded_bundle is not None and _loaded_bundle[0] == stamp:
             return _loaded_bundle[1]
-        payload = _read_entry(entry, digest, _MAX_BUNDLE_BYTES)
+        data = _read_bundle_data(entry, digest)
+        if not data:
+            return {}
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(data, _MAX_UNCOMPRESSED_BUNDLE_BYTES + 1)
+        if not decompressor.eof or decompressor.unused_data or len(raw) > _MAX_UNCOMPRESSED_BUNDLE_BYTES:
+            return {}
+        payload = _ParseUnpickler(io.BytesIO(raw)).load()
         if isinstance(payload, dict):
             bundle = {
                 (key[0], dialect): (key, statements)
@@ -216,6 +307,10 @@ def _read_bundle(entry: Path, digest: bytes, dialect: str) -> _Bundle:
             }
             _loaded_bundle = stamp, bundle
             return bundle
+    except _CACHE_ERRORS:
+        return {}
+    except Exception:
+        _LOGGER.warning("Could not read parse bundle %s", entry, exc_info=True)
     return {}
 
 
@@ -234,13 +329,22 @@ def save_parse_cache_bundle(
     """Merge newly parsed files into the atomic directory bundle."""
     if not entries or not parse_cache_enabled():
         return
-    with _CACHE_LOCK, suppress(Exception):  # Disk persistence is best effort.
-        entry, digest = _bundle_entry(root, dialect)
-        bundle = _read_bundle(entry, digest, dialect).copy()
-        for path, rel_path, stat_sig, statements in entries:
-            key = _parse_key(path, rel_path, dialect, stat_sig)
-            bundle[key[0], dialect] = (key, statements)
-        _write_entry(entry, digest, bundle, _MAX_BUNDLE_BYTES)
+    try:
+        with _CACHE_LOCK:
+            entry, digest = _bundle_entry(root, dialect)
+            bundle = _read_bundle(entry, digest, dialect).copy()
+            for path, rel_path, stat_sig, statements in entries:
+                key = _parse_key(path, rel_path, dialect, stat_sig)
+                bundle[key[0], dialect] = (key, statements)
+            data = pickle.dumps(bundle, protocol=pickle.HIGHEST_PROTOCOL)
+            if len(data) > _MAX_UNCOMPRESSED_BUNDLE_BYTES:
+                _LOGGER.warning("Parse bundle for %s exceeds the uncompressed cache size limit", root)
+                return
+            _write_bundle_data(entry, digest, zlib.compress(data, level=1))
+    except _CACHE_ERRORS:
+        pass
+    except Exception:
+        _LOGGER.warning("Could not write parse bundle for %s", root, exc_info=True)
 
 
 def clear_parse_cache() -> None:
@@ -250,17 +354,20 @@ def clear_parse_cache() -> None:
         _PARSE_CACHE.clear()
         _loaded_bundle = None
         directory = _cache_dir()
+        _BLOCKED_DISK_READS.discard(directory)
+        prefixes = (_DISK_PREFIX, _LEGACY_BUNDLE_PREFIX, _BUNDLE_PREFIX)
         try:
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    if entry.name.startswith((_DISK_PREFIX, _BUNDLE_PREFIX)) and entry.name.endswith(".pkl"):
-                        Path(entry.path).unlink(missing_ok=True)
+                    if entry.name.startswith(prefixes) and entry.name.endswith(".pkl"):
+                        try:
+                            Path(entry.path).unlink(missing_ok=True)
+                        except OSError:
+                            _BLOCKED_DISK_READS.add(directory)
         except FileNotFoundError:
             pass
         except OSError:
             _BLOCKED_DISK_READS.add(directory)
-            return
-        _BLOCKED_DISK_READS.discard(directory)
 
 
 def diagnostic_fingerprint(diag: Diagnostic) -> str:

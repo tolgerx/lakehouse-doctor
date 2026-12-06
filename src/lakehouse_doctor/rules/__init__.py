@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING, Any
 
 from sqlglot import exp
@@ -22,6 +23,7 @@ from .dml_rules import (
     MissingPartitionFilterRule,
     SqlParseErrorRule,
     analyze_missing_partition_filters,
+    visible_cte,
 )
 
 if TYPE_CHECKING:
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
 ALL_RULES: list[AuditRule] = [*DDL_RULES, *DML_RULES]
 RULE_SPECS: dict[str, RuleSpec] = {rule.spec.rule_id: rule.spec for rule in ALL_RULES}
 _STATEMENT_DEDUP_RULES: frozenset[str] = frozenset({"LH105"})
+_CATALOG_DDL_RE = re.compile(r"^\s*(?:CREATE|ALTER|DROP)\b", re.IGNORECASE)
 
 
 def finalize_diagnostics(
@@ -68,25 +71,31 @@ def _collect_table_resolution_gaps(
     missing_tables: set[str],
     ambiguous_tables: set[str],
     resolved_tables: set[str],
+    empty_tables: set[str],
 ) -> None:
     if stmt.expression is None or isinstance(stmt.expression, exp.Use):
         return
 
-    skip_nodes: set[int] = set()
-    if isinstance(stmt.expression, (exp.Create, exp.Drop)):
-        target = stmt.expression.this
-        if isinstance(target, exp.Schema):
-            target = target.this
-        if isinstance(target, exp.Table):
-            skip_nodes.add(id(target))
+    expr = stmt.expression
+    target = expr.this
+    if isinstance(target, exp.Schema):
+        target = target.this
+    ddl_targets: set[int] = set()
+    if isinstance(expr, exp.Drop):
+        ddl_targets = {id(table) for table in expr.args.get("tables") or [target]}
+    elif isinstance(expr, exp.Create):
+        ddl_targets = {id(target)}
 
     ast_idx = stmt.get_ast_index()
     cte_names = ast_idx.cte_names
 
     for tbl in ast_idx.tables:
-        if id(tbl) in skip_nodes or not tbl.name:
+        if not tbl.name:
             continue
-        if not tbl.db and not tbl.catalog and tbl.name.lower() in cte_names:
+        is_ddl_target = id(tbl) in ddl_targets
+        if is_ddl_target and (expr.kind or "").upper() not in {"TABLE", "VIEW"}:
+            continue
+        if tbl is not target and tbl.name.lower() in cte_names and visible_cte(tbl) is not None:
             continue
         ref = format_table_ref(tbl)
         schema, status, _ = catalog.resolve_in_context(
@@ -94,12 +103,17 @@ def _collect_table_resolution_gaps(
             default_catalog=stmt.default_catalog,
             default_database=stmt.default_database,
         )
-        if status == "missing":
+        if schema is not None:
+            if not schema.columns:
+                empty_tables.add(schema.full_name)
+            if not is_ddl_target:
+                resolved_tables.add(schema.full_name.lower())
+        elif is_ddl_target:
+            continue
+        elif status == "missing":
             missing_tables.add(ref)
         elif status == "ambiguous":
             ambiguous_tables.add(ref)
-        elif schema is not None:
-            resolved_tables.add(schema.full_name.lower())
 
 
 def run_audit_with_report(
@@ -153,6 +167,20 @@ def run_audit_with_report(
     seen_supp_stmt_lines: set[tuple[str, str, int]] = set()
     seen_indet_keys: set[tuple[Any, ...]] = set()
 
+    if target_files is not None:
+        for stmt in statements:
+            if (
+                stmt.file_path not in target_files and stmt.parse_error
+                and _CATALOG_DDL_RE.match(stmt.sanitized_sql or stmt.sql)
+            ):
+                key = ("CATALOG", stmt.file_path, stmt.start_line, None)
+                if key not in seen_indet_keys:
+                    seen_indet_keys.add(key)
+                    indeterminate_checks.append({
+                        "rule_id": "CATALOG", "file_path": stmt.file_path, "line": stmt.start_line,
+                        "reason": "DDL outside the audit targets failed to parse, so the catalog may be incomplete.",
+                    })
+
     for stmt in audited_stmts:
         if stmt.used_template_preprocessing:
             templated_statements += 1
@@ -166,10 +194,23 @@ def run_audit_with_report(
 
         schema = parse_table_ddl(stmt)
         run_dml = schema is None or _has_create_query(stmt)
+        empty_tables: set[str] = set()
         if run_dml:
             _collect_table_resolution_gaps(
-                stmt, catalog, missing_tables, ambiguous_tables, resolved_tables
+                stmt, catalog, missing_tables, ambiguous_tables, resolved_tables, empty_tables
             )
+        if schema is not None:
+            registered = catalog.tables.get(schema.full_name.lower())
+            if registered is not None and not registered.columns:
+                empty_tables.add(registered.full_name)
+        for table in sorted(empty_tables):
+            key = ("CATALOG", stmt.file_path, stmt.start_line, table)
+            if key not in seen_indet_keys:
+                seen_indet_keys.add(key)
+                indeterminate_checks.append({
+                    "rule_id": "CATALOG", "file_path": stmt.file_path, "line": stmt.start_line,
+                    "table": table, "reason": "The resolved catalog table has no known columns.",
+                })
         for branch_line in stmt.dropped_template_branch_lines:
             item = {
                 "rule_id": "TEMPLATE",

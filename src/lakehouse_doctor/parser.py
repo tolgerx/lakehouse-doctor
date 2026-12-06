@@ -8,6 +8,7 @@ import os
 import pickle
 import re
 import sys
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path, PurePosixPath
 from stat import S_ISREG
@@ -65,12 +66,38 @@ _USE_DB_RE = re.compile(
 )
 _SET_RE = re.compile(r"^\s*SET\s+\S", re.IGNORECASE)
 _DDL_AGG_RE = re.compile(
-    r"(?<=[\w)>])\s+(REPLACE_IF_NOT_NULL|REPLACE|SUM|MIN|MAX|BITMAP_UNION|HLL_UNION|QUANTILE_UNION)\b"
+    r"(?<=[\w)>])\s+(REPLACE_IF_NOT_NULL|REPLACE|SUM|MIN|MAX|BITMAP_UNION|HLL_UNION|"
+    r"QUANTILE_UNION|PERCENTILE_UNION|GENERIC)\b"
     r"(?=\s*(?:[,)]|$|NOT\b|NULL\b|DEFAULT\b|COMMENT\b))",
     re.IGNORECASE,
 )
 _DDL_AGG_KEY_RE = re.compile(r"\bAGGREGATE(?=\s+KEY\s*\()", re.IGNORECASE)
+_DDL_PRIMARY_KEY_RE = re.compile(r"\bPRIMARY(?=\s+KEY\s*\()", re.IGNORECASE)
 _DDL_PARTITION_RE = re.compile(r"\b(AUTO\s+)?PARTITION\s+BY\s+(RANGE|LIST)\s*(?=\()", re.IGNORECASE)
+_DDL_DELIMITER_RE = re.compile(
+    r"\b(?:ARRAY|MAP|STRUCT|ROW|MULTISET|LIST|AGG_STATE)\s*<|[(),>]", re.IGNORECASE,
+)
+_DDL_IDENT = r'''(?:`(?:``|[^`])+`|"(?:""|[^"])+"|[A-Za-z_$][\w$]*)'''
+_DDL_TYPE_RE = re.compile(
+    rf"\s*{_DDL_IDENT}\s+(BITMAP|PERCENTILE|QUANTILE_STATE|HLL|AGG_STATE)\b", re.IGNORECASE,
+)
+_DDL_TYPE_ANGLE_RE = re.compile(r"\s*<")
+_DDL_ANGLE_RE = re.compile(r"[<>]")
+_DDL_WATERMARK_RE = re.compile(rf"\s*WATERMARK\s+FOR\s+{_DDL_IDENT}\s+AS\s+\S", re.IGNORECASE)
+_DDL_COLUMN_EXTENSION_RE = re.compile(
+    r"\b(?:BITMAP|PERCENTILE|QUANTILE_STATE|HLL|AGG_STATE|WATERMARK)\b", re.IGNORECASE,
+)
+_DROP_PARTITION_ACTION = rf"DROP\s+PARTITION\s+(?:(IF\s+EXISTS)\s+)?((?!IF\b){_DDL_IDENT})"
+_DROP_PARTITION_ACTION_RE = re.compile(_DROP_PARTITION_ACTION, re.IGNORECASE)
+_ALTER_TABLE_PREFIX = (
+    rf"\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?{_DDL_IDENT}(?:\s*\.\s*{_DDL_IDENT}){{0,2}}\s+"
+)
+_DROP_PARTITION_HEAD_RE = re.compile(rf"{_ALTER_TABLE_PREFIX}DROP\s+PARTITION\b", re.IGNORECASE)
+_PAREN_DROP_PARTITION_RE = re.compile(r"\s*(?:IF\s+EXISTS\s*)?\(", re.IGNORECASE)
+_BARE_DROP_PARTITIONS_RE = re.compile(
+    rf"{_ALTER_TABLE_PREFIX}(?P<actions>{_DROP_PARTITION_ACTION}(?:\s*,\s*{_DROP_PARTITION_ACTION})*)\s*;?\s*",
+    re.IGNORECASE,
+)
 _DDL_PARTITION_VALUES_RE = re.compile(
     r"\s*PARTITION\s+(?:[\w$]+\s+)?VALUES\s+(?:(?:LESS\s+THAN|IN)\s+)?(?=\[|\(|MAXVALUE\b)",
     re.IGNORECASE,
@@ -88,7 +115,8 @@ _DDL_RANGE_UPPER_RE = re.compile(r"\s*,\s*\(")
 _DDL_RANGE_END_RE = re.compile(r"\s*[\])]")
 _DDL_NEXT_PARTITION_RE = re.compile(r"\s*,")
 _ENGINE_COLUMN_TYPES = {
-    "AGG_STATE", "BINARY", "IPV4", "IPV6", "OBJECT", "PERCENTILE", "QUANTILE_STATE", "VARBINARY",
+    "AGG_STATE", "BINARY", "BITMAP", "HLL", "IPV4", "IPV6", "OBJECT", "PERCENTILE",
+    "QUANTILE_STATE", "VARBINARY",
 }
 _DDL_FILE_HINT_RE = re.compile(
     r"\b(?:CREATE|ALTER)\b|\bREPLACE\s+(?:EXTERNAL\s+|TEMPORARY\s+)?TABLE\b", re.IGNORECASE
@@ -249,25 +277,89 @@ def _parse_with_dialects(
     return fallback_expr, fallback_dialect, last_error
 
 
+def _ddl_item_spans(sql: str) -> Iterator[tuple[int, int]]:
+    """Yield comma-separated DDL item spans, respecting quotes and nested types."""
+    parens = angles = start = 0
+    for kind, segment_start, segment_end in iter_sql_segments(sql):
+        if kind != "code":
+            continue
+        for token in _DDL_DELIMITER_RE.finditer(sql, segment_start, segment_end):
+            delimiter = sql[token.end() - 1]
+            if delimiter == "(":
+                parens += 1
+            elif delimiter == ")":
+                parens = max(0, parens - 1)
+            elif delimiter == "<":
+                angles += 1
+            elif delimiter == ">":
+                angles = max(0, angles - 1)
+            elif parens == angles == 0:
+                yield start, token.start()
+                start = token.end()
+    yield start, len(sql)
+
+
+def _column_ddl_edits(body: str, code: str) -> Iterator[tuple[int, int, str]]:
+    last_column_end = None
+    for start, end in _ddl_item_spans(body):
+        if _DDL_WATERMARK_RE.match(body, start, end):
+            if end < len(body):
+                end += 1  # Remove the comma after a watermark before another item.
+            elif last_column_end is not None:
+                yield last_column_end, last_column_end + 1, " "
+            yield start, end, blank_non_newlines(body[start:end])
+            continue
+
+        last_column_end = end
+        type_end = start
+        if column_type := _DDL_TYPE_RE.match(body, start, end):
+            type_end = column_type.end()
+            if column_type[1].upper() == "AGG_STATE" and (
+                opening := _DDL_TYPE_ANGLE_RE.match(code, type_end, end)
+            ):
+                depth = 1
+                for angle in _DDL_ANGLE_RE.finditer(code, opening.end(), end):
+                    depth += 1 if angle[0] == "<" else -1
+                    if depth == 0:
+                        type_end = angle.end()
+                        break
+                else:
+                    continue  # Keep an unbalanced type visible to sqlglot.
+            type_start = column_type.start(1)
+            yield type_start, type_end, "STRING" + "\n" * body.count("\n", type_start, type_end)
+
+        for agg in _DDL_AGG_RE.finditer(code, type_end, end):
+            yield agg.start(1), agg.end(1), " " * len(agg[1])
+
+
 def _normalize_table_ddl(sql: str, column_start: int) -> str:
-    """Translate Doris DDL extensions into syntax sqlglot can validate."""
-    _, column_end, closed = extract_balanced_parens_checked(sql, column_start)
+    """Translate engine-specific DDL into syntax sqlglot can validate."""
+    body, column_end, closed = extract_balanced_parens_checked(sql, column_start)
     if not closed:
         return sql
     code = "".join(
         sql[start:end] if kind == "code" else blank_non_newlines(sql[start:end])
         for kind, start, end in iter_sql_segments(sql)
     )
+    offset = column_start + 1
     edits = [
-        (m.start(1), m.end(1), " " * len(m[1]))
-        for m in _DDL_AGG_RE.finditer(code, column_start + 1, column_end)
+        (offset + start, offset + end, replacement)
+        for start, end, replacement in _column_ddl_edits(body, code[offset:column_end])
     ]
     # Older sqlglot versions support DUPLICATE KEY but cannot parse the equivalent key list syntax
     # on an AGGREGATE KEY table. Catalog metadata always comes from the original SQL.
     edits.extend(
         (m.start(), m.end(), "DUPLICATE") for m in _DDL_AGG_KEY_RE.finditer(code, column_end + 1)
     )
-    for part in _DDL_PARTITION_RE.finditer(code, column_end + 1):
+    partitions = list(_DDL_PARTITION_RE.finditer(code, column_end + 1))
+    if partitions:
+        # The PRIMARY KEY property parser consumes a following PARTITION BY as an index option.
+        # DUPLICATE KEY keeps the partition clause available to the table property parser.
+        edits.extend(
+            (m.start(), m.end(), "DUPLICATE")
+            for m in _DDL_PRIMARY_KEY_RE.finditer(code, column_end + 1, partitions[0].start())
+        )
+    for part in partitions:
         _, key_end, closed = extract_balanced_parens_checked(sql, part.end())
         if not closed:
             continue
@@ -297,7 +389,7 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
                 close = _DDL_RANGE_END_RE.match(code, upper_end + 1) if upper_closed else None
                 if close is None:
                     break
-                # sqlglot accepts LESS THAN bounds. Keep both values for syntax validation.
+                # Translate the bracketed interval to a parenthesized bound with both endpoints.
                 bound_end = close.end()
                 edits.extend(((bound_start, bound_start + 1, "LESS THAN ("), (bound_end - 1, bound_end, ")")))
             elif code[bound_start] == "(":
@@ -324,6 +416,35 @@ def _normalize_table_ddl(sql: str, column_start: int) -> str:
         pos = end
     chunks.append(sql[pos:])
     return "".join(chunks)
+
+
+def _parse_bare_drop_partitions(
+    sql: str, candidates: list[str | None],
+) -> tuple[exp.Expression | None, str, str | None]:
+    if not (match := _BARE_DROP_PARTITIONS_RE.fullmatch(sql)):
+        expr, dialect, error = _parse_with_dialects(sql, candidates)
+        if isinstance(expr, exp.Alter):
+            return expr, dialect, None
+        return None, dialect, error or "Malformed DROP PARTITION syntax."
+
+    # Older sqlglot versions parse a single DROP action but cannot parse repeated DROP actions.
+    # The full match validates every action and separator before parsing the actions individually.
+    alter = None
+    dialect = candidates[0] or "generic"
+    start, end = match.span("actions")
+    for action in _DROP_PARTITION_ACTION_RE.finditer(sql, start, end):
+        exists = f"{action[1]} " if action[1] else ""
+        prefix = sql[:start] + blank_non_newlines(sql[start:action.start()])
+        action_sql = f"{prefix}DROP {exists}PARTITION ({action[2]})"
+        expr, used_dialect, error = _parse_with_dialects(action_sql, candidates)
+        if not isinstance(expr, exp.Alter):
+            return None, used_dialect, error or "Malformed DROP PARTITION syntax."
+        if alter is None:
+            alter, dialect = expr, used_dialect
+        else:
+            for drop in expr.args["actions"]:
+                alter.append("actions", drop)
+    return alter, dialect, None
 
 
 def _table_schema_error(schema: exp.Schema, *, has_query: bool) -> str | None:
@@ -375,6 +496,8 @@ def parse_statement(
 
     table_ddl = TABLE_DDL_HEADER_RE.match(stripped_sql)
     ddl_check_sql = stripped_sql
+    drop = _DROP_PARTITION_HEAD_RE.match(stripped_sql)
+    bare_drop = drop is not None and _PAREN_DROP_PARTITION_RE.match(stripped_sql, drop.end()) is None
     if (
         table_ddl
         and (open_paren := _OPEN_PAREN_RE.match(stripped_sql, table_ddl.end()))
@@ -382,15 +505,19 @@ def parse_statement(
             _DDL_PARTITION_RE.search(stripped_sql)
             or _DDL_AGG_KEY_RE.search(stripped_sql)
             or _DDL_AGG_RE.search(stripped_sql)
+            or _DDL_COLUMN_EXTENSION_RE.search(stripped_sql, open_paren.end())
         )
     ):
         ddl_check_sql = _normalize_table_ddl(stripped_sql, open_paren.end() - 1)
-    expr, used_dialect, last_error = _parse_with_dialects(ddl_check_sql, candidates)
-    if ddl_check_sql != stripped_sql and not isinstance(expr, exp.Create):
-        expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
+    if bare_drop:
+        expr, used_dialect, last_error = _parse_bare_drop_partitions(stripped_sql, candidates)
+    else:
+        expr, used_dialect, last_error = _parse_with_dialects(ddl_check_sql, candidates)
+        if ddl_check_sql != stripped_sql and not isinstance(expr, exp.Create):
+            expr, used_dialect, last_error = _parse_with_dialects(stripped_sql, candidates)
 
     used_syntax_normalization = False
-    if (expr is None and last_error is not None) or isinstance(expr, exp.Command):
+    if not bare_drop and ((expr is None and last_error is not None) or isinstance(expr, exp.Command)):
         normalized_sql = normalize_engine_syntax(stripped_sql)
         if normalized_sql != stripped_sql:
             n_expr, n_dialect, n_error = _parse_with_dialects(

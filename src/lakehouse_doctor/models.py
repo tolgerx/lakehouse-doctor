@@ -153,7 +153,7 @@ class TableSchema:
     name: str
     database: str | None = None
     engine: str = "generic"  # doris | starrocks | paimon | flink | generic
-    table_model: str = "UNKNOWN"  # DUPLICATE | UNIQUE | AGGREGATE | PRIMARY | UNKNOWN
+    table_model: str = "UNKNOWN"  # DUPLICATE | UNIQUE | AGGREGATE | PRIMARY | VIEW | VIRTUAL | UNKNOWN
     columns: dict[str, ColumnInfo] = field(default_factory=dict)
     key_columns: list[str] = field(default_factory=list)
     partition_columns: list[str] = field(default_factory=list)

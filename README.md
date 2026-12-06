@@ -77,7 +77,7 @@ lh-doctor profile examples/profiles/doris_skewed_broadcast_join.txt --diff examp
 ### 1. Schema-Aware 离线审计与表目录（`audit` / `catalog`）
 
 - **离线元数据目录**：扫描项目内 `CREATE TABLE`、CTAS、`ALTER TABLE` 以及 `USE CATALOG` / `USE` / `SWITCH` 会话上下文构建内存表目录；若表定义不在 Git 仓库中，可传入只读测试库 `--dsn` 自动回填缺失表结构。
-- **规则检测与 Jinja 多分支展开**：覆盖 19 条语法、建模与查询规则（`LH001`、`LH101`–`LH106`、`LH201`–`LH212`），展开 Jinja 条件分支（`{% if / elif / else %}`）并分别审计，同时处理 `${var}`、`#{var}`、`$[...]` 与 `{{ ref(...) }}` 常见调度占位符。
+- **规则检测与 Jinja 多分支展开**：覆盖 20 条语法、建模与查询规则（`LH001`、`LH101`–`LH106`、`LH201`–`LH213`），展开 Jinja 条件分支（`{% if / elif / else %}`）并分别审计，同时处理 `${var}`、`#{var}`、`$[...]` 与 `{{ ref(...) }}` 常见调度占位符。
 - **覆盖率报告（`coverage`）**：审计结果显式返回 `complete`、缺失表、歧义表、重复 DDL 冲突（`schema_conflicts`）、语法降级计数、行内豁免计数及未能静态展开的模板块（`for` / `macro` / 超过 16 组合）；默认输出建议结果，传入 `--strict-coverage` 时只要 `coverage.complete` 为 `false` 即返回非零退出码。
 - **增量重审与基线过滤**：`--since` 与 `--changed-files` 在重建全仓表目录的基础上，仅对变更文件及其受 DDL 影响的下游文件输出诊断；`--baseline` 按语句上下文指纹过滤存量已确认项。
 
@@ -164,17 +164,18 @@ Query ID: 9f4c2b8a-7e11-4d3a-9c52-88a1e72b1104
 | `LH105` | `INFO` | DDL | 缺失表注释或超过 50% 字段缺失 `COMMENT` |
 | `LH106` | `WARNING` | DDL (Doris/SR) | `DISTRIBUTED BY HASH(...)` 仅使用分区/日期/低基数列 |
 | `LH201` | `CRITICAL` | DML | `WHERE` / `JOIN ON` 中对分区字段套用函数或算术运算 |
-| `LH202` | `CRITICAL` | DML | 扫描已注册分区表时未包含任何分区裁剪谓词 |
-| `LH203` | `CRITICAL` | DML | `WHERE` / `JOIN ON` / `HAVING` / `IN` / `BETWEEN` 中的列或字面量类型不兼容 |
+| `LH202` | `CRITICAL` | DML | 查询或带 `WHERE` 的 `DELETE` / `UPDATE` 缺少分区裁剪谓词 |
+| `LH203` | `CRITICAL` | DML | `WHERE`、`JOIN ON`、`HAVING` 或 `SELECT` 投影（含 `CASE WHEN`）中的比较类型不兼容 |
 | `LH204` | `WARNING` | DML | ETL 查询中使用 `SELECT *`（不含 `COUNT(*)`） |
 | `LH205` | `WARNING` | DML | `INSERT INTO` / `INSERT OVERWRITE` 未显式指定目标列名 |
 | `LH206` | `CRITICAL` | DML | 无约束 `CROSS JOIN`、缺失 `ON`/`USING` 或 `ON 1 = 1` |
 | `LH207` | `WARNING` | DML | 顶层 `ORDER BY` 未配合 `LIMIT` |
 | `LH208` | `WARNING` | DML | 单条 `SELECT` 中包含多个 `COUNT(DISTINCT ...)` |
 | `LH209` | `INFO` | DML | 前导通配符 `LIKE '%...'` |
-| `LH210` | `CRITICAL` | DML | 引用了表目录中不存在的列名 |
-| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` 目标列缺失、`SELECT`/`UNION` 列数不匹配、按位类型冲突或数值精度收缩 |
+| `LH210` | `CRITICAL` | DML | 引用了已解析的表、CTE 或派生表中不存在的列 |
+| `LH211` | `CRITICAL`/`WARNING` | DML | `INSERT` 目标列缺失、`SELECT`/`UNION` 列数不匹配、按位类型冲突、数值精度收缩或字符串长度收窄导致的截断风险 |
 | `LH212` | `WARNING` | DML | 对分区表执行 `INSERT OVERWRITE` 但未指定 `PARTITION (...)` |
+| `LH213` | `CRITICAL` | DML | `DELETE` / `UPDATE` 缺少有效 `WHERE`、执行 `TRUNCATE TABLE`，或执行非临时的 `DROP TABLE` / `DROP DATABASE` / `DROP SCHEMA` |
 | `LP001` | `CRITICAL`/`WARNING` | Profile | 实例间时间或行数倾斜度 `>= 3x` |
 | `LP002` | `CRITICAL`/`WARNING` | Profile | 主导耗时瓶颈算子（耗时占比 `>= 40%` 或 `>= 5s`） |
 | `LP003` | `WARNING` | Profile | 大表 Scan 过滤保留率过低（`< 20%` 且读取 `>= 10M` 行） |
